@@ -27,7 +27,5 @@ fn simulate_swap(c: &mut Criterion) {
     });
 }
 
-// TODO: bench syncing
-
 criterion_group!(uniswap_v2, simulate_swap);
 criterion_main!(uniswap_v2);
