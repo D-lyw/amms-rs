@@ -1,6 +1,7 @@
 use super::{
-    build_applied_log_key, AppliedLogDedupCache, AppliedLogKey, HookRegistry, LogQueryChunk,
-    LogSource, PendingSyncQueue, StateSpace, StateSpaceError, StateSpaceManager,
+    build_applied_log_key, chunk_to_subscription_filter, AppliedLogDedupCache, HookRegistry,
+    LogQueryChunk, LogSource, PendingLogDedupCache, PendingSyncQueue, StateSpace, StateSpaceError,
+    StateSpaceManager,
 };
 use crate::state_space::{BASE_CHAIN_ID, STREAM_IDLE_TIMEOUT, STREAM_RECONNECT_DELAY};
 use alloy::network::Network;
@@ -35,50 +36,8 @@ use tracing::{error, info, warn};
 // They must support the Base flashblock-related subscription capability used
 // here: `eth_subscribe` with `pendingLogs`.
 
-#[derive(Default)]
-struct PendingLogDedupCache {
-    seen: HashSet<AppliedLogKey>,
-    order: std::collections::VecDeque<AppliedLogKey>,
-}
-
-impl PendingLogDedupCache {
-    fn insert_if_new(&mut self, key: AppliedLogKey) -> bool {
-        if self.seen.contains(&key) {
-            return false;
-        }
-        self.seen.insert(key.clone());
-        self.order.push_back(key);
-        while self.order.len() > 300_000 {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
-        true
-    }
-}
-
-fn chunk_to_pending_logs_filter(chunk: &LogQueryChunk) -> Value {
-    let addresses: Vec<String> = chunk
-        .addresses
-        .iter()
-        .map(|addr| format!("{addr:?}"))
-        .collect();
-
-    match &chunk.mode {
-        super::QueryMode::TopicFiltered(topics) => {
-            let topic0: Vec<String> = topics.iter().map(|topic| format!("{topic:?}")).collect();
-            json!({
-                "address": addresses,
-                "topics": [topic0],
-            })
-        }
-        super::QueryMode::AddressOnly => {
-            json!({
-                "address": addresses,
-            })
-        }
-    }
-}
+// `PendingLogDedupCache` 与 `chunk_to_subscription_filter` 已上移到
+// `state_space::mod`（Base 与 BSC push 管线共用）。
 
 impl<N, P> StateSpaceManager<N, P> {
     pub(super) fn subscribe_base_pending_logs_stream(
@@ -110,7 +69,7 @@ impl<N, P> StateSpaceManager<N, P> {
         // Slipstream FeeModule events, and other non-trivial AMM cases.
         let filters: Vec<Value> = query_chunks
             .iter()
-            .map(chunk_to_pending_logs_filter)
+            .map(chunk_to_subscription_filter)
             .collect();
 
         stream! {
