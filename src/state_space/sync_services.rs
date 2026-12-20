@@ -1,9 +1,11 @@
+use alloy::consensus::BlockHeader;
 use alloy::eips::BlockId;
 use alloy::network::Network;
 use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use alloy::sol;
 use alloy::sol_types::SolValue;
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -315,6 +317,53 @@ pub async fn start_balancer_v3_fee_sync_task<N, P>(
 ///
 /// We do not rely on `CustomFeeSet` events alone because dynamic fee updates can
 /// drift without this event being observed in our pipeline.
+/// Push the latest chain-head timestamp into every MetaDEX03 Slipstream V3 pool.
+///
+/// The dynamic first-swap fee depends on `block.timestamp`; event-driven sync
+/// cannot refresh a quiet pool. This task only stores an atomic timestamp per
+/// pool (no TWAP computation, no copy-on-write). Each pool's `simulate_swap`
+/// computes its fee on demand from this timestamp and local observations.
+pub async fn start_metadex_slipstream_v3_head_timestamp_task<N, P>(
+    state: Arc<RwLock<StateSpace>>,
+    provider: P,
+) where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    const HEAD_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+    loop {
+        match provider.subscribe_blocks().await {
+            Ok(subscription) => {
+                let mut stream = subscription.into_stream();
+                while let Some(header) = stream.next().await {
+                    let Ok(timestamp) = u32::try_from(header.timestamp()) else {
+                        continue;
+                    };
+                    let guard = state.read().await;
+                    for amm in guard.state.values() {
+                        if let AMM::MetadexSlipstreamV3Pool(pool) = amm.as_ref() {
+                            pool.observe_head_timestamp(timestamp);
+                        }
+                    }
+                }
+                warn!(
+                    target: "state_space::sync",
+                    "MetaDEX03 Slipstream head timestamp stream ended; reconnecting"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    target: "state_space::sync",
+                    error = %e,
+                    "MetaDEX03 Slipstream head timestamp subscription failed; retrying"
+                );
+            }
+        }
+        sleep(HEAD_RECONNECT_DELAY).await;
+    }
+}
+
 pub async fn start_slipstream_fee_sync_task<N, P>(
     state: Arc<RwLock<StateSpace>>,
     provider: P,

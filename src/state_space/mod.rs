@@ -1297,7 +1297,7 @@ impl<N, P> StateSpaceManager<N, P> {
     }
 
     async fn apply_logs_for_block_timed(
-        _provider: &P,
+        provider: &P,
         state: &Arc<RwLock<StateSpace>>,
         hooks: &HookRegistry<Vec<Address>>,
         block_num: u64,
@@ -1335,6 +1335,49 @@ impl<N, P> StateSpaceManager<N, P> {
 
         if logs.is_empty() {
             return Ok((vec![], ApplyLogsTiming::default()));
+        }
+
+        // 事件本身不携带区块时间；Slipstream 的 observation write / TWAP
+        // 动态费依赖 `log.block_timestamp`。部分 RPC/WS 不返回
+        // `blockTimestamp`，此时在应用日志前按块头补齐一次（每块最多一次 RPC，
+        // 且仅当至少一条日志缺失时才触发）。不要静默跳过时间相关的状态更新。
+        if logs.iter().any(|log| log.block_timestamp.is_none()) {
+            // Use eth_getBlockByNumber via raw_request so this stays generic over
+            // the network's BlockResponse/Header types. Only the timestamp field
+            // is needed (hex string).
+            let header: Result<Value, _> = provider
+                .raw_request(
+                    "eth_getBlockByNumber".into(),
+                    (alloy::eips::BlockNumberOrTag::Number(block_num), false),
+                )
+                .await;
+            match header {
+                Ok(header) => {
+                    let timestamp = header
+                        .get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+                    if let Some(timestamp) = timestamp {
+                        for log in &mut logs {
+                            if log.block_timestamp.is_none() {
+                                log.block_timestamp = Some(timestamp);
+                            }
+                        }
+                    } else {
+                        warn!(
+                            block = block_num,
+                            "block header missing timestamp; time-dependent updates may be skipped"
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        block = block_num,
+                        error = %e,
+                        "failed to fetch block header for log timestamp enrichment"
+                    );
+                }
+            }
         }
 
         let t_sort_start = Instant::now();
@@ -1906,6 +1949,40 @@ impl<N, P> StateSpaceManager<N, P> {
                     // apply_logs_for_block_timed 内显式提取应用，不会重复处理。
                     topic_addresses.insert(p.contract_address);
                     topic_signatures.insert(CALIBER_SWAP_EVENT);
+                }
+                AMM::MetadexBasicPool(p) => {
+                    if has_events {
+                        topic_addresses.insert(p.address);
+                        if !p.factory.is_zero() {
+                            topic_addresses.insert(p.factory);
+                        }
+                        if !p.fee_module.is_zero() {
+                            topic_addresses.insert(p.fee_module);
+                        }
+                        if !p.mev_tax_module.is_zero() {
+                            topic_addresses.insert(p.mev_tax_module);
+                        }
+                    }
+                }
+                AMM::MetadexSlipstreamV3Pool(p) => {
+                    if has_events {
+                        topic_addresses.insert(p.inner.address);
+                        if !p.factory.is_zero() {
+                            topic_addresses.insert(p.factory);
+                        }
+                        if !p.swap_hook.is_zero() {
+                            topic_addresses.insert(p.swap_hook);
+                        }
+                        if !p.default_swap_hook.is_zero() {
+                            topic_addresses.insert(p.default_swap_hook);
+                        }
+                        if !p.pool_swap_hook.is_zero() {
+                            topic_addresses.insert(p.pool_swap_hook);
+                        }
+                        if !p.mev_tax_module.is_zero() {
+                            topic_addresses.insert(p.mev_tax_module);
+                        }
+                    }
                 }
                 AMM::ElfomoFiPropPool(p) => {
                     // **只注册 Router**：唯一的日志状态源是 `ElfomoTrade`
@@ -2798,6 +2875,25 @@ where
             error!("No Slipstream FeeModule found from loaded pools; fee config sync disabled");
         }
 
+        // MetaDEX03 Slipstream V3: keep the latest head timestamp on each pool.
+        // Fee calculation itself is lazy (inside simulate_swap); this task only
+        // updates an atomic and performs no per-block TWAP recomputation.
+        let has_metadex_slipstream_v3 = {
+            let guard = state_space.read().await;
+            guard
+                .state
+                .values()
+                .any(|amm| matches!(amm.as_ref(), AMM::MetadexSlipstreamV3Pool(_)))
+        };
+        if has_metadex_slipstream_v3 {
+            tokio::spawn(
+                sync_services::start_metadex_slipstream_v3_head_timestamp_task(
+                    state_space.clone(),
+                    self.provider.clone(),
+                ),
+            );
+        }
+
         // Curve pools: StableSwap runtime refresh plus CryptoSwap oracle/runtime refresh
         if let Some(interval) = self.curve_sync_interval.or(non_event_interval) {
             tokio::spawn(sync_services::start_curve_rate_sync_task(
@@ -3041,6 +3137,153 @@ impl StateSpace {
         has_router_match.then_some(targets)
     }
 
+    /// Resolve MetaDEX03 Basic events emitted by non-pool contracts.
+    ///
+    /// - `SetCustomFee` is emitted by the fee module with the pool in topic1.
+    /// - `SetDefaultFee` / `SetFeeModule` / `SetMevTaxModule` / `SetPauseState` /
+    ///   `SetExactOutFeeQuoter` are emitted by the factory and apply to all Basic
+    ///   pools using that factory.
+    /// - `MultiplierSet` / `MinThresholdSet` / `BaseFeeFactorSet` are emitted by
+    ///   the MEV tax module and apply to all Basic pools using that module.
+    fn resolve_metadex_basic_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::metadex_basic::ICustomFeeModule as BasicFeeModule;
+        use crate::amms::metadex_basic::IMetadexBasicFactory as BasicFactory;
+        use crate::amms::metadex_basic::IMetadexBasicMevTaxModule as BasicMevTax;
+
+        let topic0 = topics.first()?;
+
+        if *topic0 == BasicFeeModule::SetCustomFee::SIGNATURE_HASH {
+            let pool_address = Address::from_word(*topics.get(1)?);
+            let matches_module = matches!(
+                self.state.get(&pool_address).map(Arc::as_ref),
+                Some(AMM::MetadexBasicPool(pool)) if pool.fee_module == log_address
+            );
+            return matches_module.then(|| vec![pool_address]);
+        }
+
+        let is_factory_event = matches!(
+            *topic0,
+            BasicFactory::SetDefaultFee::SIGNATURE_HASH
+                | BasicFactory::SetFeeModule::SIGNATURE_HASH
+                | BasicFactory::SetMevTaxModule::SIGNATURE_HASH
+                | BasicFactory::SetPauseState::SIGNATURE_HASH
+                | BasicFactory::SetExactOutFeeQuoter::SIGNATURE_HASH
+        );
+        if is_factory_event {
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(address, amm)| match amm.as_ref() {
+                    AMM::MetadexBasicPool(pool) if pool.factory == log_address => Some(*address),
+                    _ => None,
+                })
+                .collect();
+            return (!targets.is_empty()).then_some(targets);
+        }
+
+        let is_mev_event = matches!(
+            *topic0,
+            BasicMevTax::MultiplierSet::SIGNATURE_HASH
+                | BasicMevTax::MinThresholdSet::SIGNATURE_HASH
+                | BasicMevTax::BaseFeeFactorSet::SIGNATURE_HASH
+        );
+        if is_mev_event {
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(address, amm)| match amm.as_ref() {
+                    AMM::MetadexBasicPool(pool) if pool.mev_tax_module == log_address => {
+                        Some(*address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            return (!targets.is_empty()).then_some(targets);
+        }
+
+        None
+    }
+
+    /// Resolve MetaDEX03 Slipstream V3 events emitted by non-pool contracts.
+    fn resolve_metadex_slipstream_v3_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::metadex_slipstream_v3::IMetadexSlipstreamV3FactoryEvents as ClFactory;
+        use crate::amms::metadex_slipstream_v3::IMetadexSlipstreamV3HookEvents as ClHook;
+
+        let topic0 = topics.first()?;
+
+        let per_pool_hook_event = matches!(
+            *topic0,
+            ClHook::CustomFeeSet::SIGNATURE_HASH
+                | ClHook::FeeCapSet::SIGNATURE_HASH
+                | ClHook::ScalingFactorSet::SIGNATURE_HASH
+                | ClHook::DynamicFeeReset::SIGNATURE_HASH
+                | ClHook::InitialFeeSet::SIGNATURE_HASH
+                | ClHook::InitialFeeDisabled::SIGNATURE_HASH
+        );
+        if per_pool_hook_event {
+            let pool_address = Address::from_word(*topics.get(1)?);
+            let matches_hook = matches!(
+                self.state.get(&pool_address).map(Arc::as_ref),
+                Some(AMM::MetadexSlipstreamV3Pool(pool)) if pool.swap_hook == log_address
+            );
+            return matches_hook.then(|| vec![pool_address]);
+        }
+
+        let global_hook_event = matches!(
+            *topic0,
+            ClHook::DefaultScalingFactorSet::SIGNATURE_HASH
+                | ClHook::DefaultFeeCapSet::SIGNATURE_HASH
+                | ClHook::SecondsAgoSet::SIGNATURE_HASH
+                | ClHook::MevTaxModuleSet::SIGNATURE_HASH
+        );
+        if global_hook_event {
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(address, amm)| match amm.as_ref() {
+                    AMM::MetadexSlipstreamV3Pool(pool) if pool.swap_hook == log_address => {
+                        Some(*address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            return (!targets.is_empty()).then_some(targets);
+        }
+
+        if *topic0 == ClFactory::PoolSwapHookChanged::SIGNATURE_HASH {
+            let pool_address = Address::from_word(*topics.get(1)?);
+            let matches_factory = matches!(
+                self.state.get(&pool_address).map(Arc::as_ref),
+                Some(AMM::MetadexSlipstreamV3Pool(pool)) if pool.factory == log_address
+            );
+            return matches_factory.then(|| vec![pool_address]);
+        }
+
+        if *topic0 == ClFactory::DefaultSwapHookChanged::SIGNATURE_HASH {
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(address, amm)| match amm.as_ref() {
+                    AMM::MetadexSlipstreamV3Pool(pool) if pool.factory == log_address => {
+                        Some(*address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            return (!targets.is_empty()).then_some(targets);
+        }
+
+        None
+    }
+
     /// 解析 BinaryFi 事件（Swap / Update）命中的虚拟子池地址集合。
     ///
     /// 虚拟化后 StateSpace 中不再有真实地址 key：Swap 事件（topics[2]/topics[3] 为
@@ -3210,6 +3453,14 @@ impl StateSpace {
             let mut target_addresses: Vec<Address> = Vec::new();
             if direct_hit {
                 target_addresses.push(address);
+            } else if let Some(metadex_basic_targets) =
+                self.resolve_metadex_basic_targets(address, log.topics())
+            {
+                target_addresses.extend(metadex_basic_targets);
+            } else if let Some(metadex_slipstream_targets) =
+                self.resolve_metadex_slipstream_v3_targets(address, log.topics())
+            {
+                target_addresses.extend(metadex_slipstream_targets);
             } else if log.topics().len() == 1 {
                 // 单 topic 事件（如 BinaryFi FeeUpdated）：非池地址直命中，
                 // 需单独尝试 BinaryFi engine 事件路由（Update/Swap 均在 >=2 分支）
@@ -3894,6 +4145,105 @@ mod tests {
         ];
 
         assert_eq!(state.resolve_slipstream_fee_event_pool(&topics), None);
+    }
+
+    #[test]
+    fn metadex_basic_custom_fee_event_routes_to_pool() {
+        let pool_address = address!("1111111111111111111111111111111111111111");
+        let fee_module = address!("2222222222222222222222222222222222222222");
+        let mut state = StateSpace::default();
+        let mut pool = crate::amms::metadex_basic::MetadexBasicPool::new(pool_address);
+        pool.fee_module = fee_module;
+        state.insert_amm(AMM::MetadexBasicPool(pool));
+
+        let topics = vec![
+            crate::amms::metadex_basic::ICustomFeeModule::SetCustomFee::SIGNATURE_HASH,
+            pool_address.into_word(),
+        ];
+        assert_eq!(
+            state.resolve_metadex_basic_targets(fee_module, &topics),
+            Some(vec![pool_address])
+        );
+        assert_eq!(
+            state.resolve_metadex_basic_targets(
+                address!("3333333333333333333333333333333333333333"),
+                &topics
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn metadex_basic_factory_event_routes_to_all_pools_of_factory() {
+        let factory = address!("4444444444444444444444444444444444444444");
+        let pool_a = address!("1111111111111111111111111111111111111111");
+        let pool_b = address!("2222222222222222222222222222222222222222");
+        let other_pool = address!("3333333333333333333333333333333333333333");
+        let other_factory = address!("5555555555555555555555555555555555555555");
+
+        let mut state = StateSpace::default();
+        for (address, f) in [
+            (pool_a, factory),
+            (pool_b, factory),
+            (other_pool, other_factory),
+        ] {
+            let mut pool = crate::amms::metadex_basic::MetadexBasicPool::new(address);
+            pool.factory = f;
+            state.insert_amm(AMM::MetadexBasicPool(pool));
+        }
+
+        let topics =
+            vec![crate::amms::metadex_basic::IMetadexBasicFactory::SetDefaultFee::SIGNATURE_HASH];
+        let mut targets = state
+            .resolve_metadex_basic_targets(factory, &topics)
+            .expect("factory event should route to Basic pools");
+        targets.sort();
+        let mut expected = vec![pool_a, pool_b];
+        expected.sort();
+        assert_eq!(targets, expected);
+    }
+
+    #[test]
+    fn metadex_slipstream_hook_config_events_route() {
+        use crate::amms::metadex_slipstream_v3::{
+            IMetadexSlipstreamV3FactoryEvents, IMetadexSlipstreamV3HookEvents,
+            MetadexSlipstreamV3Pool,
+        };
+
+        let pool_address = address!("1111111111111111111111111111111111111111");
+        let hook = address!("2222222222222222222222222222222222222222");
+        let factory = address!("3333333333333333333333333333333333333333");
+        let mut state = StateSpace::default();
+        let mut pool = MetadexSlipstreamV3Pool::new(pool_address);
+        pool.swap_hook = hook;
+        pool.factory = factory;
+        state.insert_amm(AMM::MetadexSlipstreamV3Pool(pool));
+
+        let custom_topics = vec![
+            IMetadexSlipstreamV3HookEvents::CustomFeeSet::SIGNATURE_HASH,
+            pool_address.into_word(),
+        ];
+        assert_eq!(
+            state.resolve_metadex_slipstream_v3_targets(hook, &custom_topics),
+            Some(vec![pool_address])
+        );
+        assert_eq!(
+            state.resolve_metadex_slipstream_v3_targets(factory, &custom_topics),
+            None
+        );
+
+        let global_topics = vec![IMetadexSlipstreamV3HookEvents::SecondsAgoSet::SIGNATURE_HASH];
+        assert_eq!(
+            state.resolve_metadex_slipstream_v3_targets(hook, &global_topics),
+            Some(vec![pool_address])
+        );
+
+        let factory_topics =
+            vec![IMetadexSlipstreamV3FactoryEvents::DefaultSwapHookChanged::SIGNATURE_HASH];
+        assert_eq!(
+            state.resolve_metadex_slipstream_v3_targets(factory, &factory_topics),
+            Some(vec![pool_address])
+        );
     }
 
     #[test]
