@@ -6,6 +6,8 @@ use crate::amms::curve_ng::{
     GetCurveNGTwoCryptoRuntimeDataBatchRequest, TriCryptoRuntimeData, TwoCryptoRuntimeData,
 };
 use crate::amms::error::AMMError;
+use crate::amms::metadex_basic::MetadexBasicPool;
+use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use crate::amms::pancake_v3::GetPancakeV3PoolSlot0BatchRequest;
 use crate::amms::uniswap_v2::GetV2LikeReservesProbeBatchRequest;
 use crate::amms::uniswap_v3::GetUniswapV3PoolSlot0BatchRequest;
@@ -71,6 +73,15 @@ struct V2LikeProbeSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetadexBasicProbeSnapshot {
+    reserve_0: U256,
+    reserve_1: U256,
+    fee: u32,
+    paused: bool,
+    stable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct V4LiteProbeSnapshot {
     sqrt_price: U256,
     tick: i32,
@@ -85,6 +96,8 @@ enum DriftProbeKind {
     Slipstream,
     CurveNGStable,
     CurveNGCrypto,
+    MetadexBasic,
+    MetadexSlipstreamV3,
 }
 
 impl DriftProbeKind {
@@ -95,7 +108,9 @@ impl DriftProbeKind {
             DriftProbeKind::V4Like => DriftProbeKind::Slipstream,
             DriftProbeKind::Slipstream => DriftProbeKind::CurveNGStable,
             DriftProbeKind::CurveNGStable => DriftProbeKind::CurveNGCrypto,
-            DriftProbeKind::CurveNGCrypto => DriftProbeKind::V2Like,
+            DriftProbeKind::CurveNGCrypto => DriftProbeKind::MetadexBasic,
+            DriftProbeKind::MetadexBasic => DriftProbeKind::MetadexSlipstreamV3,
+            DriftProbeKind::MetadexSlipstreamV3 => DriftProbeKind::V2Like,
         }
     }
 }
@@ -1380,6 +1395,28 @@ impl<N, P> StateSpaceManager<N, P> {
         }
     }
 
+    fn local_metadex_basic_probe_snapshot(amm: &AMM) -> Option<MetadexBasicProbeSnapshot> {
+        match amm {
+            AMM::MetadexBasicPool(pool) => Some(MetadexBasicProbeSnapshot {
+                reserve_0: pool.reserve_0,
+                reserve_1: pool.reserve_1,
+                fee: pool.fee,
+                paused: pool.paused,
+                stable: pool.stable,
+            }),
+            _ => None,
+        }
+    }
+
+    fn local_metadex_slipstream_probe_snapshot(
+        amm: &AMM,
+    ) -> Option<crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3ProbeSnapshot> {
+        match amm {
+            AMM::MetadexSlipstreamV3Pool(pool) => Some(pool.probe_snapshot()),
+            _ => None,
+        }
+    }
+
     fn local_v4_lite_probe_snapshot(amm: &AMM) -> Option<V4LiteProbeSnapshot> {
         match amm {
             AMM::UniswapV4Pool(pool) => Some(V4LiteProbeSnapshot {
@@ -1660,6 +1697,51 @@ impl<N, P> StateSpaceManager<N, P> {
                 },
             );
         }
+    }
+
+    async fn fetch_metadex_basic_probe_snapshots_batch(
+        provider: &P,
+        targets: &[(Address, Variant)],
+        block: u64,
+    ) -> Result<HashMap<Address, MetadexBasicProbeSnapshot>, AMMError>
+    where
+        P: Provider<N> + Clone,
+        N: Network,
+    {
+        let addresses: Vec<Address> = targets
+            .iter()
+            .filter_map(|(address, variant)| match variant {
+                Variant::MetadexBasicPool => Some(*address),
+                _ => None,
+            })
+            .collect();
+
+        if addresses.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let amms = addresses
+            .iter()
+            .map(|address| AMM::MetadexBasicPool(MetadexBasicPool::new(*address)))
+            .collect();
+        let fetched =
+            MetadexBasicPool::init_batch(amms, BlockId::from(block), provider.clone()).await?;
+        let mut snapshots = HashMap::with_capacity(fetched.len());
+        for amm in fetched {
+            if let AMM::MetadexBasicPool(pool) = amm {
+                snapshots.insert(
+                    pool.address,
+                    MetadexBasicProbeSnapshot {
+                        reserve_0: pool.reserve_0,
+                        reserve_1: pool.reserve_1,
+                        fee: pool.fee,
+                        paused: pool.paused,
+                        stable: pool.stable,
+                    },
+                );
+            }
+        }
+        Ok(snapshots)
     }
 
     async fn fetch_v2_like_probe_snapshots_batch(
@@ -2068,12 +2150,16 @@ impl<N, P> StateSpaceManager<N, P> {
         let mut cached_slipstream_addresses: Vec<Address> = Vec::new();
         let mut cached_curve_ng_stable_addresses: Vec<Address> = Vec::new();
         let mut cached_curve_ng_crypto_addresses: Vec<Address> = Vec::new();
+        let mut cached_metadex_basic_addresses: Vec<Address> = Vec::new();
+        let mut cached_metadex_slipstream_addresses: Vec<Address> = Vec::new();
         let mut v2_like_cursor: usize = 0;
         let mut v3_cursor: usize = 0;
         let mut v4_like_cursor: usize = 0;
         let mut slipstream_cursor: usize = 0;
         let mut curve_ng_stable_cursor: usize = 0;
         let mut curve_ng_crypto_cursor: usize = 0;
+        let mut metadex_basic_cursor: usize = 0;
+        let mut metadex_slipstream_cursor: usize = 0;
         let mut active_kind = DriftProbeKind::V2Like;
         let mut last_cache_refresh: Option<Instant> = None;
 
@@ -2104,6 +2190,14 @@ impl<N, P> StateSpaceManager<N, P> {
                 pool: CurveNGPool,
                 local: CurveNGCryptoProbeSnapshot,
             },
+            MetadexBasic {
+                address: Address,
+                local: MetadexBasicProbeSnapshot,
+            },
+            MetadexSlipstreamV3 {
+                address: Address,
+                local: crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3ProbeSnapshot,
+            },
         }
 
         loop {
@@ -2124,7 +2218,9 @@ impl<N, P> StateSpaceManager<N, P> {
                     && cached_v4_like_addresses.is_empty()
                     && cached_slipstream_addresses.is_empty()
                     && cached_curve_ng_stable_addresses.is_empty()
-                    && cached_curve_ng_crypto_addresses.is_empty())
+                    && cached_curve_ng_crypto_addresses.is_empty()
+                    && cached_metadex_basic_addresses.is_empty()
+                    && cached_metadex_slipstream_addresses.is_empty())
             {
                 let guard = state.read().await;
                 cached_v2_like_addresses.clear();
@@ -2133,6 +2229,8 @@ impl<N, P> StateSpaceManager<N, P> {
                 cached_slipstream_addresses.clear();
                 cached_curve_ng_stable_addresses.clear();
                 cached_curve_ng_crypto_addresses.clear();
+                cached_metadex_basic_addresses.clear();
+                cached_metadex_slipstream_addresses.clear();
                 for (addr, amm) in &guard.state {
                     match amm.as_ref() {
                         AMM::UniswapV2Pool(_)
@@ -2146,6 +2244,10 @@ impl<N, P> StateSpaceManager<N, P> {
                             cached_v4_like_addresses.push(*addr)
                         }
                         AMM::AerodromeSlipstreamPool(_) => cached_slipstream_addresses.push(*addr),
+                        AMM::MetadexBasicPool(_) => cached_metadex_basic_addresses.push(*addr),
+                        AMM::MetadexSlipstreamV3Pool(_) => {
+                            cached_metadex_slipstream_addresses.push(*addr)
+                        }
                         AMM::CurveNGPool(pool)
                             if pool.pool_type.is_stable() && pool.n_coins > 0 =>
                         {
@@ -2165,6 +2267,8 @@ impl<N, P> StateSpaceManager<N, P> {
                 cached_slipstream_addresses.sort_unstable();
                 cached_curve_ng_stable_addresses.sort_unstable();
                 cached_curve_ng_crypto_addresses.sort_unstable();
+                cached_metadex_basic_addresses.sort_unstable();
+                cached_metadex_slipstream_addresses.sort_unstable();
                 if v2_like_cursor >= cached_v2_like_addresses.len() {
                     v2_like_cursor = 0;
                 }
@@ -2183,6 +2287,12 @@ impl<N, P> StateSpaceManager<N, P> {
                 if curve_ng_crypto_cursor >= cached_curve_ng_crypto_addresses.len() {
                     curve_ng_crypto_cursor = 0;
                 }
+                if metadex_basic_cursor >= cached_metadex_basic_addresses.len() {
+                    metadex_basic_cursor = 0;
+                }
+                if metadex_slipstream_cursor >= cached_metadex_slipstream_addresses.len() {
+                    metadex_slipstream_cursor = 0;
+                }
                 last_cache_refresh = Some(now);
             }
 
@@ -2194,9 +2304,13 @@ impl<N, P> StateSpaceManager<N, P> {
                 DriftProbeKind::Slipstream => &cached_slipstream_addresses,
                 DriftProbeKind::CurveNGStable => &cached_curve_ng_stable_addresses,
                 DriftProbeKind::CurveNGCrypto => &cached_curve_ng_crypto_addresses,
+                DriftProbeKind::MetadexBasic => &cached_metadex_basic_addresses,
+                DriftProbeKind::MetadexSlipstreamV3 => &cached_metadex_slipstream_addresses,
             };
             let mut attempts = 0;
-            while selected_addresses.is_empty() && attempts < 5 {
+            // Probe kinds: V2Like, V3Like, V4Like, Slipstream, CurveNGStable,
+            // CurveNGCrypto, MetadexBasic, MetadexSlipstreamV3. Try every kind.
+            while selected_addresses.is_empty() && attempts < 8 {
                 selected_kind = selected_kind.next();
                 selected_addresses = match selected_kind {
                     DriftProbeKind::V2Like => &cached_v2_like_addresses,
@@ -2205,6 +2319,8 @@ impl<N, P> StateSpaceManager<N, P> {
                     DriftProbeKind::Slipstream => &cached_slipstream_addresses,
                     DriftProbeKind::CurveNGStable => &cached_curve_ng_stable_addresses,
                     DriftProbeKind::CurveNGCrypto => &cached_curve_ng_crypto_addresses,
+                    DriftProbeKind::MetadexBasic => &cached_metadex_basic_addresses,
+                    DriftProbeKind::MetadexSlipstreamV3 => &cached_metadex_slipstream_addresses,
                 };
                 attempts += 1;
             }
@@ -2220,6 +2336,8 @@ impl<N, P> StateSpaceManager<N, P> {
                 DriftProbeKind::Slipstream => &mut slipstream_cursor,
                 DriftProbeKind::CurveNGStable => &mut curve_ng_stable_cursor,
                 DriftProbeKind::CurveNGCrypto => &mut curve_ng_crypto_cursor,
+                DriftProbeKind::MetadexBasic => &mut metadex_basic_cursor,
+                DriftProbeKind::MetadexSlipstreamV3 => &mut metadex_slipstream_cursor,
             };
             if *cursor >= selected_addresses.len() {
                 *cursor = 0;
@@ -2245,6 +2363,8 @@ impl<N, P> StateSpaceManager<N, P> {
                     AMM::UniswapV3Pool(_) | AMM::PancakeV3Pool(_) => DriftProbeKind::V3Like,
                     AMM::UniswapV4Pool(_) | AMM::PancakeInfinityPool(_) => DriftProbeKind::V4Like,
                     AMM::AerodromeSlipstreamPool(_) => DriftProbeKind::Slipstream,
+                    AMM::MetadexBasicPool(_) => DriftProbeKind::MetadexBasic,
+                    AMM::MetadexSlipstreamV3Pool(_) => DriftProbeKind::MetadexSlipstreamV3,
                     AMM::CurveNGPool(pool) if pool.pool_type.is_stable() && pool.n_coins > 0 => {
                         DriftProbeKind::CurveNGStable
                     }
@@ -2265,6 +2385,26 @@ impl<N, P> StateSpaceManager<N, P> {
                             address,
                             local: snapshot,
                             variant: amm_ref.variant(),
+                        }
+                    }
+                    DriftProbeKind::MetadexBasic => {
+                        let Some(snapshot) = Self::local_metadex_basic_probe_snapshot(amm_ref)
+                        else {
+                            continue;
+                        };
+                        DueProbe::MetadexBasic {
+                            address,
+                            local: snapshot,
+                        }
+                    }
+                    DriftProbeKind::MetadexSlipstreamV3 => {
+                        let Some(snapshot) = Self::local_metadex_slipstream_probe_snapshot(amm_ref)
+                        else {
+                            continue;
+                        };
+                        DueProbe::MetadexSlipstreamV3 {
+                            address,
+                            local: snapshot,
                         }
                     }
                     DriftProbeKind::CurveNGCrypto => {
@@ -2370,6 +2510,8 @@ impl<N, P> StateSpaceManager<N, P> {
             let mut v4_due = Vec::new();
             let mut curve_due = Vec::new();
             let mut curve_crypto_due = Vec::new();
+            let mut metadex_basic_due = Vec::new();
+            let mut metadex_slipstream_due = Vec::new();
             for item in due {
                 match item {
                     DueProbe::V2Like {
@@ -2392,6 +2534,12 @@ impl<N, P> StateSpaceManager<N, P> {
                     } => v4_due.push((address, local, variant, manager_address, pool_id)),
                     DueProbe::CurveNGStable { pool, local } => curve_due.push((pool, local)),
                     DueProbe::CurveNGCrypto { pool, local } => curve_crypto_due.push((pool, local)),
+                    DueProbe::MetadexBasic { address, local } => {
+                        metadex_basic_due.push((address, local))
+                    }
+                    DueProbe::MetadexSlipstreamV3 { address, local } => {
+                        metadex_slipstream_due.push((address, local))
+                    }
                 }
             }
 
@@ -2615,6 +2763,93 @@ impl<N, P> StateSpaceManager<N, P> {
                             count = v4_targets.len(),
                             "drift_probe: V4Lite batch failed: {}", e
                         );
+                    }
+                }
+            }
+
+            if !metadex_basic_due.is_empty() {
+                let targets: Vec<(Address, Variant)> = metadex_basic_due
+                    .iter()
+                    .map(|(address, _)| (*address, Variant::MetadexBasicPool))
+                    .collect();
+                match Self::fetch_metadex_basic_probe_snapshots_batch(
+                    &provider, &targets, canonical,
+                )
+                .await
+                {
+                    Ok(remote_by_address) => {
+                        for (address, local) in metadex_basic_due {
+                            let Some(remote) = remote_by_address.get(&address) else {
+                                continue;
+                            };
+                            if local != *remote {
+                                warn!(
+                                    ?address,
+                                    local_reserve_0 = ?local.reserve_0,
+                                    local_reserve_1 = ?local.reserve_1,
+                                    remote_reserve_0 = ?remote.reserve_0,
+                                    remote_reserve_1 = ?remote.reserve_1,
+                                    local_fee = local.fee,
+                                    remote_fee = remote.fee,
+                                    local_paused = local.paused,
+                                    remote_paused = remote.paused,
+                                    "drift_probe: MetaDEX03 Basic state drift detected; enqueueing resync"
+                                );
+                                enqueue_resync.push(address);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            count = targets.len(),
+                            "drift_probe: MetaDEX03 Basic batch failed: {}", e
+                        );
+                    }
+                }
+            }
+
+            if !metadex_slipstream_due.is_empty() {
+                let addresses: Vec<Address> = metadex_slipstream_due
+                    .iter()
+                    .map(|(address, _)| *address)
+                    .collect();
+                match MetadexSlipstreamV3Pool::fetch_probe_snapshots_batch(
+                    provider.clone(),
+                    addresses,
+                    BlockId::from(canonical),
+                )
+                .await
+                {
+                    Ok(remote_by_address) => {
+                        for (address, local) in metadex_slipstream_due {
+                            let Some(remote) = remote_by_address.get(&address) else {
+                                continue;
+                            };
+                            if local != *remote {
+                                warn!(
+                                    ?address,
+                                    local_sqrt_price = ?local.sqrt_price,
+                                    remote_sqrt_price = ?remote.sqrt_price,
+                                    local_tick = local.tick,
+                                    remote_tick = remote.tick,
+                                    local_liquidity = local.liquidity,
+                                    remote_liquidity = remote.liquidity,
+                                    local_base_fee = local.base_fee,
+                                    remote_base_fee = remote.base_fee,
+                                    local_fee_cap = local.fee_cap,
+                                    remote_fee_cap = remote.fee_cap,
+                                    local_scaling = local.scaling_factor,
+                                    remote_scaling = remote.scaling_factor,
+                                    local_hook = ?local.swap_hook,
+                                    remote_hook = ?remote.swap_hook,
+                                    "drift_probe: MetaDEX03 Slipstream V3 state drift detected; enqueueing resync"
+                                );
+                                enqueue_resync.push(address);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("drift_probe: MetaDEX03 Slipstream V3 batch failed: {}", e);
                     }
                 }
             }

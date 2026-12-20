@@ -14,6 +14,8 @@ use crate::amms::erc_4626::ERC4626Vault;
 use crate::amms::fermi_prop::factory::FermiPropFactory;
 use crate::amms::fermi_prop::FermiPropPool;
 use crate::amms::fluid_dex::FluidDexFactory;
+use crate::amms::metadex_basic::MetadexBasicPool;
+use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use crate::amms::pancake_infinity::factory::PancakeInfinityFactory;
 use crate::amms::pancake_v2::PancakeV2Factory;
 use crate::amms::pancake_v3::PancakeV3Factory;
@@ -170,6 +172,12 @@ impl Variant {
             Variant::FermiPropPool => {
                 FermiPropPool::init_batch::<N, _>(amms, to_block, provider).await
             }
+            Variant::MetadexBasicPool => {
+                MetadexBasicPool::init_batch::<N, _>(amms, to_block, provider).await
+            }
+            Variant::MetadexSlipstreamV3Pool => {
+                MetadexSlipstreamV3Pool::init_batch::<N, _>(amms, to_block, provider).await
+            }
         }
     }
 
@@ -259,6 +267,12 @@ impl Variant {
             }
             Variant::FermiPropPool => {
                 FermiPropPool::init_batch::<N, _>(amms, to_block, provider).await
+            }
+            Variant::MetadexBasicPool => {
+                MetadexBasicPool::sync_all_pools::<N, _>(amms, to_block, provider).await
+            }
+            Variant::MetadexSlipstreamV3Pool => {
+                MetadexSlipstreamV3Pool::sync_all_pools::<N, _>(amms, to_block, provider).await
             }
         }
     }

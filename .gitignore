@@ -30,3 +30,5 @@ contracts/src/flattened/
 # Python artifacts
 __pycache__/
 *.pyc
+
+.metadex-*

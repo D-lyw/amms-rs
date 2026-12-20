@@ -52,6 +52,9 @@ const TARGET_CONTRACTS: &[&str] = &[
     // Caliber
     "GetCaliberPropLadderBatchRequest",
     "GetBinaryFiPropStateBatchRequest",
+    "GetMetadexBasicPoolDataBatchRequest",
+    "GetMetadexSlipstreamV3PoolDataBatchRequest",
+    "GetMetadexSlipstreamV3PoolTickDataBatchRequest",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

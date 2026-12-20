@@ -44,6 +44,7 @@ Implements fully-replicated swap calculation logic for each supported protocol. 
 | **SKY Protocol** | DAI/USDS/USDC converters | Fixed-rate (DaiUsds 1:1) and fee-based (LitePSM) |
 | **Pendle** | PT/Underlying via SY intermediate | Time-decaying yield tokenization with implied rate |
 | **Caliber propAMM** | Ladder-based market maker | Piecewise linear pricing via batchQuote (Makina Protocol) |
+| **MetaDEX03 (Aero)** | Basic (Stable/Volatile), Slipstream V3 | New-generation Aero pools; pluggable dynamic swap-fee hook ([Basic](src/amms/metadex_basic/README.md), [Slipstream V3](src/amms/metadex_slipstream_v3/README.md)) |
 
 ---
 
