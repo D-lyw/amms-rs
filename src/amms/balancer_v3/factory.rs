@@ -11,7 +11,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::future::Future;
 
-use super::{BalancerV3Pool, BalancerV3PoolType, V3TokenState};
+use super::{BalancerV3Pool, BalancerV3PoolType, IVaultV3, V3TokenState};
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
     error::AMMError,
@@ -33,6 +33,7 @@ sol! {
         uint256 swapFee;
         address[] rateProviders;
         uint256[] rates;
+        bool isPoolPaused;
     }
 }
 
@@ -48,6 +49,29 @@ pub struct BalancerV3Factory {
     pub address: Address,
     pub creation_block: u64,
     pub vault_address: Address,
+}
+
+async fn fetch_vault_paused<N, P>(provider: P, chain_id: u64, block: BlockId) -> bool
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let Some(vault_address) = super::get_vault_address(chain_id) else {
+        return true;
+    };
+    let vault = IVaultV3::new(vault_address, provider);
+    match vault.isVaultPaused().block(block).call().await {
+        Ok(paused) => paused,
+        Err(e) => {
+            tracing::warn!(
+                target: "amms::balancer_v3::init_batch",
+                chain_id,
+                error = %e,
+                "Failed to read Vault pause state; treating Vault as paused"
+            );
+            true
+        }
+    }
 }
 
 impl BalancerV3Factory {
@@ -124,6 +148,7 @@ impl BalancerV3Factory {
         let chain_id = provider.get_chain_id().await?;
         let vault_explorer_address = super::get_vault_explorer_address(chain_id)
             .ok_or_else(|| AMMError::Msg(format!("Unsupported chain id: {}", chain_id)))?;
+        let vault_paused = fetch_vault_paused(provider.clone(), chain_id, block_number).await;
 
         let batch_size = 20;
         let mut futures = FuturesUnordered::new();
@@ -169,6 +194,11 @@ impl BalancerV3Factory {
             for data in pool_data_list {
                 if let Some(AMM::BalancerV3Pool(pool)) = synced_amms.get_mut(&data.poolAddress) {
                     pool.swap_fee = data.swapFee;
+                    pool.vault_paused = vault_paused;
+                    pool.pool_paused = data.isPoolPaused;
+                    if pool.is_paused() {
+                        pool.spot_prices.clear();
+                    }
 
                     match data.poolType {
                         0 => {
@@ -235,6 +265,7 @@ impl BalancerV3Factory {
         let chain_id = provider.get_chain_id().await?;
         let vault_explorer_address = super::get_vault_explorer_address(chain_id)
             .ok_or_else(|| AMMError::Msg(format!("Unsupported chain id: {}", chain_id)))?;
+        let vault_paused = fetch_vault_paused(provider.clone(), chain_id, block_number).await;
 
         let batch_size = 20;
         let mut futures = FuturesUnordered::new();
@@ -279,6 +310,8 @@ impl BalancerV3Factory {
             for data in pool_data_list {
                 if let Some(AMM::BalancerV3Pool(pool)) = synced_amms.get_mut(&data.poolAddress) {
                     pool.swap_fee = data.swapFee;
+                    pool.vault_paused = vault_paused;
+                    pool.pool_paused = data.isPoolPaused;
 
                     match data.poolType {
                         0 => {

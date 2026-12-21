@@ -71,6 +71,10 @@ pub enum BalancerV3Error {
     NotSupported(String),
     #[error("Math Error: {0}")]
     MathError(String),
+    #[error("Balancer V3 Vault is paused")]
+    VaultPaused,
+    #[error("Balancer V3 pool is paused")]
+    PoolPaused,
 }
 
 impl From<BalancerV2Error> for BalancerV3Error {
@@ -92,6 +96,10 @@ pub struct BalancerV3Pool {
     pub last_synced_block: u64,
     pub vault_address: Address,
     pub pool_type: BalancerV3PoolType,
+    #[serde(default)]
+    pub vault_paused: bool,
+    #[serde(default)]
+    pub pool_paused: bool,
     pub tokens: HashMap<Address, V3TokenState>,
     pub token_list: Vec<Address>,
     pub swap_fee: U256,
@@ -111,21 +119,6 @@ pub struct V3TokenState {
     pub scaling_factor: U256, // 10^(18-decimals) usually
     pub rate: U256,           // Rate provider rate, default 1e18
     pub rate_provider: Option<Address>,
-}
-
-sol! {
-    struct PoolData {
-        address poolAddress;
-        uint8 poolType;
-        address[] tokens;
-        uint8[] decimals;
-        uint256[] balances;
-        uint256[] weights;
-        uint256 amp;
-        uint256 swapFee;
-        address[] rateProviders;
-        uint256[] rates;
-    }
 }
 
 sol!(
@@ -174,6 +167,8 @@ sol!(
     #[derive(Debug, PartialEq, Eq)]
     #[sol(rpc)]
     contract IVaultV3 {
+        function isVaultPaused() external view returns (bool);
+
         event Swap(
             address indexed pool,
             address indexed tokenIn,
@@ -191,6 +186,9 @@ sol!(
             int256[] deltas,
             uint256[] protocolFeeAmounts
         );
+
+        event VaultPausedStateChanged(bool paused);
+        event PoolPausedStateChanged(address indexed pool, bool paused);
 
         // ERC4626 buffer events emitted by the Vault (not relevant to pool state sync)
         event Wrap(
@@ -249,6 +247,7 @@ sol!(
             uint256[] memory balancesRaw,
             uint256[] memory lastLiveBalances
         );
+        function isPoolPaused(address pool) external view returns (bool);
         function getPoolConfig(address pool) external view returns (PoolConfig memory poolConfig);
     }
 
@@ -263,6 +262,11 @@ sol!(
     }
 );
 
+pub const VAULT_PAUSED_STATE_CHANGED_SIGNATURE: B256 =
+    IVaultV3::VaultPausedStateChanged::SIGNATURE_HASH;
+pub const POOL_PAUSED_STATE_CHANGED_SIGNATURE: B256 =
+    IVaultV3::PoolPausedStateChanged::SIGNATURE_HASH;
+
 impl BalancerV3Pool {
     pub fn new(address: Address, vault_address: Address, pool_type: BalancerV3PoolType) -> Self {
         Self {
@@ -270,6 +274,8 @@ impl BalancerV3Pool {
             last_synced_block: 0,
             vault_address,
             pool_type,
+            vault_paused: false,
+            pool_paused: false,
             tokens: HashMap::new(),
             token_list: Vec::new(),
             swap_fee: U256::ZERO,
@@ -279,7 +285,25 @@ impl BalancerV3Pool {
         }
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.vault_paused || self.pool_paused
+    }
+
+    fn ensure_not_paused(&self) -> Result<(), BalancerV3Error> {
+        if self.vault_paused {
+            return Err(BalancerV3Error::VaultPaused);
+        }
+        if self.pool_paused {
+            return Err(BalancerV3Error::PoolPaused);
+        }
+        Ok(())
+    }
+
     pub(crate) fn update_spot_prices(&mut self) {
+        if self.is_paused() {
+            self.spot_prices.clear();
+            return;
+        }
         if self.token_list.len() < 2 {
             return;
         }
@@ -580,6 +604,8 @@ impl AutomatedMarketMaker for BalancerV3Pool {
         vec![
             IVaultV3::Swap::SIGNATURE_HASH,
             IVaultV3::PoolBalanceChanged::SIGNATURE_HASH,
+            IVaultV3::VaultPausedStateChanged::SIGNATURE_HASH,
+            IVaultV3::PoolPausedStateChanged::SIGNATURE_HASH,
         ]
     }
 
@@ -680,6 +706,40 @@ impl AutomatedMarketMaker for BalancerV3Pool {
                 liquidity_provider = ?pbc.liquidityProvider,
                 "PoolBalanceChanged"
             );
+        } else if topic0 == IVaultV3::VaultPausedStateChanged::SIGNATURE_HASH {
+            if !self.vault_address.is_zero() && log.address() != self.vault_address {
+                return Ok(SyncAction::None);
+            }
+            let event = IVaultV3::VaultPausedStateChanged::decode_raw_log(
+                log.topics(),
+                log.data().data.as_ref(),
+            )?;
+            self.vault_paused = event.paused;
+            self.spot_prices.clear();
+            tracing::warn!(
+                target = "amms::balancer_v3::sync",
+                pool = ?self.address,
+                vault_paused = self.vault_paused,
+                "VaultPausedStateChanged"
+            );
+        } else if topic0 == IVaultV3::PoolPausedStateChanged::SIGNATURE_HASH {
+            if !self.vault_address.is_zero() && log.address() != self.vault_address {
+                return Ok(SyncAction::None);
+            }
+            let event = IVaultV3::PoolPausedStateChanged::decode_raw_log(
+                log.topics(),
+                log.data().data.as_ref(),
+            )?;
+            if event.pool == self.address {
+                self.pool_paused = event.paused;
+                self.spot_prices.clear();
+                tracing::warn!(
+                    target = "amms::balancer_v3::sync",
+                    pool = ?self.address,
+                    pool_paused = self.pool_paused,
+                    "PoolPausedStateChanged"
+                );
+            }
         }
 
         self.update_spot_prices();
@@ -691,6 +751,9 @@ impl AutomatedMarketMaker for BalancerV3Pool {
     }
 
     fn has_sufficient_liquidity(&self) -> bool {
+        if self.is_paused() {
+            return false;
+        }
         // Simple heuristic: check if at least 2 tokens have meaningful balance
         let mut meaningful_tokens = 0;
         for token_state in self.tokens.values() {
@@ -727,6 +790,7 @@ impl AutomatedMarketMaker for BalancerV3Pool {
     }
 
     fn spot_price(&self, base_token: Address, quote_token: Address) -> Result<f64, AMMError> {
+        self.ensure_not_paused()?;
         // Try cache first
         if let Some(&price) = self.spot_prices.get(&(base_token, quote_token)) {
             // 价格有效性校验
@@ -746,6 +810,7 @@ impl AutomatedMarketMaker for BalancerV3Pool {
     }
 
     fn calculate_price(&self, base_token: Address, quote_token: Address) -> Result<f64, AMMError> {
+        self.ensure_not_paused()?;
         let token_in_state = self
             .tokens
             .get(&base_token)
@@ -815,6 +880,7 @@ impl AutomatedMarketMaker for BalancerV3Pool {
         quote_token: Address,
         amount_in: U256,
     ) -> Result<U256, AMMError> {
+        self.ensure_not_paused()?;
         let token_in_state = self
             .tokens
             .get(&base_token)
@@ -915,6 +981,7 @@ impl AutomatedMarketMaker for BalancerV3Pool {
         quote_token: Address,
         amount_out: U256,
     ) -> Result<U256, AMMError> {
+        self.ensure_not_paused()?;
         if amount_out.is_zero() {
             return Ok(U256::ZERO);
         }
@@ -1047,6 +1114,7 @@ impl AutomatedMarketMaker for BalancerV3Pool {
         quote_token: Address,
         amount_in: U256,
     ) -> Result<U256, AMMError> {
+        self.ensure_not_paused()?;
         let amount_out = self.simulate_swap(base_token, quote_token, amount_in)?;
 
         // Update balances
@@ -1185,6 +1253,44 @@ impl AutomatedMarketMaker for BalancerV3Pool {
 
         self.token_list = tokens.clone();
 
+        // Pause state is fail-closed: an unreadable Vault/Pool pause view blocks
+        // quotes rather than assuming the pool is tradable.
+        let vault_contract = IVaultV3::new(self.vault_address, provider.clone());
+        self.vault_paused = match vault_contract
+            .isVaultPaused()
+            .block(block_number)
+            .call()
+            .await
+        {
+            Ok(paused) => paused,
+            Err(e) => {
+                tracing::warn!(
+                    target: "amms::balancer_v3::init",
+                    pool = ?self.address,
+                    error = %e,
+                    "Failed to read Vault pause state; treating Vault as paused"
+                );
+                true
+            }
+        };
+        self.pool_paused = match vault_explorer
+            .isPoolPaused(self.address)
+            .block(block_number)
+            .call()
+            .await
+        {
+            Ok(paused) => paused,
+            Err(e) => {
+                tracing::warn!(
+                    target: "amms::balancer_v3::init",
+                    pool = ?self.address,
+                    error = %e,
+                    "Failed to read pool pause state; treating pool as paused"
+                );
+                true
+            }
+        };
+
         let mut aggregate_yield_fee_percentage = U256::ZERO;
         let mut pool_subject_to_yield_fees = false;
         if !explorer_failed {
@@ -1320,5 +1426,105 @@ impl AutomatedMarketMaker for BalancerV3Pool {
 
         self.update_spot_prices();
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use crate::amms::amm::AutomatedMarketMaker;
+    use alloy::primitives::{address, Log as PrimitiveLog};
+    use alloy::rpc::types::Log;
+    use alloy::sol_types::SolEvent;
+
+    fn pool(vault: Address) -> BalancerV3Pool {
+        BalancerV3Pool::new(
+            address!("1111111111111111111111111111111111111111"),
+            vault,
+            BalancerV3PoolType::Weighted,
+        )
+    }
+
+    fn log(vault: Address, data: alloy::primitives::LogData) -> Log {
+        Log {
+            inner: PrimitiveLog {
+                address: vault,
+                data,
+            },
+            block_hash: None,
+            block_number: Some(1),
+            block_timestamp: Some(1),
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: None,
+            removed: false,
+        }
+    }
+
+    #[test]
+    fn paused_pool_refuses_quotes_and_clears_spot_cache() {
+        let vault = address!("2222222222222222222222222222222222222222");
+        let token_a = address!("3333333333333333333333333333333333333333");
+        let token_b = address!("4444444444444444444444444444444444444444");
+
+        for (vault_paused, pool_paused, expected) in [
+            (true, false, BalancerV3Error::VaultPaused),
+            (false, true, BalancerV3Error::PoolPaused),
+        ] {
+            let mut p = pool(vault);
+            p.vault_paused = vault_paused;
+            p.pool_paused = pool_paused;
+            p.spot_prices.insert((token_a, token_b), 123.0);
+
+            assert!(matches!(
+                p.simulate_swap(token_a, token_b, U256::from(1)).unwrap_err(),
+                AMMError::BalancerV3Error(e) if e == expected
+            ));
+            assert!(matches!(
+                p.simulate_swap_exact_out(token_a, token_b, U256::from(1))
+                    .unwrap_err(),
+                AMMError::BalancerV3Error(e) if e == expected
+            ));
+            assert!(matches!(
+                p.spot_price(token_a, token_b).unwrap_err(),
+                AMMError::BalancerV3Error(e) if e == expected
+            ));
+            assert!(matches!(
+                p.calculate_price(token_a, token_b).unwrap_err(),
+                AMMError::BalancerV3Error(e) if e == expected
+            ));
+            assert!(!p.has_sufficient_liquidity());
+        }
+    }
+
+    #[test]
+    fn pause_events_update_flags_and_clear_cache() {
+        let vault = address!("2222222222222222222222222222222222222222");
+        let mut p = pool(vault);
+        let token_a = address!("3333333333333333333333333333333333333333");
+        let token_b = address!("4444444444444444444444444444444444444444");
+        p.spot_prices.insert((token_a, token_b), 123.0);
+
+        let vault_log = log(
+            vault,
+            IVaultV3::VaultPausedStateChanged { paused: true }.encode_log_data(),
+        );
+        p.sync(&vault_log).unwrap();
+        assert!(p.vault_paused);
+        assert!(!p.pool_paused);
+        assert!(p.spot_prices.is_empty());
+
+        p.spot_prices.insert((token_a, token_b), 123.0);
+        let pool_log = log(
+            vault,
+            IVaultV3::PoolPausedStateChanged {
+                pool: p.address,
+                paused: true,
+            }
+            .encode_log_data(),
+        );
+        p.sync(&pool_log).unwrap();
+        assert!(p.pool_paused);
+        assert!(p.spot_prices.is_empty());
     }
 }
