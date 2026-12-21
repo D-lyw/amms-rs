@@ -15,6 +15,7 @@ interface IVaultExplorer {
         uint256[] memory balancesRaw,
         uint256[] memory lastLiveBalances
     );
+    function isPoolPaused(address pool) external view returns (bool);
 }
 
 interface IBalancerV3Pool {
@@ -50,6 +51,7 @@ contract GetBalancerV3PoolDataBatchRequest {
         uint256 swapFee;
         address[] rateProviders;
         uint256[] rates;
+        bool isPoolPaused;
     }
 
     constructor(address vaultExplorer, address[] memory pools) {
@@ -170,6 +172,14 @@ contract GetBalancerV3PoolDataBatchRequest {
                 } else {
                     data[i].rates[j] = 1e18;
                 }
+            }
+
+            // Pause is fail-closed: if the effective pause view cannot be read,
+            // treat the pool as paused so it cannot produce executable quotes.
+            try IVaultExplorer(vaultExplorer).isPoolPaused(pool) returns (bool paused) {
+                data[i].isPoolPaused = paused;
+            } catch {
+                data[i].isPoolPaused = true;
             }
         }
 

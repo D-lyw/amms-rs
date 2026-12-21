@@ -3464,7 +3464,19 @@ impl StateSpace {
             } else if log.topics().len() == 1 {
                 // 单 topic 事件（如 BinaryFi FeeUpdated）：非池地址直命中，
                 // 需单独尝试 BinaryFi engine 事件路由（Update/Swap 均在 >=2 分支）
-                if let Some(binaryfi_targets) = self.resolve_binaryfi_targets(address, log.topics())
+                if Some(address) == balancer_v3::get_vault_address(self.chain_id)
+                    && log.topics()[0] == balancer_v3::VAULT_PAUSED_STATE_CHANGED_SIGNATURE
+                {
+                    target_addresses.extend(self.state.iter().filter_map(|(pool_address, amm)| {
+                        match amm.as_ref() {
+                            AMM::BalancerV3Pool(pool) if pool.vault_address == address => {
+                                Some(*pool_address)
+                            }
+                            _ => None,
+                        }
+                    }));
+                } else if let Some(binaryfi_targets) =
+                    self.resolve_binaryfi_targets(address, log.topics())
                 {
                     target_addresses.extend(binaryfi_targets);
                 }
@@ -3491,7 +3503,10 @@ impl StateSpace {
                 } else if Some(address) == balancer_v3::get_vault_address(self.chain_id) {
                     // Balancer V3: pool address is in topics[1]
                     let pool_address = Address::from_word(log.topics()[1]);
-                    if self.state.contains_key(&pool_address) {
+                    if matches!(
+                        self.state.get(&pool_address).map(Arc::as_ref),
+                        Some(AMM::BalancerV3Pool(pool)) if pool.vault_address == address
+                    ) {
                         target_addresses.push(pool_address);
                     }
                 } else if let Some(elfomo_targets) =
@@ -4952,6 +4967,60 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(pool.ladder.pos_forward, U256::ZERO);
+    }
+
+    #[test]
+    fn balancer_v3_global_pause_fans_out_to_all_pools() {
+        use crate::amms::balancer_v3::{BalancerV3Pool, BalancerV3PoolType};
+
+        let vault = crate::amms::balancer_v3::get_vault_address(1).unwrap();
+        let pool_a = address!("1111111111111111111111111111111111111111");
+        let pool_b = address!("2222222222222222222222222222222222222222");
+
+        let mut state = StateSpace {
+            chain_id: 1,
+            ..Default::default()
+        };
+        for pool_address in [pool_a, pool_b] {
+            state.insert_amm(AMM::BalancerV3Pool(BalancerV3Pool::new(
+                pool_address,
+                vault,
+                BalancerV3PoolType::Weighted,
+            )));
+        }
+
+        let data = {
+            let mut data = [0u8; 32];
+            data[31] = 1; // bool true
+            data.to_vec()
+        };
+        let log_data = LogData::new(
+            vec![crate::amms::balancer_v3::VAULT_PAUSED_STATE_CHANGED_SIGNATURE],
+            Bytes::from(data),
+        )
+        .unwrap();
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: vault,
+                data: log_data,
+            },
+            block_hash: None,
+            block_number: Some(1),
+            block_timestamp: Some(1),
+            transaction_hash: None,
+            transaction_index: Some(0),
+            log_index: Some(0),
+            removed: false,
+        };
+
+        let (affected, _, _) = state.sync(&[log]).unwrap();
+        assert_eq!(affected.len(), 2);
+        for pool_address in [pool_a, pool_b] {
+            match state.get(&pool_address).unwrap() {
+                AMM::BalancerV3Pool(pool) => assert!(pool.vault_paused),
+                _ => unreachable!(),
+            }
+        }
     }
 }
 

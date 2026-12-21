@@ -76,6 +76,13 @@ async fn run_swap_test(
 
     assert_eq!(pool.pool_type, pool_type);
     println!("Pool Initialized: {:?}", pool.address);
+    if pool.is_paused() {
+        println!(
+            "Skipping paused Balancer V3 pool {:?} at block {:?}",
+            pool.address, block_id
+        );
+        return Ok(());
+    }
 
     if pool.token_list.len() < 2 {
         println!("Pool has insufficient tokens");
@@ -192,6 +199,13 @@ where
 
     assert_eq!(pool.pool_type, pool_type);
     println!("Pool Initialized: {:?}", pool.address);
+    if pool.is_paused() {
+        println!(
+            "Skipping paused Balancer V3 pool {:?} at block {:?}",
+            pool.address, block_id
+        );
+        return Ok(());
+    }
 
     if pool.token_list.len() < 2 {
         println!("Pool has insufficient tokens");
@@ -344,6 +358,13 @@ where
 
     assert_eq!(pool.pool_type, pool_type);
     println!("Pool Initialized: {:?}", pool.address);
+    if pool.is_paused() {
+        println!(
+            "Skipping paused Balancer V3 pool {:?} at block {:?}",
+            pool.address, block_id
+        );
+        return Ok(());
+    }
 
     if pool.token_list.len() < 2 {
         println!("Pool has insufficient tokens");
@@ -1152,6 +1173,11 @@ async fn test_calculate_price() -> eyre::Result<()> {
     let mut pool = BalancerV3Pool::new(pool_address, vault_address, BalancerV3PoolType::Weighted);
 
     pool = pool.init(BlockId::latest(), provider.clone()).await?;
+
+    if pool.is_paused() {
+        println!("Skipping calculate_price: pool is paused");
+        return Ok(());
+    }
 
     // Use UNI and another token from the pool
     let uni = Address::from_str("0x1f9840a85d5af5bf1d1762f925bdaddc4201f984")?;
