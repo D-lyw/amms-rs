@@ -1,0 +1,8 @@
+# 仅在使用本仓库作为工作目录时生效，Cargo 不会把依赖 crate 的 .cargo
+# 配置传递给下游项目。
+#
+# 这样在 amms 仓库内运行 cargo build/test 仍会自动执行 Solidity codegen；
+# TokenJar 等外部项目编译 amms 时 AMMS_CODEGEN 未设置，build.rs 直接跳过
+# Foundry 和源码写入，只使用仓库中已提交的 ABI/bytecode。
+[env]
+AMMS_CODEGEN = "1"
