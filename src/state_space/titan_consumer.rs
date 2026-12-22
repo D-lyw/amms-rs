@@ -5,8 +5,8 @@
 //! `eth_getStorageAt` 校准 registry lane（断流/漏消息兜底）。
 //!
 //! 语义（详见 `docs/fermi_prop_internal.md` §6.4）：
-//! - lane 报价：以 Titan 流为准（链上 latest 过时），slot 单调守卫在上游，
-//!   `apply_titan_lane` 的 update_timestamp 守卫兜底；
+//! - lane 报价：以 Titan v2 流为准（链上 latest 过时），slot 单调守卫在上游，
+//!   per-pair `pairSequences` + `update_block` 守卫在应用层兜底；
 //! - vault ERC20 余额：不来自 Titan 流（快照 balance 为原生 ETH），
 //!   由链上事件账本 + 本任务 reconcile 校准；
 //! - 变化检测：快照应用后 `hooks.notify(affected)`（与 realtime 路径一致）。
@@ -24,7 +24,9 @@ use tracing::{debug, info, warn};
 
 use crate::amms::amm::AMM;
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
-use crate::amms::fermi_prop::{fermi_registry_lane_slot, FermiLane};
+use crate::amms::fermi_prop::{
+    fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane,
+};
 
 use super::hooks::HookRegistry;
 use super::titan_stream::{
@@ -66,6 +68,9 @@ async fn apply_snapshot_to_state(
 
     let mut affected = Vec::new();
     let mut lanes = 0usize;
+    let mut sequence_drops = 0usize;
+    let mut stale_rejected = 0usize;
+    let mut fermi_venues = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
@@ -74,6 +79,9 @@ async fn apply_snapshot_to_state(
             };
             let outcome = apply_titan_snapshot(pool, snapshot);
             lanes += outcome.lanes_applied;
+            sequence_drops += outcome.sequence_drops;
+            stale_rejected += outcome.stale_rejected;
+            fermi_venues += outcome.fermi_venue_updates;
             affected.extend(outcome.affected_pools);
         }
     }
@@ -83,6 +91,9 @@ async fn apply_snapshot_to_state(
             slot = ?snapshot.slot,
             block = ?snapshot.block_number,
             lanes,
+            fermi_venues,
+            sequence_drops,
+            stale_rejected,
             affected = affected.len(),
             "titan overrides applied to fermi pools"
         );
@@ -90,13 +101,14 @@ async fn apply_snapshot_to_state(
     affected
 }
 
-/// 链上校准：读 registry lane 槽位，链上比本地新则刷新（断流/漏消息兜底）。
+/// 链上校准：读当前 Oracle lane 槽位（price/meta），链上比本地新则刷新
+///（断流/漏消息兜底）。vault ERC20 余额不来自 Titan，仍走事件账本 + 周期校准。
 async fn reconcile_lanes<N, P>(state: &Arc<RwLock<StateSpace>>, provider: &P)
 where
     N: Network,
     P: Provider<N>,
 {
-    let pools: Vec<(Address, Address, Address, Address, Address)> = {
+    let pools: Vec<(Address, Address, Address, Address)> = {
         let guard = state.read().await;
         guard
             .state
@@ -104,8 +116,7 @@ where
             .filter_map(|(addr, amm)| match amm.as_ref() {
                 AMM::FermiPropPool(p) => Some((
                     *addr,
-                    p.engine_address,
-                    p.registry_address,
+                    p.oracle_address,
                     p.token_a,
                     p.token_b,
                 )),
@@ -117,10 +128,11 @@ where
         return;
     }
 
-    for (addr, engine, registry, token_a, token_b) in pools {
-        let slot = U256::from_be_bytes(fermi_registry_lane_slot(engine, token_a, token_b).0);
-        let word = match provider
-            .get_storage_at(registry, slot)
+    for (addr, oracle, token_a, token_b) in pools {
+        let price_slot = fermi_oracle_price_slot(token_a, token_b);
+        let meta_slot = fermi_oracle_meta_slot(token_a, token_b);
+        let price_word = match provider
+            .get_storage_at(oracle, U256::from_be_bytes(price_slot.0))
             .block_id(BlockId::latest())
             .await
         {
@@ -130,12 +142,17 @@ where
                     target: "state_space::titan_consumer",
                     pool = %addr,
                     error = %e,
-                    "titan reconcile: registry lane storage read failed"
+                    "titan reconcile: oracle lane price read failed"
                 );
                 continue;
             }
         };
-        let Some(lane) = FermiLane::from_slot_word(word) else {
+        let meta_word = provider
+            .get_storage_at(oracle, U256::from_be_bytes(meta_slot.0))
+            .block_id(BlockId::latest())
+            .await
+            .ok();
+        let Some(lane) = FermiLane::from_v2_slots(price_word, meta_word, 1) else {
             continue;
         };
 
@@ -143,24 +160,24 @@ where
         let Some(AMM::FermiPropPool(pool)) = guard.get_mut_cow(&addr) else {
             continue;
         };
-        if lane.update_timestamp > pool.lane.update_timestamp {
+        if lane.update_block > pool.lane.update_block {
             // 链上比本地新：流可能断线/漏消息，以链上为准刷新。
-            if pool.apply_titan_lane(lane) {
+            if pool.apply_titan_lane(lane, None) {
                 info!(
                     target: "state_space::titan_consumer",
                     pool = %addr,
-                    local_ts = pool.lane.update_timestamp,
-                    chain_ts = lane.update_timestamp,
+                    local_block = pool.lane.update_block,
+                    chain_block = lane.update_block,
                     "titan reconcile: onchain lane newer, refreshed"
                 );
             }
-        } else if lane.update_timestamp < pool.lane.update_timestamp {
+        } else if lane.update_block < pool.lane.update_block {
             // 流比链上新：正常（报价走私有流不上链），仅保留调试日志。
             debug!(
                 target: "state_space::titan_consumer",
                 pool = %addr,
-                local_ts = pool.lane.update_timestamp,
-                chain_ts = lane.update_timestamp,
+                local_block = pool.lane.update_block,
+                chain_block = lane.update_block,
                 "titan reconcile: stream ahead of onchain (expected)"
             );
         }
@@ -240,17 +257,14 @@ mod tests {
     }
 
     fn pool() -> FermiPropPool {
-        let mut p = FermiPropFactory::new_default(1, 1).skeleton(
+        FermiPropFactory::new_default(1, 1).skeleton(
             TokenPair {
-                token0: usdc(),
-                token1: weth(),
+                token0: weth(),
+                token1: usdc(),
                 active: true,
             },
             1,
-        );
-        p.token_a = weth();
-        p.token_b = usdc();
-        p
+        )
     }
 
     fn state_with_pool(p: FermiPropPool) -> Arc<RwLock<StateSpace>> {
@@ -264,27 +278,27 @@ mod tests {
         }))
     }
 
-    fn real_snapshot(price_e8: u64, ts: u32) -> Arc<TitanOverridesSnapshot> {
-        let slot_key = crate::amms::fermi_prop::fermi_registry_lane_slot(
-            pool().engine_address,
-            weth(),
-            usdc(),
-        );
-        let word = (U256::from(ts) << U256::from(224))
-            | (U256::from(0x01u64) << U256::from(216))
-            | U256::from(price_e8);
+    fn real_snapshot(price_e8: u64, update_block: u64, sequence: u64) -> Arc<TitanOverridesSnapshot> {
+        let price_slot = crate::amms::fermi_prop::fermi_oracle_price_slot(weth(), usdc());
+        let meta_slot = crate::amms::fermi_prop::fermi_oracle_meta_slot(weth(), usdc());
+        let meta = (U256::from(5000u64) << U256::from(192)) | U256::from(update_block);
         let payload = json!({
-            "slot": 15058570,
-            "blockNumber": 25821077,
-            "0xb1076fe3ab5e28005c7c323bac5ac06a680d452e": {
+            "venues": [{
+                "maker": "Fermi",
+                "quoteAddress": crate::amms::fermi_prop::FERMI_ROUTER_ADDRESS.to_string(),
+                "assetPairs": [{"token_1": weth().to_string(), "token_2": usdc().to_string()}],
+                "pairSequences": [sequence.to_string()],
+                "slot": 15058570u64,
+                "blockNumber": update_block,
                 "stateOverride": {
-                    "0xda7afeed01fe625cf15d187a19f94b45f00b8c5f": {
+                    crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS.to_string(): {
                         "stateDiff": {
-                            slot_key.to_string(): format!("{word:#x}")
+                            price_slot.to_string(): format!("{:#x}", U256::from(price_e8)),
+                            meta_slot.to_string(): format!("{meta:#x}")
                         }
                     }
                 }
-            }
+            }]
         });
         Arc::new(TitanOverridesSnapshot::parse(&payload).unwrap())
     }
@@ -302,7 +316,7 @@ mod tests {
     async fn applies_snapshot_and_reports_affected() {
         let state = state_with_pool(pool());
         let affected =
-            apply_snapshot_to_state(&state, &real_snapshot(242374096470, 0x6a8ae2b7)).await;
+            apply_snapshot_to_state(&state, &real_snapshot(242374096470, 26677872, 1)).await;
         assert_eq!(affected.len(), 1);
         let guard = state.read().await;
         let pool_addr = affected[0];
@@ -310,13 +324,13 @@ mod tests {
             panic!("not fermi");
         };
         assert_eq!(p.lane.fair_price_e8, 242374096470);
-        assert_eq!(p.lane.update_timestamp, 0x6a8ae2b7);
+        assert_eq!(p.lane.update_block, 26677872);
     }
 
     #[tokio::test]
     async fn same_snapshot_is_idempotent_no_affected() {
         let state = state_with_pool(pool());
-        let snapshot = real_snapshot(242374096470, 0x6a8ae2b7);
+        let snapshot = real_snapshot(242374096470, 26677872, 1);
         let first = apply_snapshot_to_state(&state, &snapshot).await;
         assert_eq!(first.len(), 1);
         let second = apply_snapshot_to_state(&state, &snapshot).await;
@@ -332,7 +346,7 @@ mod tests {
             chain_id: 1,
         }));
         let affected =
-            apply_snapshot_to_state(&state, &real_snapshot(242374096470, 0x6a8ae2b7)).await;
+            apply_snapshot_to_state(&state, &real_snapshot(242374096470, 26677872, 1)).await;
         assert!(affected.is_empty());
     }
 }

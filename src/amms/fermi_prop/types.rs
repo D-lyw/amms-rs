@@ -10,44 +10,106 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
-// 部署地址（Ethereum 主网，2026-08-23 实测）
+// 部署地址（Ethereum 主网，Titan v2 / 当前 Fermi 生产部署）
 // ============================================================================
 
 /// Fermi 链 ID（Ethereum 主网）。
 pub const FERMI_CHAIN_ID: u64 = 1;
-/// engine：pair 管理、quote/swap 核心、读 registry lane。
-pub const FERMI_ENGINE_ADDRESS: Address = address!("0x90f73fEA1Ee2Dc514d4dbAc0bfF7ff04b933767f");
-/// swapper：执行层（quoteAmounts / fermiSwapWithCallback / getPairsWithStatus）。
-pub const FERMI_SWAPPER_ADDRESS: Address = address!("0xb1076fE3AB5e28005C7c323Bac5AC06a680d452e");
-/// IPropAMM wrapper：标准 `quote/swap/quoteExactOut/swapExactOut` 入口（Swapped 事件源）。
-pub const FERMI_WRAPPER_ADDRESS: Address = address!("0x5979458912F80B96d30D4220af8E2e4925A33320");
-/// registry（PrioUpdateRegistry）：lane 存储、EIP-712 签名更新。
-pub const FERMI_REGISTRY_ADDRESS: Address = address!("0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f");
-/// trader vault：全部 pair 共享流动性金库（Safe）。
+/// Fermi Oracle / pricing engine：pair 管理、lane 存储、quote 核心。
+/// 当前生产部署（Ethereum 主网，约 2026-11-12 部署）。
+pub const FERMI_ORACLE_ADDRESS: Address =
+    address!("0x10e1A2b624e14ac59426199E520320313a98b0bE");
+/// Fermi Router / Titan v2 quote address：执行层与标准 quote/swap 入口。
+pub const FERMI_ROUTER_ADDRESS: Address =
+    address!("0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977");
+/// trader vault：全部 8 个 pair 共享的流动性金库（未变更）。
 pub const FERMI_VAULT_ADDRESS: Address = address!("0x585d44727129B9C69791B10238Ca605932938B4F");
 
-/// 计算 engine"最后成交"记录槽（2026-08-25 漂移测试 trace 级实证）。
+// ---------------------------------------------------------------------------
+// 历史 v1 部署（2026-08，仅保留用于测试/历史追溯；不得作为生产默认值，
+// 也不得被当前 Titan v2 匹配逻辑依赖）。
+// ---------------------------------------------------------------------------
+
+/// v1 engine（历史）。
+pub const FERMI_V1_ENGINE_ADDRESS: Address =
+    address!("0x90f73fEA1Ee2Dc514d4dbAc0bfF7ff04b933767f");
+/// v1 swapper（历史）。
+pub const FERMI_V1_SWAPPER_ADDRESS: Address =
+    address!("0xb1076fE3AB5e28005C7c323Bac5AC06a680d452e");
+/// v1 IPropAMM wrapper（历史）。
+pub const FERMI_V1_WRAPPER_ADDRESS: Address =
+    address!("0x5979458912F80B96d30D4220af8E2e4925A33320");
+/// v1 registry（历史）。
+pub const FERMI_V1_REGISTRY_ADDRESS: Address =
+    address!("0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f");
+
+/// Fermi 部署描述：当前生产架构只需要 Oracle / Router / vault。
 ///
-/// 推导（trace 反汇编）：`keccak256(abi.encode(sub_key, keccak256(abi.encode(laneIndex, 7))))`
-/// —— engine 存储槽 7 的 `mapping(bytes32 laneIndex => mapping(uint256 => uint256))`。
-/// - `sub_key = 0`：正向（token_a→token_b）路径读取，`div1 += last_trade_x`；
-/// - `sub_key = 1`：反向（token_b→token_a）路径读取，`a_norm = (A + last_trade_x)*1e18/D`。
-/// WETH/USDC sub0 实测 = `0x8d04200e22c0039c0cc745ec44387ca133910b6ef876b574d984f629463d0dd5`，
-/// WETH/USDT sub0 实测 = `0x62aec58dde2dfeae0f2f8adf5d9fb00959214dd647a4daa2d5584b28fb579366`，
-/// WETH/USDT sub1 实测 = `0xcc22ff99ccfed6a63d6962d27c00523701e6b6585d0c79193be792b6af970b06`，均与推导一致。
+/// 旧部署的 engine/swapper/wrapper/registry 字段不作为默认部署的一部分。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FermiDeployment {
+    /// Oracle / pricing engine 地址
+    pub oracle: Address,
+    /// Router / Titan quote address
+    pub router: Address,
+    /// 共享 trader vault
+    pub vault: Address,
+    /// 链 ID
+    pub chain_id: u64,
+    /// 部署/创建区块（StateSpace 扫描起点）
+    pub creation_block: u64,
+}
+
+impl FermiDeployment {
+    /// 当前 Ethereum 主网生产部署。
+    pub fn mainnet(creation_block: u64) -> Self {
+        Self {
+            oracle: FERMI_ORACLE_ADDRESS,
+            router: FERMI_ROUTER_ADDRESS,
+            vault: FERMI_VAULT_ADDRESS,
+            chain_id: FERMI_CHAIN_ID,
+            creation_block,
+        }
+    }
+}
+
+impl Default for FermiDeployment {
+    fn default() -> Self {
+        Self::mainnet(0)
+    }
+}
+
+/// 计算 Oracle 的"最后成交"记录槽。
 ///
-/// 值布局：`(last_trade_x << 64) | last_trade_block`（low 32 位 = 成交区块号）。
-/// 仅当 `last_trade_block == 当前同步块`（成交发生当块）时校正生效；
-/// 非成交块该字段被忽略。漂移对拍实证见 `docs/fermi_prop_internal.md` §7。
-pub fn fermi_engine_last_trade_slot(token_a: Address, token_b: Address, sub_key: u64) -> B256 {
+/// 当前 Oracle 把 last-trade 记录放在存储槽 9 的嵌套映射：
+/// `keccak256(abi.encode(sub_key, keccak256(abi.encode(laneIndex, 9))))`
+/// - `sub_key = 0`：正向（token_a→token_b）路径；
+/// - `sub_key = 1`：反向（token_b→token_a）路径。
+///
+/// 值布局仍为 `(last_trade_x << 64) | last_trade_block`（low 32 位 = 成交区块号）。
+pub fn fermi_last_trade_slot(token_a: Address, token_b: Address, sub_key: u64) -> B256 {
     let lane = fermi_lane_index(token_a, token_b);
     let mut inner_input = [0u8; 64];
     inner_input[..32].copy_from_slice(lane.as_ref());
-    inner_input[63] = 7; // 存储槽 7 的嵌套 mapping
+    inner_input[63] = 9; // 当前 Oracle 存储槽 9 的嵌套 mapping
     let inner = keccak256(inner_input);
 
     let mut input = [0u8; 64];
     // abi.encode(uint256(sub_key), inner)：外层 key = sub_key（0=正向 / 1=反向）。
+    input[24..32].copy_from_slice(&sub_key.to_be_bytes());
+    input[32..].copy_from_slice(inner.as_ref());
+    keccak256(input)
+}
+
+/// 历史 v1 engine 的 last-trade 槽位公式（仅供 v1 历史测试）。
+pub fn fermi_engine_last_trade_slot(token_a: Address, token_b: Address, sub_key: u64) -> B256 {
+    let lane = fermi_lane_index(token_a, token_b);
+    let mut inner_input = [0u8; 64];
+    inner_input[..32].copy_from_slice(lane.as_ref());
+    inner_input[63] = 7; // v1 engine 存储槽 7
+    let inner = keccak256(inner_input);
+
+    let mut input = [0u8; 64];
     input[24..32].copy_from_slice(&sub_key.to_be_bytes());
     input[32..].copy_from_slice(inner.as_ref());
     keccak256(input)
@@ -101,6 +163,10 @@ sol! {
             uint16 b;
             uint128 c;
             uint128 d;
+            uint128 e;
+            uint16 f;
+            uint128 g;
+            uint128 h;
             CurveSegment[] c1;
             CurveSegment[] c2;
         }
@@ -115,8 +181,6 @@ sol! {
         function isActive(address baseAsset, address quoteAsset) external view returns (bool active);
 
         function traderVault() external view returns (address vault);
-
-        function prioRegistry() external view returns (address registry);
 
         function unlocked(address tokenIn, address tokenOut) external view returns (bool unlocked_);
 
@@ -234,9 +298,10 @@ sol! {
 
 /// PairParams 曲线段（engine `getPairParams` 返回的 c1/c2 元素）。
 ///
-/// 每段为 (x1, x2, a, b, c, d)：x 区间 [x1, x2]（tokenIn 数量），段内输出
-/// 曲线由系数 a/b/c/d 决定。c1 为正区间（买入方向），c2 为负区间（卖出方向，
-/// x/y 可为负）。精确 quote 数学在 M3 逆向（见文档 §7）。
+/// 每段为 (x1, x2, a, b, c, d)：本地 `x` 为区间上界、`y` 为下界（`y <= v <= x`）。
+/// 当前 Oracle 的段内偏移计算为 `delta = c * p / 1e18 + d`，其中
+/// `p = (v - y) * 1e18 / (x - y)`；`c` 是随区间插值的斜率项，`d` 是常数项。
+/// c1 为正向数量曲线，c2 为失衡度曲线。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FermiCurveSegment {
     pub x: i128,
@@ -249,17 +314,28 @@ pub struct FermiCurveSegment {
 
 /// Pair 曲线参数（engine `getPairParams(baseAsset, quoteAsset)`）。
 ///
-/// - `a`：交易对相关规模参数（WETH/WBTC 系 = 5e17，稳定币对 = 0）
-/// - `b`：费率/档位参数（WETH 系 = 5000，WBTC 系 = 3333）
-/// - `c`/`d`：方向深度参数（同 pair 通常相等，WETH 系 = 3e12）
-/// - `c1`：正区间分段曲线（8-10 段）
-/// - `c2`：负区间分段曲线（4 段）
+/// 当前 Oracle 返回 8 个静态参数（旧的 v1 只有前 4 个）。已确认的当前语义：
+/// - `a`：叠加到 c1 delta 的常数项（WBTC/cbBTC 系 = 5e17，WETH 系 = 0）
+/// - `b`：c2 失衡度的目标比例，单位 1e-4（WETH/USDT = 6000，WBTC/USDT = 2000）
+/// - `c`：c1 数量归一化分母 D（WETH 系 = 1.5e12，WBTC 系 = 1e12）
+/// - `d`：与 `c` 同值（静态参数保留；当前 quote 由 c1/c2 段内 c/d 决定曲线）
+/// - `e`：PB 价格带中心（与 fairPriceE8 同缩放）；
+/// - `f`：PB 万分比容许带宽；报价必须满足
+///   `e - e*f/10000 <= fairPriceE8 <= e + e*f/10000`
+/// - `g`：价格修正 X 的全局下界（WETH/USDT = 6e17）
+/// - `h`：X 的减法下界 `base - h`（WETH/USDT = 2e18）
+/// - `c1`：数量分段曲线（7 段）
+/// - `c2`：失衡度分段曲线（5 段）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FermiPairParams {
     pub a: u128,
     pub b: u16,
     pub c: u128,
     pub d: u128,
+    pub e: u128,
+    pub f: u16,
+    pub g: u128,
+    pub h: u128,
     pub c1: Vec<FermiCurveSegment>,
     pub c2: Vec<FermiCurveSegment>,
 }
@@ -272,6 +348,10 @@ impl FermiPairParams {
             b: p.b,
             c: p.c,
             d: p.d,
+            e: p.e,
+            f: p.f,
+            g: p.g,
+            h: p.h,
             c1: p.c1.into_iter().map(FermiCurveSegment::from_sol).collect(),
             c2: p.c2.into_iter().map(FermiCurveSegment::from_sol).collect(),
         }
@@ -279,63 +359,86 @@ impl FermiPairParams {
 }
 
 impl FermiCurveSegment {
-    /// getPairParams ABI 实证（2026-08-24 生产对拍 @block 0x18a0d7b + 活链复核）：
-    /// 真实字段序 = `(x=下界, y=上界, a, b, c=斜率, d=截距)`；而本地曲线数学
-    /// （engine_quote / c2_delta）按 `(x=上界, y=下界, c=截距, d=斜率)` 解释
-    /// （与已验证夹具一致）。故此处交换 x↔y、c↔d 转换为内部序。
+    /// getPairParams ABI 字段序 = `(x=下界, y=上界, a, b, c, d)`；本地曲线数学
+    /// 按 `(x=上界, y=下界, c, d)` 解释，故只交换 x↔y。
+    ///
+    /// 当前 v2 Oracle 的段内 delta 为 `c * p / 1e18 + d`（`p` 为 0..1e18 的区间
+    /// 插值比例），即 `c` 是插值项、`d` 是常数项；已用链上 `getPairParams` +
+    /// quote 对拍确认。
     fn from_sol(s: IFermiEngine::CurveSegment) -> Self {
         Self {
             x: s.y,
             y: s.x,
             a: s.a,
             b: s.b,
-            c: s.d,
-            d: s.c,
+            c: s.c,
+            d: s.d,
         }
     }
 }
 
-/// Registry lane 状态（单条报价）。
+/// 单个 pair 的实时 lane 状态（Titan v2 快照）。
 ///
-/// 存储槽位编码（实测，32 字节）：
-/// - 高 32 位：`updateTimestamp`（uint32）
-/// - 第 5 字节：`flag`（0x01 = 有效/活跃）
-/// - 低 20 字节：`fairPriceE8`（价格 × 1e8 定点）
+/// 当前 Oracle 的 lane 不再打包在一个存储字里，而是：
+/// - `+1` 槽：`fair_price_e8`
+/// - `+2` 槽：meta，`b` / `a` / `update_block`（低 64 位）
+/// - `+0` 槽：flag / active
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FermiLane {
-    pub update_timestamp: u32,
+    /// 该报价对应的执行区块号（Titan `blockNumber`）。当前 Oracle 的新鲜度检查
+    /// 要求模拟块号与 update_block 对齐。
+    pub update_block: u64,
     pub flag: u8,
     pub fair_price_e8: u64,
+    /// lane meta 中随更新打包的 a 参数
+    pub a: u64,
+    /// lane meta 中随更新打包的 b 参数
+    pub b: u16,
 }
 
 impl FermiLane {
-    /// 从 registry storage 槽位值解码 lane。
-    pub fn from_slot_word(value: U256) -> Option<Self> {
-        // 高 32 位 = updateTimestamp
+    /// 历史 v1 lane 解码（高 32 位时间戳 / flag / 低 20 字节价格）。
+    pub fn from_v1_slot_word(value: U256) -> Option<Self> {
         let update_timestamp = (value >> U256::from(224)).to::<u32>();
-        // 第 5 字节（bits 216..224）= flag
         let flag = ((value >> U256::from(216)) & U256::from(0xff)).to::<u8>();
-        // 低 20 字节 = fairPriceE8
         let mask = (U256::from(1) << U256::from(160)) - U256::from(1);
         let fair_price_e8 = (value & mask).to::<u64>();
         Some(Self {
-            update_timestamp,
+            update_block: update_timestamp as u64,
             flag,
             fair_price_e8,
+            a: 0,
+            b: 0,
         })
     }
+
+    /// 从当前 Oracle 的 `+1`(price) / `+2`(meta) 槽位值解码 lane。
+    pub fn from_v2_slots(price_word: U256, meta_word: Option<U256>, flag: u8) -> Option<Self> {
+        let fair_price_e8 = (price_word & U256::from(u64::MAX)).to::<u64>();
+        let meta = meta_word.unwrap_or_default();
+        let update_block = (meta & U256::from(u64::MAX)).to::<u64>();
+        let a = ((meta >> U256::from(64)) & U256::from(u64::MAX)).to::<u64>();
+        let b = ((meta >> U256::from(192)) & U256::from(u64::MAX)).to::<u64>() as u16;
+        Some(Self {
+            update_block,
+            flag,
+            fair_price_e8,
+            a,
+            b,
+        })
+    }
+
 }
 
 // ============================================================================
 // lane 索引与虚拟地址
 // ============================================================================
 
-/// 计算引擎全局输出上限槽位：`keccak256(abi.encode(token, uint256(8)))`。
+/// 历史 v1 的全局输出上限槽位：`keccak256(abi.encode(token, uint256(8)))`。
 ///
-/// engine 的 `maxOutput` 为 mapping(address => uint256) 存储于槽位 8，按 **base 资产**
-/// （正向报价的 tokenIn）索引。trace 实测：`maxOutput[WETH] = 1.8e21`
-/// （slot `0x5cc08d...cb26` @block 25817758）。IL 检查：
-/// `vault(tokenIn) + amountIn > maxOutput[tokenIn]` → revert `IL`。
+/// v1 engine 的 `maxOutput` 为 mapping(address => uint256) 存储于槽位 8。
+/// 当前 Oracle 已把 maxOutput 放入全局 slot 10 的 mapping（见
+/// [`fermi_oracle_max_output_slot`]），这里仅保留历史对照。
 pub fn fermi_max_output_slot(token: Address) -> B256 {
     let mut input = [0u8; 64];
     input[12..32].copy_from_slice(token.as_ref());
@@ -343,8 +446,20 @@ pub fn fermi_max_output_slot(token: Address) -> B256 {
     keccak256(input)
 }
 
-/// 计算 registry lane 索引：`keccak256(abi.encode(tokenA, tokenB))`。
-/// 地址按 ABI 编码左填充为 32 字节（与链上 registry/engine 一致）。
+/// 当前 Oracle 的 maxOutput mapping 槽位：`keccak256(abi.encode(token, uint256(10)))`。
+///
+/// 实测当前 Oracle 全局扫描 slot 10 得到：WETH=1e18、USDT/USDC=4e12、
+/// WBTC/cbBTC=1e7。`quote` 用它做输入侧 IL 检查：
+/// `vault(tokenIn) + amountIn > maxOutput[tokenIn]` → revert `IL`。
+pub fn fermi_oracle_max_output_slot(token: Address) -> B256 {
+    let mut input = [0u8; 64];
+    input[12..32].copy_from_slice(token.as_ref());
+    input[32..].copy_from_slice(&U256::from(10).to_be_bytes::<32>());
+    keccak256(input)
+}
+
+/// 计算 lane 索引：`keccak256(abi.encode(tokenA, tokenB))`。
+/// 地址按 ABI 编码左填充为 32 字节（与当前 Oracle 一致）。
 pub fn fermi_lane_index(token_a: Address, token_b: Address) -> B256 {
     let mut input = [0u8; 64];
     input[12..32].copy_from_slice(token_a.as_ref());
@@ -352,18 +467,56 @@ pub fn fermi_lane_index(token_a: Address, token_b: Address) -> B256 {
     keccak256(input)
 }
 
-/// 计算 registry lane 存储槽位：`keccak256(abi.encode(engine, lane_index))`。
+/// 当前 Oracle 的 lane 结构基槽：`keccak256(abi.encode(lane_index, uint256(6)))`。
+///
+/// 当前 Oracle 使用 `mapping(bytes32 laneIndex => Lane)`，该 mapping 位于存储槽 6。
+/// Lane 结构占用连续槽位：
+/// - `base + 0`：flag / active
+/// - `base + 1`：`fairPriceE8`
+/// - `base + 2`：meta (`b` / `a` / `updateBlock`)
+/// - `base + 3`：`(c, d)`
+/// - `base + 4`：`(e, f)`
+/// - `base + 5`：`(g, h)`
+/// - `base + 6`：maxOutput（low128 = token_a，high128 = token_b）
+/// - `base + 7/8`：token_a / token_b
+/// - `base + 9/10`：c1 / c2 动态数组长度
+///
+/// 实测（2026-12）：8 个 pair 的 Titan `stateDiff` 槽位逐一命中。
+pub fn fermi_oracle_lane_base_slot(token_a: Address, token_b: Address) -> U256 {
+    let lane = fermi_lane_index(token_a, token_b);
+    let mut input = [0u8; 64];
+    input[..32].copy_from_slice(lane.as_ref());
+    input[32..].copy_from_slice(&U256::from(6).to_be_bytes::<32>());
+    U256::from_be_bytes(keccak256(input).0)
+}
+
+/// 当前 Oracle lane 的 fair price 槽位（`base + 1`）。
+pub fn fermi_oracle_price_slot(token_a: Address, token_b: Address) -> B256 {
+    B256::from(fermi_oracle_lane_base_slot(token_a, token_b) + U256::from(1))
+}
+
+/// 当前 Oracle lane 的 meta 槽位（`base + 2`）。
+pub fn fermi_oracle_meta_slot(token_a: Address, token_b: Address) -> B256 {
+    B256::from(fermi_oracle_lane_base_slot(token_a, token_b) + U256::from(2))
+}
+
+/// 当前 Oracle lane 的 decimals scale 槽位（`base + 6`）：
+/// high128 = `10^decimals_b`，low128 = `10^decimals_a`。
+///
+/// 实测值：WETH/USDT = `(1e6, 1e18)`，WBTC/USDT = `(1e6, 1e8)`，
+/// USDC/USDT = `(1e6, 1e6)`。它不是 v1 的 maxOutput mapping。
+pub fn fermi_oracle_decimals_slot(token_a: Address, token_b: Address) -> B256 {
+    B256::from(fermi_oracle_lane_base_slot(token_a, token_b) + U256::from(6))
+}
+
+/// 历史 v1 registry lane 存储槽位：`keccak256(abi.encode(engine, lane_index))`。
 ///
 /// registry（PrioUpdateRegistry）的 lane 状态槽 = 嵌套映射
 /// `mapping(caller => mapping(bytes32 laneIndex => uint256))`：
 /// 外层 key = 调用方（engine 地址；engine STATICCALL getState 时 msg.sender = engine），
 /// 内层 key = laneIndex（`fermi_lane_index`）。
 ///
-/// 推导实证（2026-08-24，trace 级）：
-/// - engine.quote trace 中 registry 帧 KECCAK256 前内存：`MSTORE 0xa0 = engine`、
-///   `MSTORE 0xc0 = laneIndex`，随后 `KECCAK256(0xa0, 0x40)` → 结果直接 SLOAD；
-/// - 8/8 pair 计算槽位与 Titan stateDiff 绝对槽位逐一命中；
-/// - 活链 `eth_getStorageAt(registry, slot)` 返回合法打包 lane（比快照更新）。
+/// 仅用于 v1 历史测试/迁移对照；当前生产 Oracle 不再使用 registry。
 pub fn fermi_registry_lane_slot(engine: Address, token_a: Address, token_b: Address) -> B256 {
     let lane = fermi_lane_index(token_a, token_b);
     let mut input = [0u8; 64];
@@ -407,96 +560,74 @@ mod tests {
     }
 
     #[test]
-    fn registry_lane_slot_matches_titan_state_diff() {
-        // 2026-08-24 实证：slot = keccak256(abi.encode(engine, laneIndex))。
-        // 8/8 pair 与 Titan stateDiff 绝对槽位逐一命中（快照 updateTs=0x6a8ae2b7）。
-        let engine = FERMI_ENGINE_ADDRESS;
+    fn oracle_lane_base_matches_titan_v2_state_diff() {
+        // 2026-12 实测：当前 Oracle 的 lane mapping 在存储槽 6：
+        // base = keccak256(abi.encode(laneIndex, 6))；price=base+1，meta=base+2。
         let weth = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
         let usdc = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
         let usdt = address!("0xdac17f958d2ee523a2206206994597c13d831ec7");
         let wbtc = address!("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599");
         let cbbtc = address!("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
-        let cases: [(Address, Address, &str, u64); 8] = [
-            (
-                weth,
-                usdc,
-                "b4db643bb85d3a166ca4d268ff74cb46c29d8efa8fbd86a0d33a0008e5424107",
-                242374096470,
-            ),
+        let cases: [(Address, Address, &str); 6] = [
             (
                 weth,
                 usdt,
-                "f6cc8e449bd54b7f3e97f1636eb46750c8a80596e18c002bf431b0b0b848535b",
-                242388399276,
-            ),
-            (
-                wbtc,
-                usdc,
-                "ba06a6ffe29f9d34ffa458c44f99292a168a2248cdf9afd44c7f12b7c26b4baa",
-                7710548264404,
-            ),
-            (
-                wbtc,
-                usdt,
-                "65274715c53b990e51f501502c5d636a8e93fa646305fadb684e766f8f690c69",
-                7710737823654,
+                "156b1d71de08fed89d0fce38008e2b9d03a8998077e394b20597ef3d148f5ebc",
             ),
             (
                 usdc,
                 usdt,
-                "461a5afe3bfdbe196241a0acc4cdb6da2977a9f81e8c76a449ea5c07d1705329",
-                100006465,
+                "bb3ced3788a14d74a5ae4731b9cd3b1d86b85903bb5c31829df82a13ecb837f3",
+            ),
+            (
+                wbtc,
+                usdt,
+                "7edcbfd13f488aa506084460af62070c2c56a0e4b660f321d2d0f3b89222c5b9",
             ),
             (
                 cbbtc,
                 usdc,
-                "1ba5a5b4f3238a22bdbfc2cb8c8da3b2407a3cb61bad29d706607de95bf0b58a",
-                7714610315319,
+                "c797053e5a0169b17eb863d19d59b0c64eacb2d1c9094367abda4ce231f9ce8f",
             ),
             (
                 cbbtc,
                 usdt,
-                "8292396c1e0f041bd814e37e5db20494b921288dbefb18448cc2909c389c97c7",
-                7714799974433,
+                "65fe15b825388fd9d47e46ca4feb06418ef702777cca27cd8f294355ee5a0f69",
             ),
             (
                 wbtc,
                 cbbtc,
-                "ec4d70f32c578ad390473e49057410f4642260fbaa02890c22a6aa638db3d23a",
-                99947346,
+                "3630322bca15d0e10882352d9f935afe6e059e759bc1320ab58b1db22945e3e3",
             ),
         ];
-        for (a, b, slot_hex, price_e8) in cases {
-            let slot = fermi_registry_lane_slot(engine, a, b);
+        for (a, b, slot_hex) in cases {
+            let slot = fermi_oracle_lane_base_slot(a, b);
             assert_eq!(
-                slot.to_string(),
+                format!("{slot:#x}"),
                 format!("0x{slot_hex}"),
                 "slot mismatch for pair"
             );
-            // 打包值 = (updateTimestamp << 224) | (flag << 216) | fairPriceE8
-            let word = (U256::from(0x6a8ae2b7u64) << U256::from(224))
-                | (U256::from(0x01u64) << U256::from(216))
-                | U256::from(price_e8);
-            let lane = FermiLane::from_slot_word(word).unwrap();
-            assert_eq!(lane.fair_price_e8, price_e8);
-            assert_eq!(lane.update_timestamp, 0x6a8ae2b7);
-            assert_eq!(lane.flag, 0x01);
+            assert_eq!(B256::from(slot + U256::from(1)), fermi_oracle_price_slot(a, b));
+            assert_eq!(B256::from(slot + U256::from(2)), fermi_oracle_meta_slot(a, b));
         }
     }
 
     #[test]
-    fn lane_decodes_real_slot_word() {
-        // 实测 registry stateDiff（2026-08-23 Titan 快照）：
-        // 0x6a8a7d77 01 0000... 06f8628fe3a8
-        let word = U256::from_str_radix(
-            "6a8a7d770100000000000000000000000000000000000000000006f8628fe3a8",
+    fn lane_decodes_v2_price_and_meta_slots() {
+        // 实测 WETH/USDT Titan v2 stateDiff：
+        // price=0x22defaeb96；meta 高 64 位 b=0x1770=6000，低 64 位 updateBlock。
+        let price = U256::from_str_radix("22defaeb96", 16).unwrap();
+        let meta = U256::from_str_radix(
+            "0000000000001770000000000000000000000000000000000000000001971270",
             16,
         )
         .unwrap();
-        let lane = FermiLane::from_slot_word(word).unwrap();
-        assert_eq!(lane.update_timestamp, 0x6a8a7d77);
-        assert_eq!(lane.flag, 0x01);
-        assert_eq!(lane.fair_price_e8, 0x6f8628fe3a8);
+        let lane = FermiLane::from_v2_slots(price, Some(meta), 1).unwrap();
+        assert_eq!(lane.fair_price_e8, 0x22defaeb96);
+        assert_eq!(lane.update_block, 0x1971270);
+        assert_eq!(lane.a, 0);
+        assert_eq!(lane.b, 6000);
+        assert_eq!(lane.flag, 1);
     }
 
     #[test]
@@ -513,7 +644,7 @@ mod tests {
 
     #[test]
     fn virtual_address_is_deterministic() {
-        let engine = FERMI_ENGINE_ADDRESS;
+        let engine = FERMI_ORACLE_ADDRESS;
         let a = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
         let b = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
         assert_eq!(

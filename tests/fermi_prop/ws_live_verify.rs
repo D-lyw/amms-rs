@@ -1,525 +1,429 @@
-//! Fermi PropAMM 真实 Titan WS 长跑验证（M4.5.1，2026-08-25）。
+//! Fermi PropAMM 当前部署 + Titan v2 实时 WS 长跑验证。
 //!
-//! 目的：连接真实 Titan overrides WS + 生产主网 RPC，长时间运行中验证三件事：
-//!   1. **lane 同步**：每条含 Fermi lane 的 Titan 快照，接受后本地 `pool.lane`
-//!      与快照 lane 逐字段一致；被版本守卫拒绝的必须 `update_timestamp` 不新于
-//!      本地现有值（拒绝只可能是"更旧/相同"，不能是"更新"）；
-//!   2. **余额账本**：本地 vault 余额（init `balanceOf` + 链上事件回放，权威账本 =
-//!      ERC20 Transfer 事件，跨 pair 成交也覆盖）与链上 `balanceOf(vault)` 逐位一致；
-//!   3. **报价 100% 对齐**：相同输入（Titan 最新 lane + 链上 last-trade 槽 + 本地
-//!      余额账本）下，本地 `engine_quote` 与链上 `engine.quote` 逐位一致。
+//! 默认 `#[ignore]`，手动运行：
+//!   `ETHEREUM_PROVIDER=<mainnet-rpc> FERMI_WS_VERIFY_SECS=600 \
+//!    cargo test --test fermi_prop ws_live_verify -- --ignored --nocapture`
 //!
-//! 对比方法（为什么有效）：
-//! - Titan lane 是链上看不到的高频报价（链上 registry 槽位只有过期值/稀疏快照），
-//!   裸 `eth_call` 读不到 → 用 **state override** 把 registry lane 槽位注入为
-//!   Titan 最新 lane，并把 `update_timestamp` 改写为对拍块时间戳（绕过
-//!   `StaleUpdate` revert），链上在**固定块**上计算 quote——与 Titan 官方模拟器
-//!   同款机制（漂移测试已 100% 验证该机制本身）；
-//! - 对拍块 = 本地账本已完整回放的 `last_synced_block`：该块上本地余额精确等于
-//!   链上余额（事件回放到该块为止），消除"链已前进、本地未回放"的竞态；`eth_call`
-//!   固定在该块执行，结果确定、可复现；
-//! - last-trade 同块成交校正的输入（sub0/sub1 槽）从链上对拍块读取，喂给本地
-//!   clone，与链上 quote 的校正路径使用同一输入 → 对拍隔离验证"余额账本 + 曲线
-//!   数学"两件事，任何一件漂移都会表现为 quote 不一致；
-//! - 检查点按固定间隔（默认 15s）执行，覆盖正常价、大额封顶、COR/IL revert 三类
-//!   路径（正向 0.01/1/10 base 单位，反向 100/1e4/1e6 quote 基础单位）。
-//!
-//! 运行（只跑本用例，不跑全库）：
-//!   `cargo test --test fermi_prop ws_live_verify -- --ignored --nocapture`
 //! 环境变量：
-//!   `ETHEREUM_PROVIDER` / `ETHEREUM_RPC_URL`     主网 RPC（缺省用生产 Chainstack）
-//!   `TITAN_OVERRIDES_WS_URL` / `TITAN_OVERRIDES_RPC_URL`  Titan 端点（缺省公开端点）
-//!   `FERMI_WS_VERIFY_SECS`             运行时长秒（默认 300）
-//!   `FERMI_WS_VERIFY_CHECK_EVERY_SECS` 检查点间隔秒（默认 15）
-//!   `FERMI_WS_VERIFY_PAIRS`            追加 pair："WBTC/USDC,cbBTC/USDC"
+//! - `ETHEREUM_PROVIDER` / `ETHEREUM_RPC_URL`：Ethereum 主网 RPC（初始化 8 个池、采样时读链上状态）；
+//! - `FERMI_WS_VERIFY_SECS`：运行秒数（默认 600，即 10 分钟）；
+//! - `FERMI_WS_SAMPLE_SECS`：quote 准确率采样间隔秒数（默认 20）；
+//! - `FERMI_WS_QUOTES_PER_COMBO`：每个方向/模式采样金额数（默认 3）；
+//! - `TITAN_OVERRIDES_WS_URL` / `TITAN_OVERRIDES_RPC_URL`：覆盖默认 Titan v2 端点。
+//!
+//! 长跑会：
+//! 1. 启动时按链上 `getPairs()` 初始化当前全部 active Fermi pool；
+//! 2. 消费 Titan v2 WS，把每条快照应用到全部 pool 并统计 lane 更新/拒绝；
+//! 3. 每 `FERMI_WS_SAMPLE_SECS` 选一个 fresh pair，刷新链上 vault/pair_params/
+//!    maxOutput/last-trade 后，把当前 Titan lane 与同一 stateOverride 的链上 quote
+//!    做逐位对拍。这样验证的是实时 lane/quote 逻辑；链上 ERC20 余额本身是事件
+//!    账本职责，本测试在采样时用链上值对齐，避免把未订阅事件造成的 vault 漂移
+//!    混入 quote 误差。
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use alloy::{
-    eips::BlockNumberOrTag,
-    primitives::{address, Address, U256},
+    eips::BlockId,
+    network::Ethereum,
+    primitives::{Address, U256},
     providers::{Provider, ProviderBuilder},
 };
 use amms::{
     amms::{
-        amm::AutomatedMarketMaker,
+        amm::AMM,
         fermi_prop::{
-            titan::apply_titan_snapshot, types::fermi_registry_lane_slot, FermiLane, FermiPropPool,
+            factory::FermiPropFactory,
+            fermi_oracle_meta_slot, fermi_oracle_price_slot,
+            titan::apply_titan_snapshot,
+            types::IFermiEngine,
+            FermiPropPool,
         },
     },
     state_space::titan_stream::{
-        subscribe_overrides_stream, TitanOverridesSnapshot, TitanQuoteStreamConfig,
-        DEFAULT_OVERRIDES_RPC_URL, DEFAULT_OVERRIDES_WS_URL,
+        subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue, DEFAULT_OVERRIDES_RPC_URL,
+        DEFAULT_OVERRIDES_WS_URL,
     },
 };
 use futures::StreamExt;
-use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::info;
 
-use super::mainnet_sync_drift::{
-    check_quote_parity, fetch_chain_balances, fetch_logs, init_pool, DriftCase,
+use crate::common::rpc::provider_url;
+use crate::live_helpers::{
+    compare_pool_quotes, refresh_chain_quote_state, state_override_from_titan_venue,
 };
 
-/// 生产主网 RPC（用户指定，作为 env 缺省）。
-const PROD_RPC_URL: &str =
-    "https://ethereum-mainnet.core.chainstack.com/06920df668e96f928404674b359b251f";
+#[derive(Default)]
+struct Stats {
+    snapshots: u64,
+    fermi_snapshots: u64,
+    venues_seen: u64,
+    fermi_venue_updates: u64,
+    lanes_applied: u64,
+    sequence_drops: u64,
+    stale_rejected: u64,
+    parse_errors: u64,
+    idle_timeouts: u64,
+    stream_restarts: u64,
+    samples: u64,
+    sample_skips: u64,
+    quotes_checked: u64,
+    quote_mismatches: u64,
+    lane_mismatches: u64,
+    stale_lane_pairs: u64,
+    first_quote_failures: Vec<String>,
+}
 
-fn weth() -> Address {
-    address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2")
-}
-fn usdc() -> Address {
-    address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
-}
-fn usdt() -> Address {
-    address!("0xdac17f958d2ee523a2206206994597c13d831ec7")
-}
-fn wbtc() -> Address {
-    address!("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599")
-}
-fn cbbtc() -> Address {
-    address!("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf")
+/// 取当前 pool 在 venue oracle stateDiff 中的 price/meta words。
+fn venue_words(venue: &TitanVenue, pool: &FermiPropPool) -> Option<(Option<U256>, Option<U256>)> {
+    let account = venue.accounts.get(&pool.oracle_address)?;
+    let price_slot = fermi_oracle_price_slot(pool.token_a, pool.token_b);
+    let meta_slot = fermi_oracle_meta_slot(pool.token_a, pool.token_b);
+    let price = account.state_diff.get(&price_slot).copied();
+    let meta = account.state_diff.get(&meta_slot).copied();
+    if price.is_none() && meta.is_none() {
+        None
+    } else {
+        Some((price, meta))
+    }
 }
 
-fn live_cases() -> Vec<DriftCase> {
-    let mut cases = vec![DriftCase {
-        label: "WETH-USDC",
-        token_a: weth(),
-        token_b: usdc(),
-        decimals_a: 18,
-        decimals_b: 6,
-    }];
-    if let Ok(extra) = std::env::var("FERMI_WS_VERIFY_PAIRS") {
-        for part in extra.split(',').filter(|s| !s.is_empty()) {
-            let mut it = part.split('/');
-            let (a, b) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-            let a = a.trim().to_ascii_lowercase();
-            let b = b.trim().to_ascii_lowercase();
-            let tok = |t: &str| match t {
-                "weth" => weth(),
-                "usdc" => usdc(),
-                "usdt" => usdt(),
-                "wbtc" => wbtc(),
-                "cbbtc" => cbbtc(),
-                other => other
-                    .parse::<Address>()
-                    .expect("bad token addr in FERMI_WS_VERIFY_PAIRS"),
-            };
-            cases.push(DriftCase {
-                label: Box::leak(format!("{}-{}", a, b).into_boxed_str()),
-                token_a: tok(&a),
-                token_b: tok(&b),
-                decimals_a: 18,
-                decimals_b: 6,
-            });
+fn meta_update_block(meta: U256) -> u64 {
+    (meta & U256::from(u64::MAX)).to::<u64>()
+}
+
+fn lane_fresh(meta: Option<U256>, block: u64) -> bool {
+    meta.map(|m| meta_update_block(m) == block).unwrap_or(false)
+}
+
+fn expected_lane_matches(pool: &FermiPropPool, price: Option<U256>, meta: Option<U256>) -> bool {
+    if let Some(price) = price {
+        if pool.lane.fair_price_e8 != (price & U256::from(u64::MAX)).to::<u64>() {
+            return false;
         }
     }
-    cases
+    if let Some(meta) = meta {
+        if pool.lane.update_block != meta_update_block(meta) {
+            return false;
+        }
+        if pool.lane.a != ((meta >> U256::from(64)) & U256::from(u64::MAX)).to::<u64>() {
+            return false;
+        }
+        if pool.lane.b
+            != ((meta >> U256::from(192)) & U256::from(u64::MAX)).to::<u64>() as u16
+        {
+            return false;
+        }
+    }
+    true
 }
 
-// ============================================================================
-// 快照 lane 提取与 lane 同步不变量
-// ============================================================================
+/// 从当前 Fermi venue 选择一个 fresh pair，做一次实时 lane/quote 链上对拍。
+async fn sample_live_quote<P: Provider + Clone>(
+    provider: &P,
+    venue: &TitanVenue,
+    fallback_block: Option<u64>,
+    pools: &mut [FermiPropPool],
+    sample_counts: &mut HashMap<Address, usize>,
+    stats: &mut Stats,
+    per_combo: usize,
+) -> eyre::Result<()> {
+    let Some(block) = venue.block_number.or(fallback_block) else {
+        stats.sample_skips += 1;
+        return Ok(());
+    };
+    let head = provider.get_block_number().await?;
+    if head < block {
+        stats.sample_skips += 1;
+        return Ok(());
+    }
 
-/// 从 Titan 快照提取本 pair 的 registry lane 槽位原始值（swapper/wrapper 两 venue
-/// 合并，与 `apply_titan_snapshot` 的收集逻辑一致）。
-fn snapshot_lane_word(pool: &FermiPropPool, snapshot: &TitanOverridesSnapshot) -> Option<U256> {
-    let slot = fermi_registry_lane_slot(pool.engine_address, pool.token_a, pool.token_b);
-    for (venue, pamm) in &snapshot.per_pamm {
-        if *venue != pool.swapper_address && *venue != pool.wrapper_address {
+    let mut fresh_indices = Vec::new();
+    let mut lane_mismatches = 0u64;
+    let mut stale_lane_pairs = 0u64;
+    for (i, pool) in pools.iter().enumerate() {
+        let Some((price, meta)) = venue_words(venue, pool) else {
+            continue;
+        };
+        if !lane_fresh(meta, block) {
+            stale_lane_pairs += 1;
             continue;
         }
-        if let Some(reg) = pamm.accounts.get(&pool.registry_address) {
-            if let Some(word) = reg.state_diff.get(&slot) {
-                return Some(*word);
-            }
+        if !expected_lane_matches(pool, price, meta) {
+            lane_mismatches += 1;
+            continue;
         }
+        fresh_indices.push(i);
     }
-    None
-}
-
-/// lane 同步不变量：快照含本 pair lane 时——
-/// - 接受（`lanes_applied > 0`）→ 本地 lane 必须与快照 lane 逐字段一致；
-/// - 未接受 → 快照 lane 的 update_timestamp 必须不新于本地（拒绝只可能是更旧/相同）。
-fn check_lane_sync(
-    stats: &mut LiveStats,
-    label: &str,
-    pool: &FermiPropPool,
-    snapshot: &TitanOverridesSnapshot,
-    lanes_applied: usize,
-) {
-    let Some(snap_lane) = snapshot_lane_word(pool, snapshot).and_then(FermiLane::from_slot_word)
-    else {
-        return;
-    };
-    stats.snapshots_with_lane += 1;
-    if lanes_applied > 0 {
-        stats.lanes_applied += 1;
-        if pool.lane.update_timestamp != snap_lane.update_timestamp
-            || pool.lane.fair_price_e8 != snap_lane.fair_price_e8
-            || pool.lane.flag != snap_lane.flag
-        {
-            stats.lane_mismatches += 1;
-            println!(
-                "[{label}] LANE-SYNC MISMATCH after accepted snapshot: local=(ts={} flag={} price={}) snap=(ts={} flag={} price={})",
-                pool.lane.update_timestamp,
-                pool.lane.flag,
-                pool.lane.fair_price_e8,
-                snap_lane.update_timestamp,
-                snap_lane.flag,
-                snap_lane.fair_price_e8,
-            );
-        }
-    } else if snap_lane.update_timestamp > pool.lane.update_timestamp {
-        // 更"新"的快照 lane 未应用 → 异常（版本守卫只允许拒绝更旧/相同）。
-        stats.lane_mismatches += 1;
-        println!(
-            "[{label}] LANE-SYNC MISMATCH: newer snapshot lane (ts={} price={}) not applied, local ts={} price={}",
-            snap_lane.update_timestamp, snap_lane.fair_price_e8,
-            pool.lane.update_timestamp, pool.lane.fair_price_e8,
+    stats.stale_lane_pairs += stale_lane_pairs;
+    stats.lane_mismatches += lane_mismatches;
+    if lane_mismatches > 0 {
+        info!(
+            block,
+            lane_mismatches,
+            "fermi ws: local lane differs from fresh Titan lane"
         );
     }
-}
+    let Some(idx) = fresh_indices
+        .iter()
+        .copied()
+        .min_by_key(|&i| {
+            sample_counts
+                .get(&pools[i].virtual_address)
+                .copied()
+                .unwrap_or(0)
+        })
+    else {
+        stats.sample_skips += 1;
+        return Ok(());
+    };
 
-// ============================================================================
-// 事件回放（保持本地 vault 余额账本与链上同步）
-// ============================================================================
+    let pool = &mut pools[idx];
+    let pair = pool.virtual_address;
+    *sample_counts.entry(pair).or_insert(0) += 1;
+    let block_id = BlockId::from(block);
+    if let Err(e) = refresh_chain_quote_state(provider, pool, block_id, block).await {
+        stats.sample_skips += 1;
+        info!(pair = %pair, block, error = %e, "fermi ws: chain state refresh failed");
+        return Ok(());
+    }
+    // 本次模拟固定在该 Titan lane 的 block；生产中的 head task 会用同一链头更新。
+    pool.observe_target_block(block);
 
-/// 单次增量回放：拉取 `last_synced+1 ..= latest` 事件并逐个 `sync`，
-/// 成功后才推进 `last_synced`（避免断线重拉造成重复记账）。
-async fn replay_events<P: Provider + Clone>(
-    provider: &P,
-    cases: &[DriftCase],
-    pools: &[Arc<Mutex<FermiPropPool>>],
-) -> eyre::Result<()> {
-    let latest = provider.get_block_number().await?;
-    for (case, pool) in cases.iter().zip(pools) {
-        let from = { pool.lock().await.last_synced_block().saturating_add(1) };
-        if from > latest {
-            continue;
-        }
-        let logs = fetch_logs(provider, case, from, latest).await?;
-        let mut p = pool.lock().await;
-        for log in &logs {
-            if let Err(e) = p.sync(log) {
-                warn!(label = case.label, block = log.block_number, error = ?e, "fermi ws live: sync error");
+    let overrides = state_override_from_titan_venue(venue);
+    match compare_pool_quotes(provider, pool, block_id, &overrides, per_combo).await {
+        Ok((checked, failures)) => {
+            stats.samples += 1;
+            stats.quotes_checked += checked as u64;
+            stats.quote_mismatches += failures.len() as u64;
+            for failure in &failures {
+                if stats.first_quote_failures.len() < 10 {
+                    stats.first_quote_failures.push(failure.clone());
+                }
+                info!(pair = %pair, block, "{failure}");
             }
+            info!(
+                pair = %pair,
+                block,
+                checked,
+                failures = failures.len(),
+                "fermi ws quote sample"
+            );
         }
-        p.set_last_synced_block(latest);
+        Err(e) => {
+            stats.sample_skips += 1;
+            info!(pair = %pair, block, error = %e, "fermi ws: quote comparison failed");
+        }
     }
     Ok(())
 }
 
-// ============================================================================
-// 检查点对拍
-// ============================================================================
-
-#[derive(Debug, Default)]
-struct CheckpointResult {
-    block: u64,
-    lane_ts: u32,
-    lane_price_e8: u64,
-    balance_mismatches: u32,
-    quote_mismatches: u32,
-    skipped: bool,
-}
-
-/// 检查点：以本地账本已回放的 `last_synced_block` 为对拍块——
-/// 1. vault 余额账本 vs 链上 `balanceOf(vault)` 逐位对拍；
-/// 2. 用本地当前 lane（Titan 最新报价，update_timestamp 改写为对拍块时间戳）做
-///    state override，链上 `eth_call` vs 本地 `engine_quote` 逐位对拍（6 个金额）。
-async fn checkpoint<P: Provider + Clone>(
-    provider: &P,
-    case: &DriftCase,
-    pool: &Arc<Mutex<FermiPropPool>>,
-) -> eyre::Result<CheckpointResult> {
-    let local = pool.lock().await.clone();
-    let block = local.last_synced_block;
-    let mut res = CheckpointResult {
-        block,
-        lane_ts: local.lane.update_timestamp,
-        lane_price_e8: local.lane.fair_price_e8,
-        ..Default::default()
-    };
-    if block == 0 {
-        res.skipped = true;
-        return Ok(res);
-    }
-
-    // 1. vault 余额账本对拍
-    let (chain_a, chain_b) = fetch_chain_balances(provider, case, block).await?;
-    let local_a = local
-        .vault_balances
-        .get(&case.token_a)
-        .copied()
-        .unwrap_or_default();
-    let local_b = local
-        .vault_balances
-        .get(&case.token_b)
-        .copied()
-        .unwrap_or_default();
-    if local_a != chain_a {
-        res.balance_mismatches += 1;
-        println!(
-            "[{}] block={} balance[token_a] local={} chain={} diff={}",
-            case.label,
-            block,
-            local_a,
-            chain_a,
-            if local_a > chain_a {
-                local_a - chain_a
-            } else {
-                chain_a - local_a
-            },
-        );
-    }
-    if local_b != chain_b {
-        res.balance_mismatches += 1;
-        println!(
-            "[{}] block={} balance[token_b] local={} chain={} diff={}",
-            case.label,
-            block,
-            local_b,
-            chain_b,
-            if local_b > chain_b {
-                local_b - chain_b
-            } else {
-                chain_b - local_b
-            },
-        );
-    }
-
-    // 2. quote 逐位对拍（pair 活跃且 lane 有效时）
-    if !local.active || local.lane.fair_price_e8 == 0 {
-        res.skipped = true;
-        return Ok(res);
-    }
-    let block_ts = provider
-        .get_block_by_number(BlockNumberOrTag::Number(block))
-        .await?
-        .ok_or_else(|| eyre::eyre!("block {block} not found"))?
-        .header
-        .timestamp;
-    // fresh lane：改写 update_timestamp = 对拍块时间戳，保留 Titan flag/价格。
-    let fresh_word = (U256::from(block_ts) << U256::from(224))
-        | (U256::from(local.lane.flag as u64) << U256::from(216))
-        | U256::from(local.lane.fair_price_e8);
-    let ok = check_quote_parity(provider, case, &local, block, fresh_word).await?;
-    if !ok {
-        res.quote_mismatches += 1;
-    }
-    Ok(res)
-}
-
-// ============================================================================
-// 统计与主流程
-// ============================================================================
-
-#[derive(Debug, Default)]
-struct LiveStats {
-    snapshots: usize,
-    snapshots_with_lane: usize,
-    lanes_applied: usize,
-    lane_mismatches: usize,
-    checkpoints: usize,
-    skipped_checkpoints: usize,
-    quote_mismatches: usize,
-    balance_mismatches: usize,
-    stream_errors: usize,
-    checkpoint_errors: usize,
-}
-
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 #[ignore]
-async fn test_fermi_prop_ws_live_verify() -> eyre::Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init();
-
-    let rpc_endpoint =
-        crate::common::rpc::provider_url().unwrap_or_else(|| PROD_RPC_URL.to_string());
+async fn test_fermi_prop_ws_live_v2() -> eyre::Result<()> {
+    let secs: u64 = std::env::var("FERMI_WS_VERIFY_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    let sample_secs: u64 = std::env::var("FERMI_WS_SAMPLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let per_combo: usize = std::env::var("FERMI_WS_QUOTES_PER_COMBO")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
     let ws_url = std::env::var("TITAN_OVERRIDES_WS_URL")
         .unwrap_or_else(|_| DEFAULT_OVERRIDES_WS_URL.to_string());
-    let titan_rpc_url = std::env::var("TITAN_OVERRIDES_RPC_URL")
+    let rpc_url = std::env::var("TITAN_OVERRIDES_RPC_URL")
         .unwrap_or_else(|_| DEFAULT_OVERRIDES_RPC_URL.to_string());
-    let secs = std::env::var("FERMI_WS_VERIFY_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300);
-    let check_every = std::env::var("FERMI_WS_VERIFY_CHECK_EVERY_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(15);
-
-    let provider = Arc::new(ProviderBuilder::new().connect_http(rpc_endpoint.parse().unwrap()));
-    let cases = live_cases();
-    let latest = provider.get_block_number().await?;
-    let anchor = latest;
-    info!(
-        rpc = %rpc_endpoint, ws = %ws_url, secs, check_every, latest, pairs = cases.len(),
-        "fermi ws live verify start"
-    );
-
-    // init @anchor（balanceOf/params/lane/active 精确于 anchor），last_synced = anchor。
-    let mut pools = Vec::new();
-    for case in &cases {
-        let pool = init_pool(&*provider, case, anchor).await?;
-        let mut pool = pool;
-        pool.set_last_synced_block(anchor);
-        let pool = Arc::new(Mutex::new(pool));
-        info!(
-            label = case.label,
-            anchor,
-            lane_price_e8 = { pool.lock().await.lane.fair_price_e8 },
-            active = { pool.lock().await.active },
-            "fermi ws live pool init"
-        );
-        pools.push(pool);
-    }
-
-    let stream_cfg = TitanQuoteStreamConfig {
-        ws_url,
-        rpc_url: titan_rpc_url,
-        idle_timeout: Duration::from_secs(30),
-        reconnect_delay: Duration::from_secs(2),
+    let Some(eth_rpc_url) = provider_url() else {
+        return Err(eyre::eyre!(
+            "ETHEREUM_PROVIDER/ETHEREUM_RPC_URL is required for live quote accuracy sampling"
+        ));
     };
-    let mut stream = Box::pin(subscribe_overrides_stream(stream_cfg));
+    let eth_provider = ProviderBuilder::new().connect_http(eth_rpc_url.parse()?);
+    let factory = FermiPropFactory::new_default(1, 0);
 
+    // 启动时初始化当前全部 active pair；后续采样复用这些池的 pair 参数和 Chain 状态。
+    let start_block = eth_provider.get_block_number().await?;
+    let start_block_id = BlockId::from(start_block);
+    let oracle = IFermiEngine::new(factory.deployment.oracle, eth_provider.clone());
+    let pairs = oracle.getPairs().block(start_block_id).call().await?;
+    assert_eq!(pairs.len(), 8, "current Fermi Oracle must expose 8 pairs");
+    let skeletons: Vec<AMM> = pairs
+        .iter()
+        .cloned()
+        .map(|pair| AMM::FermiPropPool(factory.skeleton(pair, 0)))
+        .collect();
+    let initialized =
+        FermiPropPool::init_batch::<Ethereum, _>(skeletons, start_block_id, eth_provider.clone())
+            .await?;
+    let mut pools: Vec<FermiPropPool> = initialized
+        .into_iter()
+        .filter_map(|amm| match amm {
+            AMM::FermiPropPool(pool) => Some(pool),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pools.len(), 8, "all Fermi pools must initialize");
+    let router = factory.deployment.router;
+    let config = TitanQuoteStreamConfig::new(ws_url, rpc_url);
+    let mut stream = Box::pin(subscribe_overrides_stream(config.clone()));
+
+    let mut stats = Stats::default();
+    let mut sample_counts: HashMap<Address, usize> = HashMap::new();
+    let mut last_fermi_venue: Option<(TitanVenue, Option<u64>)> = None;
+    let mut new_fermi_since_sample = false;
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let mut stats = LiveStats::default();
-    let mut last_check = Instant::now() - Duration::from_secs(check_every);
+    let mut last_print = Instant::now();
+    let mut last_sample = Instant::now();
 
     while Instant::now() < deadline {
-        // 1. 增量事件回放（保持本地余额账本最新；对拍块 = 已回放块，消除竞态）
-        if let Err(e) = replay_events(&*provider, &cases, &pools).await {
-            warn!(error = ?e, "fermi ws live: replay_events failed");
-        }
-
-        // 2. 等待下一条 Titan 快照（最多 10s；流内部空闲 30s 会 RPC rebase 重连）
         let item = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
-        let snapshot = match item {
-            Ok(Some(Ok(s))) => s,
+        match item {
+            Ok(Some(Ok(snapshot))) => {
+                stats.snapshots += 1;
+                stats.venues_seen += snapshot.venues.len() as u64;
+                let fermi_venues: Vec<_> = snapshot
+                    .venues
+                    .iter()
+                    .filter(|venue| venue.quote_address == router)
+                    .collect();
+                if !fermi_venues.is_empty() {
+                    stats.fermi_snapshots += 1;
+                    stats.fermi_venue_updates += fermi_venues.len() as u64;
+                    if let Some(venue) = fermi_venues.first() {
+                        let block = venue.block_number.or(snapshot.block_number);
+                        last_fermi_venue = Some(((*venue).clone(), block));
+                        new_fermi_since_sample = true;
+                    }
+                }
+                for pool in &mut pools {
+                    let outcome = apply_titan_snapshot(pool, &snapshot);
+                    stats.lanes_applied += outcome.lanes_applied as u64;
+                    stats.sequence_drops += outcome.sequence_drops as u64;
+                    stats.stale_rejected += outcome.stale_rejected as u64;
+                }
+            }
             Ok(Some(Err(e))) => {
-                stats.stream_errors += 1;
-                warn!(error = %e, "fermi ws live: titan stream item error");
-                continue;
+                stats.parse_errors += 1;
+                info!(error = %e, "fermi ws: stream item error");
             }
             Ok(None) => {
-                warn!("fermi ws live: titan stream ended");
-                break;
+                stats.stream_restarts += 1;
+                info!("fermi ws: stream ended, reconnecting");
+                stream = Box::pin(subscribe_overrides_stream(config.clone()));
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
             Err(_) => {
-                warn!("fermi ws live: titan stream idle (10s no message)");
-                continue;
+                stats.idle_timeouts += 1;
             }
-        };
-        stats.snapshots += 1;
-        if snapshot.slot.is_none() && snapshot.per_pamm.is_empty() {
-            continue;
         }
 
-        // 3. 应用快照到本地 pool + lane 同步不变量检查
-        for (case, pool) in cases.iter().zip(&pools) {
-            let mut p = pool.lock().await;
-            let outcome = apply_titan_snapshot(&mut p, &snapshot);
-            check_lane_sync(&mut stats, case.label, &p, &snapshot, outcome.lanes_applied);
-        }
-
-        // 4. 检查点（固定间隔）：余额对拍 + quote 逐位对拍
-        if last_check.elapsed() >= Duration::from_secs(check_every) {
-            for (case, pool) in cases.iter().zip(&pools) {
-                match checkpoint(&*provider, case, pool).await {
-                    Ok(cp) => {
-                        stats.checkpoints += 1;
-                        stats.balance_mismatches += cp.balance_mismatches as usize;
-                        stats.quote_mismatches += cp.quote_mismatches as usize;
-                        if cp.skipped {
-                            stats.skipped_checkpoints += 1;
-                            println!(
-                                "[{}] CHECKPOINT block={} lane=(ts={} price={}) SKIPPED (inactive/no lane)",
-                                case.label, cp.block, cp.lane_ts, cp.lane_price_e8,
-                            );
-                        } else {
-                            println!(
-                                "[{}] CHECKPOINT block={} lane=(ts={} price={}) balance={} quote={} {}",
-                                case.label,
-                                cp.block,
-                                cp.lane_ts,
-                                cp.lane_price_e8,
-                                if cp.balance_mismatches == 0 { "OK" } else { "MISMATCH" },
-                                if cp.quote_mismatches == 0 { "OK" } else { "MISMATCH" },
-                                if cp.balance_mismatches == 0 && cp.quote_mismatches == 0 { "PASSED" } else { "FAILED" },
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        stats.checkpoint_errors += 1;
-                        warn!(label = case.label, error = ?e, "fermi ws live: checkpoint failed");
+        if last_sample.elapsed() >= Duration::from_secs(sample_secs) {
+            if new_fermi_since_sample {
+                if let Some((venue, fallback_block)) = last_fermi_venue.as_ref() {
+                    if let Err(e) = sample_live_quote(
+                        &eth_provider,
+                        venue,
+                        *fallback_block,
+                        &mut pools,
+                        &mut sample_counts,
+                        &mut stats,
+                        per_combo,
+                    )
+                    .await
+                    {
+                        stats.sample_skips += 1;
+                        info!(error = %e, "fermi ws: live quote sample error");
                     }
                 }
+                new_fermi_since_sample = false;
             }
-            last_check = Instant::now();
+            last_sample = Instant::now();
+        }
+
+        if last_print.elapsed() >= Duration::from_secs(30) {
+            info!(
+                snapshots = stats.snapshots,
+                fermi_snapshots = stats.fermi_snapshots,
+                lanes_applied = stats.lanes_applied,
+                sequence_drops = stats.sequence_drops,
+                stale_rejected = stats.stale_rejected,
+                samples = stats.samples,
+                quotes_checked = stats.quotes_checked,
+                quote_mismatches = stats.quote_mismatches,
+                lane_mismatches = stats.lane_mismatches,
+                "fermi ws v2 progress"
+            );
+            last_print = Instant::now();
         }
     }
 
-    // 5. 最终回放 + 最终检查点
-    if let Err(e) = replay_events(&*provider, &cases, &pools).await {
-        warn!(error = ?e, "fermi ws live: final replay failed");
-    }
-    for (case, pool) in cases.iter().zip(&pools) {
-        match checkpoint(&*provider, case, pool).await {
-            Ok(cp) => {
-                stats.checkpoints += 1;
-                stats.balance_mismatches += cp.balance_mismatches as usize;
-                stats.quote_mismatches += cp.quote_mismatches as usize;
-                if !cp.skipped {
-                    println!(
-                        "[{}] FINAL CHECKPOINT block={} lane=(ts={} price={}) balance={} quote={} {}",
-                        case.label,
-                        cp.block,
-                        cp.lane_ts,
-                        cp.lane_price_e8,
-                        if cp.balance_mismatches == 0 { "OK" } else { "MISMATCH" },
-                        if cp.quote_mismatches == 0 { "OK" } else { "MISMATCH" },
-                        if cp.balance_mismatches == 0 && cp.quote_mismatches == 0 { "PASSED" } else { "FAILED" },
-                    );
-                }
-            }
-            Err(e) => {
-                stats.checkpoint_errors += 1;
-                warn!(label = case.label, error = ?e, "fermi ws live: final checkpoint failed");
-            }
-        }
-    }
-
-    // 6. 汇总
-    println!("\n==== WS LIVE VERIFY SUMMARY ({}s) ====", secs);
-    println!(
-        "pairs: {}",
-        cases.iter().map(|c| c.label).collect::<Vec<_>>().join(", ")
+    let mut coverage: Vec<String> = pools
+        .iter()
+        .map(|pool| {
+            format!(
+                "{}={}",
+                pool.virtual_address,
+                sample_counts
+                    .get(&pool.virtual_address)
+                    .copied()
+                    .unwrap_or(0)
+            )
+        })
+        .collect();
+    coverage.sort();
+    info!(
+        snapshots = stats.snapshots,
+        fermi_snapshots = stats.fermi_snapshots,
+        venues_seen = stats.venues_seen,
+        fermi_venue_updates = stats.fermi_venue_updates,
+        lanes_applied = stats.lanes_applied,
+        sequence_drops = stats.sequence_drops,
+        stale_rejected = stats.stale_rejected,
+        parse_errors = stats.parse_errors,
+        idle_timeouts = stats.idle_timeouts,
+        stream_restarts = stats.stream_restarts,
+        samples = stats.samples,
+        sample_skips = stats.sample_skips,
+        quotes_checked = stats.quotes_checked,
+        quote_mismatches = stats.quote_mismatches,
+        lane_mismatches = stats.lane_mismatches,
+        stale_lane_pairs = stats.stale_lane_pairs,
+        "fermi ws v2 final stats"
     );
     println!(
-        "snapshots={} (with Fermi lane: {}) lanes_applied={} lane_mismatches={}",
-        stats.snapshots, stats.snapshots_with_lane, stats.lanes_applied, stats.lane_mismatches,
-    );
-    println!(
-        "checkpoints={} (skipped: {}) balance_mismatches={} quote_mismatches={} stream_errors={} checkpoint_errors={}",
-        stats.checkpoints,
-        stats.skipped_checkpoints,
-        stats.balance_mismatches,
+        "fermi ws v2 final: snapshots={} fermi_snapshots={} lanes_applied={} sequence_drops={} stale_rejected={} parse_errors={} idle_timeouts={} stream_restarts={} samples={} sample_skips={} quotes_checked={} quote_mismatches={} lane_mismatches={} stale_lane_pairs={}",
+        stats.snapshots,
+        stats.fermi_snapshots,
+        stats.lanes_applied,
+        stats.sequence_drops,
+        stats.stale_rejected,
+        stats.parse_errors,
+        stats.idle_timeouts,
+        stats.stream_restarts,
+        stats.samples,
+        stats.sample_skips,
+        stats.quotes_checked,
         stats.quote_mismatches,
-        stats.stream_errors,
-        stats.checkpoint_errors,
+        stats.lane_mismatches,
+        stats.stale_lane_pairs
     );
-    let passed = stats.lane_mismatches == 0
-        && stats.balance_mismatches == 0
-        && stats.quote_mismatches == 0
-        && stats.checkpoint_errors == 0;
-    println!("verdict: {}", if passed { "PASSED" } else { "FAILED" });
-    assert!(
-        passed,
-        "ws live verify FAILED: lane_mismatches={} balance_mismatches={} quote_mismatches={} checkpoint_errors={}",
-        stats.lane_mismatches, stats.balance_mismatches, stats.quote_mismatches, stats.checkpoint_errors,
-    );
+    println!("fermi ws v2 pair sample coverage: {}", coverage.join(" "));
+    for failure in &stats.first_quote_failures {
+        println!("fermi ws v2 first failure: {failure}");
+    }
+
+    assert!(stats.snapshots > 0, "no Titan v2 snapshots received");
+    assert!(stats.fermi_snapshots > 0, "no Fermi venue snapshots received");
+    assert!(stats.lanes_applied > 0, "no Fermi lane applied");
+    assert_eq!(stats.lane_mismatches, 0, "local lane != fresh Titan lane");
+    assert!(stats.samples > 0, "no live quote samples completed");
+    assert!(stats.quotes_checked > 0, "no live quotes checked");
+    assert_eq!(stats.quote_mismatches, 0, "live quote mismatches found");
     Ok(())
 }

@@ -20,11 +20,8 @@ use crate::amms::{
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 
-use super::types::{IFermiEngine, IFermiEngine::TokenPair};
-use super::{
-    fermi_lane_index, fermi_virtual_address, sorted_tokens, FermiPropPool, FERMI_ENGINE_ADDRESS,
-    FERMI_REGISTRY_ADDRESS, FERMI_SWAPPER_ADDRESS, FERMI_VAULT_ADDRESS, FERMI_WRAPPER_ADDRESS,
-};
+use super::types::{FermiDeployment, IFermiEngine, IFermiEngine::TokenPair};
+use super::{fermi_lane_index, fermi_virtual_address, FermiPropPool};
 
 // ============================================================================
 // FermiPropFactory
@@ -40,74 +37,68 @@ use super::{
 /// 曲线参数/lane/余额在 `init` 时填充。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FermiPropFactory {
-    /// engine 合约地址
-    pub engine_address: Address,
-    /// swapper 合约地址
-    pub swapper_address: Address,
-    /// IPropAMM wrapper 地址
-    pub wrapper_address: Address,
-    /// registry 地址
-    pub registry_address: Address,
-    /// trader vault 地址
-    pub vault_address: Address,
-    /// 链 ID
-    pub chain_id: u64,
-    /// 工厂合约的创建区块号（用作 StateSpace 扫描的起始点）
-    pub creation_block: u64,
+    /// 当前生产部署描述（Oracle / Router / vault / chain / creation block）
+    pub deployment: FermiDeployment,
 }
 
 impl FermiPropFactory {
-    /// 创建 Fermi 工厂实例（全部合约地址由部署配置传入，支持多部署）。
+    /// 创建 Fermi 工厂实例（显式传入部署地址，便于 poolindex 从 DB 恢复）。
     pub fn new(
-        engine_address: Address,
-        swapper_address: Address,
-        wrapper_address: Address,
-        registry_address: Address,
+        oracle_address: Address,
+        router_address: Address,
         vault_address: Address,
         chain_id: u64,
         creation_block: u64,
     ) -> Self {
         Self {
-            engine_address,
-            swapper_address,
-            wrapper_address,
-            registry_address,
-            vault_address,
-            chain_id,
-            creation_block,
+            deployment: FermiDeployment {
+                oracle: oracle_address,
+                router: router_address,
+                vault: vault_address,
+                chain_id,
+                creation_block,
+            },
         }
     }
 
-    /// Ethereum 主网默认部署便捷构造（地址见 types.rs 常量）。
+    /// 从完整部署描述构造。
+    pub fn from_deployment(deployment: FermiDeployment) -> Self {
+        Self { deployment }
+    }
+
+    /// 当前 Ethereum 主网生产部署便捷构造（地址见 types.rs 常量）。
     pub fn new_default(chain_id: u64, creation_block: u64) -> Self {
-        Self::new(
-            FERMI_ENGINE_ADDRESS,
-            FERMI_SWAPPER_ADDRESS,
-            FERMI_WRAPPER_ADDRESS,
-            FERMI_REGISTRY_ADDRESS,
-            FERMI_VAULT_ADDRESS,
-            chain_id,
-            creation_block,
-        )
+        Self {
+            deployment: FermiDeployment {
+                chain_id,
+                creation_block,
+                ..FermiDeployment::mainnet(creation_block)
+            },
+        }
+    }
+
+    /// 返回部署描述副本。
+    pub fn deployment(&self) -> FermiDeployment {
+        self.deployment.clone()
     }
 
     /// 构建池子骨架（曲线参数/lane/余额在 init 时填充）。
     pub fn skeleton(&self, pair: TokenPair, created_block: u64) -> FermiPropPool {
-        let (token_a, token_b) = sorted_tokens(pair.token0, pair.token1);
+        // 当前 Oracle 的 getPairs() 直接返回 base/quote 报价方向，不再按地址排序。
+        // 显式保留 base/quote，确保 virtual_address 与 poolindex 一致。
+        let (token_a, token_b) = (pair.token0, pair.token1);
         FermiPropPool {
-            engine_address: self.engine_address,
-            swapper_address: self.swapper_address,
-            wrapper_address: self.wrapper_address,
-            registry_address: self.registry_address,
-            vault_address: self.vault_address,
+            oracle_address: self.deployment.oracle,
+            router_address: self.deployment.router,
+            vault_address: self.deployment.vault,
             token_a,
             token_b,
             decimals_a: 18,
             decimals_b: 18,
-            virtual_address: fermi_virtual_address(self.engine_address, token_a, token_b),
+            virtual_address: fermi_virtual_address(self.deployment.oracle, token_a, token_b),
             lane_index: fermi_lane_index(token_a, token_b),
             active: pair.active,
-            chain_id: self.chain_id,
+            chain_id: self.deployment.chain_id,
             created_block,
             last_synced_block: 0,
             ..Default::default()
@@ -131,7 +122,7 @@ impl DiscoverySync for FermiPropFactory {
     {
         let factory = self.clone();
         async move {
-            let engine = IFermiEngine::new(factory.engine_address, provider);
+            let engine = IFermiEngine::new(factory.deployment.oracle, provider);
             let pairs = engine
                 .getPairs()
                 .block(BlockId::latest())
@@ -141,7 +132,7 @@ impl DiscoverySync for FermiPropFactory {
             let mut amms = Vec::with_capacity(pairs.len());
             for pair in pairs {
                 amms.push(AMM::FermiPropPool(
-                    factory.skeleton(pair, factory.creation_block),
+                    factory.skeleton(pair, factory.deployment.creation_block),
                 ));
             }
             Ok(amms)
@@ -166,22 +157,22 @@ impl AutomatedMarketMakerFactory for FermiPropFactory {
     type PoolVariant = FermiPropPool;
 
     fn address(&self) -> Address {
-        self.engine_address
+        self.deployment.oracle
     }
 
     fn create_pool(&self, log: Log) -> Result<AMM, AMMError> {
         // Fermi 的 pair 由 engine getPairs 发现；create_pool 仅支持
         // PairRegistered 事件驱动的创建（骨架由事件参数组装）。
         let topics = log.topics();
-        if log.address() == self.engine_address
+        if log.address() == self.deployment.oracle
             && topics.len() == 3
             && topics[0] == super::FERMI_PAIR_REGISTERED_EVENT
         {
             let base = Address::from_word(topics[1]);
             let quote = Address::from_word(topics[2]);
             let pair = TokenPair {
-                token0: base.min(quote),
-                token1: base.max(quote),
+                token0: base,
+                token1: quote,
                 active: true,
             };
             return Ok(AMM::FermiPropPool(
@@ -194,7 +185,7 @@ impl AutomatedMarketMakerFactory for FermiPropFactory {
     }
 
     fn creation_block(&self) -> u64 {
-        self.creation_block
+        self.deployment.creation_block
     }
 
     fn pool_creation_event(&self) -> B256 {
@@ -221,9 +212,9 @@ impl AutomatedMarketMakerFactory for FermiPropFactory {
 
 /// 批量初始化 Fermi propAMM 池子。
 ///
-/// 按部署分组（engine/wrapper/registry/vault 相同 = 同一部署），每组只对
-/// 第一个实例做一次链上 init，其余实例克隆其状态并恢复各自虚拟身份，
-/// 避免多个 pair 实例各自触发重复链上读取。
+/// 每个 pair 独立执行 init：pair_params、lane_index、virtual_address、lane、
+/// last-trade、maxOutput、vault 余额都必须按各自 token pair 读取，不能克隆
+/// seed pool 的 per-pair 状态。
 pub async fn init_batch<N, P>(
     amms: Vec<AMM>,
     block_number: BlockId,
@@ -233,42 +224,11 @@ where
     N: Network,
     P: Provider<N> + Clone,
 {
-    let mut groups: std::collections::HashMap<(Address, Address, Address, Address), Vec<AMM>> =
-        std::collections::HashMap::new();
+    let mut initialized = Vec::with_capacity(amms.len());
     for amm in amms {
-        let key = match &amm {
-            AMM::FermiPropPool(p) => p.deployment_key(),
-            _ => (amm.address(), Address::ZERO, Address::ZERO, Address::ZERO),
-        };
-        groups.entry(key).or_default().push(amm);
-    }
-
-    let mut initialized = Vec::with_capacity(groups.values().map(|g| g.len()).sum());
-    for (_, group) in groups {
-        let Some(seed) = group.first().cloned() else {
-            continue;
-        };
-        let address = seed.address();
-        let seed_tokens = match &seed {
-            AMM::FermiPropPool(p) => Some((p.token_a, p.token_b)),
-            _ => None,
-        };
-        match seed
-            .clone()
-            .init::<N, P>(block_number, provider.clone())
-            .await
-        {
-            Ok(mut p) => {
-                for _other in group.iter().skip(1) {
-                    let mut clone = p.clone();
-                    if let (AMM::FermiPropPool(cp), Some((ta, tb))) = (&mut clone, seed_tokens) {
-                        cp.token_a = ta;
-                        cp.token_b = tb;
-                    }
-                    initialized.push(clone);
-                }
-                initialized.push(p);
-            }
+        let address = amm.address();
+        match amm.init::<N, P>(block_number, provider.clone()).await {
+            Ok(p) => initialized.push(p),
             Err(e) => {
                 warn!(
                     target: "amms::fermi_prop",
@@ -290,12 +250,20 @@ mod tests {
     #[test]
     fn test_factory_default_addresses() {
         let factory = FermiPropFactory::new_default(1, 1);
-        assert_eq!(factory.engine_address, FERMI_ENGINE_ADDRESS);
-        assert_eq!(factory.swapper_address, FERMI_SWAPPER_ADDRESS);
-        assert_eq!(factory.wrapper_address, FERMI_WRAPPER_ADDRESS);
-        assert_eq!(factory.registry_address, FERMI_REGISTRY_ADDRESS);
-        assert_eq!(factory.vault_address, FERMI_VAULT_ADDRESS);
-        assert_eq!(factory.creation_block, 1);
+        assert_eq!(
+            factory.deployment.oracle,
+            crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS
+        );
+        assert_eq!(
+            factory.deployment.router,
+            crate::amms::fermi_prop::FERMI_ROUTER_ADDRESS
+        );
+        assert_eq!(
+            factory.deployment.vault,
+            crate::amms::fermi_prop::FERMI_VAULT_ADDRESS
+        );
+        assert_eq!(factory.deployment.creation_block, 1);
+        assert_eq!(factory.deployment(), factory.deployment);
         assert_eq!(factory.pool_events().len(), 4);
         assert_eq!(
             factory.pool_creation_event(),
@@ -304,24 +272,28 @@ mod tests {
     }
 
     #[test]
-    fn test_skeleton_sorts_and_keys() {
+    fn test_skeleton_preserves_base_quote_direction() {
         let factory = FermiPropFactory::new_default(1, 42);
         let weth = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
         let usdc = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
-        // getPairs 返回 token0 < token1 排序（USDC < WETH）
+        // 当前 Oracle getPairs 返回 base/quote 方向（WETH/USDC），不再按地址排序。
         let pair = TokenPair {
-            token0: usdc,
-            token1: weth,
+            token0: weth,
+            token1: usdc,
             active: true,
         };
         let pool = factory.skeleton(pair, 42);
-        assert_eq!(pool.token_a, usdc);
-        assert_eq!(pool.token_b, weth);
+        assert_eq!(pool.token_a, weth);
+        assert_eq!(pool.token_b, usdc);
         assert_eq!(
             pool.virtual_address,
-            fermi_virtual_address(FERMI_ENGINE_ADDRESS, usdc, weth)
+            fermi_virtual_address(
+                crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS,
+                weth,
+                usdc
+            )
         );
-        assert_eq!(pool.lane_index, fermi_lane_index(usdc, weth));
+        assert_eq!(pool.lane_index, fermi_lane_index(weth, usdc));
         assert!(pool.active);
         assert_eq!(pool.created_block, 42);
     }
