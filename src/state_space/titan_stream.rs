@@ -2,14 +2,14 @@
 //!
 //! 所有 Ethereum PropAMM venue(Fermi/bopAMM/Kipseli/...)共用的数据源:
 //!
-//! - **overrides 流**(WS `pamm_quote_stream` / RPC `titan_getPammStateOverrides`):
+//! - **state overrides 流 v2**(WS `pamm_quote_stream_v2` / RPC `titan_getPammVenues`):
 //!   携带各 venue 的最新 lane 槽位(`stateDiff`)+ 余额/随机数 override——这是链上看不到的
 //!   高频报价状态,裸 `eth_call`/链上存储只能看到过时值;
 //! - 每条消息为**完整快照、最新者胜**;消息带 beacon `slot`,模拟时必须把 block time 固定为
 //!   `BEACON_GENESIS_TS + slot*12` 才能通过 venue 的报价新鲜度检查(`StaleUpdate`);
 //! - 流是 maker opt-in + 节流,Titan 对 >400ms 未更新的报价从流中淘汰;断线只能回到
 //!   最新快照(无历史),用 RPC 拉一次最新快照 rebase 后重连;
-//! - **price-levels 流**(WS `pamm_price_levels` / RPC `titan_getPammPriceLevels`):
+//! - **price-levels 流 v2**(WS `pamm_price_levels_v2` / RPC `titan_getPammBooks`):
 //!   Titan 预报价梯子(`Simulated` = EVM 实测,`Interpolated` = 线性插值),每条消息为
 //!   完整快照、最新者胜;**不参与状态同步**,仅供交叉验证/机会发现。
 //!
@@ -37,10 +37,16 @@ use tracing::{debug, error, info, warn};
 pub const BEACON_GENESIS_TS: u64 = 1_606_824_023;
 /// 主网 slot 时长(秒)。
 pub const SECS_PER_SLOT: u64 = 12;
-/// 默认 overrides WS 端点(eu-central-1;`ap.`/`us.` 前缀可替换就近区域)。
-pub const DEFAULT_OVERRIDES_WS_URL: &str = "wss://eu.rpc.titanbuilder.xyz/ws/pamm_quote_stream";
-/// 默认 overrides JSON-RPC 端点(数据 API)。
-pub const DEFAULT_OVERRIDES_RPC_URL: &str = "https://eu.rpc.titanbuilder.xyz/data";
+/// 默认 state overrides v2 WS 端点（区域 data 主机；`ap.`/`us.` 前缀可替换）。
+pub const DEFAULT_OVERRIDES_WS_URL: &str =
+    "wss://eu.data.titanbuilder.xyz/ws/pamm_quote_stream_v2";
+/// 默认 state overrides v2 JSON-RPC 端点（区域 data 主机）。
+pub const DEFAULT_OVERRIDES_RPC_URL: &str = "https://eu.data.titanbuilder.xyz/data";
+/// 默认 price-levels v2 WS 端点（不参与状态同步，仅测试/交叉检查）。
+pub const DEFAULT_PRICE_LEVELS_WS_URL: &str =
+    "wss://eu.data.titanbuilder.xyz/ws/pamm_price_levels_v2";
+/// 默认 price-levels v2 JSON-RPC 端点。
+pub const DEFAULT_PRICE_LEVELS_RPC_URL: &str = DEFAULT_OVERRIDES_RPC_URL;
 /// WS 空闲超时(消息间隔超过则判定断线)。
 pub const TITAN_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 断线/连接失败后的重连延迟。
@@ -71,6 +77,9 @@ pub type TitanStreamResult<T> = Result<T, TitanStreamError>;
 pub struct TitanAccountOverride {
     pub balance: Option<U256>,
     pub nonce: Option<u64>,
+    pub code: Option<String>,
+    /// 完整 storage override（`state`），保留原始 slot→value。
+    pub state: HashMap<B256, U256>,
     /// storage slot → value。
     pub state_diff: HashMap<B256, U256>,
 }
@@ -81,7 +90,33 @@ pub struct TitanPammOverrides {
     pub accounts: HashMap<Address, TitanAccountOverride>,
 }
 
+/// Titan v2 `assetPairs` 元素。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitanAssetPair {
+    pub token_1: Address,
+    pub token_2: Address,
+}
+
+/// 单个 venue 的完整 v2 快照（WS `venues[]` / RPC `titan_getPammVenues`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitanVenue {
+    pub maker: Option<String>,
+    pub quote_address: Address,
+    pub priced_addresses: Vec<Address>,
+    pub asset_pairs: Vec<TitanAssetPair>,
+    pub pair_sequences: Vec<U256>,
+    pub slot: Option<u64>,
+    pub block_number: Option<u64>,
+    pub timestamp_ns: Option<u64>,
+    /// stateOverride 的直接账户映射（Ethereum eth_call state override 结构）。
+    pub accounts: HashMap<Address, TitanAccountOverride>,
+}
+
 /// 一次完整的 overrides 快照(WS 消息或 RPC result 的解析结果)。
+///
+/// v2 以 `venues` 表达；`slot/block_number/timestamp_ns` 在 v1 顶层元数据中保留，
+/// v2 时取各 venue 的最大值以便版本守卫。`per_pamm` 保留为 quoteAddress→accounts
+/// 的兼容索引。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TitanOverridesSnapshot {
     /// beacon slot(报价有效性的时间基准)。
@@ -90,16 +125,18 @@ pub struct TitanOverridesSnapshot {
     pub block_number: Option<u64>,
     /// 生成时间(ns)。
     pub timestamp_ns: Option<u64>,
-    /// venue 地址 → overrides。
+    /// venue quoteAddress → overrides（兼容索引）。
     pub per_pamm: HashMap<Address, TitanPammOverrides>,
+    /// v2 venue 列表（含 maker/pairs/sequences/stateOverride）。
+    pub venues: Vec<TitanVenue>,
 }
 
 impl TitanOverridesSnapshot {
     /// 解析 Titan overrides 负载(WS 帧或 JSON-RPC `result`)。
     ///
-    /// 顶层:`slot`/`blockNumber`(或 `block_number`)/`timestamp` 为元数据;
-    /// 其余 `0x` 开头的 40 位 hex 键为 venue 地址,值为
-    /// `{"stateOverride" | "state_override": { <account>: {balance?, nonce?, stateDiff?} }}`。
+    /// - v2：`{"venues":[{maker, quoteAddress, assetPairs, pairSequences,
+    ///   slot, blockNumber, timestamp, stateOverride:{account:{...}}}]}`；
+    /// - 兼容 v1：顶层 `0x...` venue key + `{"stateOverride": {...}}`。
     pub fn parse(raw: &Value) -> TitanStreamResult<Self> {
         let object = raw.as_object().ok_or_else(|| {
             TitanStreamError::Parse("overrides payload is not a JSON object".into())
@@ -113,15 +150,71 @@ impl TitanOverridesSnapshot {
                 .and_then(parse_u64),
             timestamp_ns: object.get("timestamp").and_then(parse_u64),
             per_pamm: HashMap::new(),
+            venues: Vec::new(),
         };
 
+        if let Some(venues) = object.get("venues") {
+            let Some(venues) = venues.as_array() else {
+                return Err(TitanStreamError::Parse(
+                    "overrides v2 venues is not an array".into(),
+                ));
+            };
+            for venue_value in venues {
+                let Some(venue) = parse_venue(venue_value) else {
+                    continue;
+                };
+                // 同一消息重复 venue：后到字段覆盖前到字段，账户按字段合并。
+                if let Some(existing) = snapshot
+                    .venues
+                    .iter_mut()
+                    .find(|v| v.quote_address == venue.quote_address)
+                {
+                    merge_venue(existing, venue);
+                } else {
+                    snapshot.venues.push(venue);
+                }
+            }
+            for venue in &snapshot.venues {
+                snapshot
+                    .per_pamm
+                    .entry(venue.quote_address)
+                    .or_default()
+                    .accounts
+                    .extend(venue.accounts.clone());
+            }
+            if snapshot.slot.is_none() {
+                snapshot.slot = snapshot.venues.iter().filter_map(|v| v.slot).max();
+            }
+            if snapshot.block_number.is_none() {
+                snapshot.block_number =
+                    snapshot.venues.iter().filter_map(|v| v.block_number).max();
+            }
+            if snapshot.timestamp_ns.is_none() {
+                snapshot.timestamp_ns =
+                    snapshot.venues.iter().filter_map(|v| v.timestamp_ns).max();
+            }
+            return Ok(snapshot);
+        }
+
+        // 兼容 v1：顶层地址 key。
         for (key, payload) in object {
             if is_address_key(key) {
                 let Ok(venue) = Address::from_str(key) else {
                     continue;
                 };
                 if let Some(pamm) = parse_pamm_overrides(payload) {
-                    snapshot.per_pamm.insert(venue, pamm);
+                    snapshot.per_pamm.insert(venue, pamm.clone());
+                    snapshot.venues.push(TitanVenue {
+                        maker: None,
+                        quote_address: venue,
+                        priced_addresses: vec![venue],
+                        asset_pairs: Vec::new(),
+                        pair_sequences: Vec::new(),
+                        slot: snapshot.slot,
+                        block_number: snapshot.block_number,
+                        timestamp_ns: snapshot.timestamp_ns,
+                        accounts: pamm.accounts,
+                    });
                 }
             }
         }
@@ -134,7 +227,13 @@ impl TitanOverridesSnapshot {
     pub fn block_time_secs(&self) -> Option<u64> {
         match self.slot {
             Some(slot) => Some(BEACON_GENESIS_TS + slot.saturating_mul(SECS_PER_SLOT)),
-            None => self.timestamp_ns.map(|ns| ns / 1_000_000_000),
+            None => self
+                .venues
+                .iter()
+                .filter_map(|v| v.slot)
+                .max()
+                .map(|slot| BEACON_GENESIS_TS + slot.saturating_mul(SECS_PER_SLOT))
+                .or_else(|| self.timestamp_ns.map(|ns| ns / 1_000_000_000)),
         }
     }
 }
@@ -149,16 +248,37 @@ fn parse_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => {
-            let trimmed = s.trim_start_matches("0x");
-            u64::from_str_radix(trimmed, 16).ok()
+            let trimmed = s.trim();
+            if let Some(hex) = trimmed.strip_prefix("0x") {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
         }
         _ => None,
     }
 }
 
 fn parse_u256(value: &Value) -> Option<U256> {
-    let s = value.as_str()?.trim_start_matches("0x");
-    U256::from_str_radix(s, 16).ok()
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(hex) = trimmed.strip_prefix("0x") {
+                U256::from_str_radix(hex, 16).ok()
+            } else {
+                U256::from_str_radix(trimmed, 10).ok()
+            }
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            if let Some(hex) = s.strip_prefix("0x") {
+                U256::from_str_radix(hex, 16).ok()
+            } else {
+                U256::from_str_radix(&s, 10).ok()
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_pamm_overrides(payload: &Value) -> Option<TitanPammOverrides> {
@@ -167,6 +287,11 @@ fn parse_pamm_overrides(payload: &Value) -> Option<TitanPammOverrides> {
         .or_else(|| payload.get("state_override"))?
         .as_object()?;
 
+    let accounts = parse_accounts(inner);
+    (!accounts.is_empty()).then_some(TitanPammOverrides { accounts })
+}
+
+fn parse_accounts(inner: &serde_json::Map<String, Value>) -> HashMap<Address, TitanAccountOverride> {
     let mut accounts = HashMap::new();
     for (key, spec) in inner {
         let Ok(account) = Address::from_str(key) else {
@@ -182,6 +307,17 @@ fn parse_pamm_overrides(payload: &Value) -> Option<TitanPammOverrides> {
         if let Some(nonce) = obj.get("nonce").and_then(parse_u64) {
             override_.nonce = Some(nonce);
         }
+        if let Some(code) = obj.get("code").and_then(Value::as_str) {
+            override_.code = Some(code.to_string());
+        }
+        if let Some(state) = obj.get("state").and_then(Value::as_object) {
+            for (slot, value) in state {
+                let (Ok(slot), Some(value)) = (B256::from_str(slot), parse_u256(value)) else {
+                    continue;
+                };
+                override_.state.insert(slot, value);
+            }
+        }
         if let Some(diffs) = obj.get("stateDiff").or_else(|| obj.get("state_diff")) {
             if let Some(diffs) = diffs.as_object() {
                 for (slot, value) in diffs {
@@ -194,15 +330,128 @@ fn parse_pamm_overrides(payload: &Value) -> Option<TitanPammOverrides> {
         }
         accounts.insert(account, override_);
     }
+    accounts
+}
 
-    (!accounts.is_empty()).then_some(TitanPammOverrides { accounts })
+fn parse_venue(value: &Value) -> Option<TitanVenue> {
+    let obj = value.as_object()?;
+    let quote_address = obj
+        .get("quoteAddress")
+        .or_else(|| obj.get("quote_address"))
+        .and_then(Value::as_str)
+        .and_then(|s| Address::from_str(s).ok())?;
+    let maker = obj
+        .get("maker")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let priced_addresses = obj
+        .get("pricedAddresses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| Address::from_str(s).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let asset_pairs = obj
+        .get("assetPairs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let po = p.as_object()?;
+                    let token_1 = po.get("token_1")?.as_str()?;
+                    let token_2 = po.get("token_2")?.as_str()?;
+                    Some(TitanAssetPair {
+                        token_1: Address::from_str(token_1).ok()?,
+                        token_2: Address::from_str(token_2).ok()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let pair_sequences = obj
+        .get("pairSequences")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_u256).collect())
+        .unwrap_or_default();
+    let slot = obj.get("slot").and_then(parse_u64);
+    let block_number = obj
+        .get("blockNumber")
+        .or_else(|| obj.get("block_number"))
+        .and_then(parse_u64);
+    let timestamp_ns = obj.get("timestamp").and_then(parse_u64);
+    let accounts = obj
+        .get("stateOverride")
+        .or_else(|| obj.get("state_override"))
+        .and_then(Value::as_object)
+        .map(parse_accounts)
+        .unwrap_or_default();
+    Some(TitanVenue {
+        maker,
+        quote_address,
+        priced_addresses,
+        asset_pairs,
+        pair_sequences,
+        slot,
+        block_number,
+        timestamp_ns,
+        accounts,
+    })
+}
+
+fn merge_account(existing: &mut TitanAccountOverride, incoming: TitanAccountOverride) {
+    if incoming.balance.is_some() {
+        existing.balance = incoming.balance;
+    }
+    if incoming.nonce.is_some() {
+        existing.nonce = incoming.nonce;
+    }
+    if incoming.code.is_some() {
+        existing.code = incoming.code;
+    }
+    existing.state.extend(incoming.state);
+    existing.state_diff.extend(incoming.state_diff);
+}
+
+fn merge_venue(existing: &mut TitanVenue, incoming: TitanVenue) {
+    if incoming.maker.is_some() {
+        existing.maker = incoming.maker;
+    }
+    if !incoming.priced_addresses.is_empty() {
+        existing.priced_addresses = incoming.priced_addresses;
+    }
+    if !incoming.asset_pairs.is_empty() {
+        existing.asset_pairs = incoming.asset_pairs;
+    }
+    if !incoming.pair_sequences.is_empty() {
+        existing.pair_sequences = incoming.pair_sequences;
+    }
+    if incoming.slot.is_some() {
+        existing.slot = incoming.slot;
+    }
+    if incoming.block_number.is_some() {
+        existing.block_number = incoming.block_number;
+    }
+    if incoming.timestamp_ns.is_some() {
+        existing.timestamp_ns = incoming.timestamp_ns;
+    }
+    for (addr, ov) in incoming.accounts {
+        match existing.accounts.get_mut(&addr) {
+            Some(prev) => merge_account(prev, ov),
+            None => {
+                existing.accounts.insert(addr, ov);
+            }
+        }
+    }
 }
 
 // ============================================================================
 // 一次性 RPC 拉取(断线 rebase / 冷启动)
 // ============================================================================
 
-/// 通过 JSON-RPC `titan_getPammStateOverrides` 拉取一次最新快照。
+/// 通过 JSON-RPC `titan_getPammVenues` 拉取一次最新 v2 快照。
 pub async fn fetch_overrides_snapshot(
     rpc_url: &str,
 ) -> TitanStreamResult<Arc<TitanOverridesSnapshot>> {
@@ -212,7 +461,7 @@ pub async fn fetch_overrides_snapshot(
         .json(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "titan_getPammStateOverrides",
+            "method": "titan_getPammVenues",
             "params": [],
         }))
         .send()
@@ -291,6 +540,36 @@ impl Default for TitanQuoteStreamConfig {
 }
 
 impl TitanQuoteStreamConfig {
+    pub fn new(ws_url: impl Into<String>, rpc_url: impl Into<String>) -> Self {
+        Self {
+            ws_url: ws_url.into(),
+            rpc_url: rpc_url.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// price-levels v2 订阅配置（不参与状态同步，仅交叉验证/机会发现）。
+#[derive(Debug, Clone)]
+pub struct TitanPriceLevelsStreamConfig {
+    pub ws_url: String,
+    pub rpc_url: String,
+    pub reconnect_delay: Duration,
+    pub idle_timeout: Duration,
+}
+
+impl Default for TitanPriceLevelsStreamConfig {
+    fn default() -> Self {
+        Self {
+            ws_url: DEFAULT_PRICE_LEVELS_WS_URL.to_string(),
+            rpc_url: DEFAULT_PRICE_LEVELS_RPC_URL.to_string(),
+            reconnect_delay: TITAN_STREAM_RECONNECT_DELAY,
+            idle_timeout: TITAN_STREAM_IDLE_TIMEOUT,
+        }
+    }
+}
+
+impl TitanPriceLevelsStreamConfig {
     pub fn new(ws_url: impl Into<String>, rpc_url: impl Into<String>) -> Self {
         Self {
             ws_url: ws_url.into(),
@@ -442,6 +721,24 @@ pub struct TitanPammLadder {
     pub pairs: Vec<TitanPairLadder>,
 }
 
+/// v2 price-level book 档位（保留原始数值字符串，避免浮点精度丢失）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitanPriceBookLevel {
+    pub price: String,
+    pub cum_volume: String,
+}
+
+/// v2 `titan_getPammBooks` / `pamm_price_levels_v2` 的单本 price book。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitanPriceBook {
+    pub maker: Option<String>,
+    pub quote_address: Address,
+    pub token1_address: Address,
+    pub token2_address: Address,
+    pub bids: Vec<TitanPriceBookLevel>,
+    pub asks: Vec<TitanPriceBookLevel>,
+}
+
 /// price-levels 完整快照(WS 消息或 RPC `result`)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TitanPriceLevelsSnapshot {
@@ -449,6 +746,8 @@ pub struct TitanPriceLevelsSnapshot {
     pub block_number: Option<u64>,
     pub timestamp_ns: Option<u64>,
     pub pamms: Vec<TitanPammLadder>,
+    /// v2 books（`pamm_price_levels_v2` / `titan_getPammBooks`）。
+    pub books: Vec<TitanPriceBook>,
 }
 
 impl TitanPriceLevelsSnapshot {
@@ -466,10 +765,71 @@ impl TitanPriceLevelsSnapshot {
             block_number: object
                 .get("blockNumber")
                 .or_else(|| object.get("block_number"))
+                .or_else(|| object.get("block"))
                 .and_then(parse_u64),
-            timestamp_ns: object.get("timestamp").and_then(parse_u64),
+            timestamp_ns: object
+                .get("timestamp")
+                .or_else(|| object.get("ts"))
+                .and_then(parse_u64),
             pamms: Vec::new(),
+            books: Vec::new(),
         };
+
+        if let Some(books) = object.get("books").and_then(Value::as_array) {
+            for book in books {
+                let Some(obj) = book.as_object() else {
+                    continue;
+                };
+                let Some(quote_address) = obj
+                    .get("quoteAddress")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Address::from_str(s).ok())
+                else {
+                    continue;
+                };
+                let Some(token1_address) = obj
+                    .get("token1Address")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Address::from_str(s).ok())
+                else {
+                    continue;
+                };
+                let Some(token2_address) = obj
+                    .get("token2Address")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Address::from_str(s).ok())
+                else {
+                    continue;
+                };
+                let parse_levels = |key: &str| -> Vec<TitanPriceBookLevel> {
+                    obj.get(key)
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| {
+                                    let o = v.as_object()?;
+                                    Some(TitanPriceBookLevel {
+                                        price: o.get("price")?.to_string(),
+                                        cum_volume: o.get("cumVolume")?.to_string(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                snapshot.books.push(TitanPriceBook {
+                    maker: obj
+                        .get("maker")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    quote_address,
+                    token1_address,
+                    token2_address,
+                    bids: parse_levels("bids"),
+                    asks: parse_levels("asks"),
+                });
+            }
+        }
 
         let Some(pamms) = object.get("pamms").and_then(Value::as_array) else {
             return Ok(snapshot);
@@ -591,7 +951,10 @@ fn accept_version(
     true
 }
 
-/// 通过 JSON-RPC `titan_getPammPriceLevels` 拉取一次最新 price-levels 快照。
+/// 通过 JSON-RPC `titan_getPammBooks` 拉取一次最新 v2 price-levels 快照。
+///
+/// 注意：v2 `titan_getPammBooks` 返回 `{slot, block, ts, books:[...]}`；
+/// 该流仅用于交叉验证，不参与状态同步。
 pub async fn fetch_price_levels_snapshot(
     rpc_url: &str,
 ) -> TitanStreamResult<Arc<TitanPriceLevelsSnapshot>> {
@@ -601,7 +964,7 @@ pub async fn fetch_price_levels_snapshot(
         .json(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "titan_getPammPriceLevels",
+            "method": "titan_getPammBooks",
             "params": [],
         }))
         .send()
@@ -625,7 +988,7 @@ pub async fn fetch_price_levels_snapshot(
 /// 语义与 overrides 流一致:完整快照、最新者胜(slot 单调守卫)、断线/空闲超时
 /// RPC rebase 后重连。**仅供交叉验证/机会发现,不参与状态同步。**
 pub fn subscribe_price_levels_stream(
-    config: TitanQuoteStreamConfig,
+    config: TitanPriceLevelsStreamConfig,
 ) -> impl Stream<Item = TitanStreamResult<Arc<TitanPriceLevelsSnapshot>>> + Send {
     stream! {
         let mut last_slot: Option<u64> = None;
@@ -978,5 +1341,165 @@ mod tests {
         assert!(accept_snapshot(&newer, &mut last_slot, &mut last_block));
         assert!(!accept_snapshot(&older, &mut last_slot, &mut last_block));
         assert_eq!(last_slot, Some(15053114));
+    }
+
+    #[test]
+    fn parse_v2_venues_full_metadata_and_state_override() {
+        let quote = "0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977";
+        let oracle = "0x10e1a2b624e14ac59426199e520320313a98b0be";
+        let weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+        let usdt = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+        let price_slot = crate::amms::fermi_prop::fermi_oracle_price_slot(
+            Address::from_str(weth).unwrap(),
+            Address::from_str(usdt).unwrap(),
+        );
+        let meta_slot = crate::amms::fermi_prop::fermi_oracle_meta_slot(
+            Address::from_str(weth).unwrap(),
+            Address::from_str(usdt).unwrap(),
+        );
+        let raw = format!(
+            r#"{{
+                "venues": [{{
+                    "maker": "Fermi",
+                    "quoteAddress": "{quote}",
+                    "pricedAddresses": ["{quote}"],
+                    "assetPairs": [{{"token_1": "{weth}", "token_2": "{usdt}"}}],
+                    "pairSequences": [293643573200141811921715368],
+                    "slot": 15918450,
+                    "blockNumber": 26677872,
+                    "timestamp": 1797845423999102305,
+                    "stateOverride": {{
+                        "{oracle}": {{
+                            "stateDiff": {{
+                                "{price_slot}": "0x22defaeb96",
+                                "{meta_slot}": "0x0000000000001770000000000000000000000000000000000000000001971270"
+                            }}
+                        }},
+                        "0x14ffd5d4f0c48e3e79d8346b85917e092b0c52d2": {{
+                            "balance": "0x1114ed205e4d8f",
+                            "nonce": "0x9361"
+                        }}
+                    }}
+                }}]
+            }}"#
+        );
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        let snapshot = TitanOverridesSnapshot::parse(&value).unwrap();
+        assert_eq!(snapshot.venues.len(), 1);
+        let venue = &snapshot.venues[0];
+        assert_eq!(venue.maker.as_deref(), Some("Fermi"));
+        assert_eq!(
+            venue.quote_address,
+            Address::from_str(quote).unwrap()
+        );
+        assert_eq!(venue.priced_addresses.len(), 1);
+        assert_eq!(venue.asset_pairs.len(), 1);
+        assert_eq!(
+            venue.pair_sequences[0],
+            U256::from_str_radix("293643573200141811921715368", 10).unwrap()
+        );
+        assert_eq!(venue.slot, Some(15918450));
+        assert_eq!(venue.block_number, Some(26677872));
+        assert_eq!(venue.timestamp_ns, Some(1797845423999102305));
+        assert_eq!(venue.accounts.len(), 2);
+        let oracle_acc = venue
+            .accounts
+            .get(&Address::from_str(oracle).unwrap())
+            .unwrap();
+        assert_eq!(oracle_acc.state_diff.len(), 2);
+        let eoa = venue
+            .accounts
+            .get(&Address::from_str("0x14ffd5d4f0c48e3e79d8346b85917e092b0c52d2").unwrap())
+            .unwrap();
+        assert_eq!(eoa.balance, Some(U256::from(0x1114ed205e4d8fu64)));
+        assert_eq!(eoa.nonce, Some(0x9361));
+        assert_eq!(snapshot.slot, Some(15918450));
+        assert_eq!(snapshot.block_number, Some(26677872));
+        assert!(snapshot.per_pamm.contains_key(&Address::from_str(quote).unwrap()));
+    }
+
+    #[test]
+    fn parse_v2_tolerates_multiple_and_unknown_venues() {
+        let value = json!({
+            "venues": [
+                {
+                    "maker": "Fermi",
+                    "quoteAddress": "0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977",
+                    "assetPairs": [{"token_1": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "token_2": "0xdac17f958d2ee523a2206206994597c13d831ec7"}],
+                    "pairSequences": ["1"],
+                    "slot": 10,
+                    "blockNumber": 20,
+                    "stateOverride": {}
+                },
+                {
+                    "maker": "UnknownMaker",
+                    "quoteAddress": "0xb09aaa8933626d7e4c48d65dad2d77021cfbca9a",
+                    "assetPairs": [],
+                    "pairSequences": [],
+                    "slot": 11,
+                    "blockNumber": 21,
+                    "stateOverride": {
+                        "0x14ffd5d4f0c48e3e79d8346b85917e092b0c52d2": {"nonce": "0x1"}
+                    }
+                },
+                {"garbage": true}
+            ]
+        });
+        let snapshot = TitanOverridesSnapshot::parse(&value).unwrap();
+        assert_eq!(snapshot.venues.len(), 2);
+        assert_eq!(snapshot.venues[0].maker.as_deref(), Some("Fermi"));
+        assert_eq!(snapshot.venues[1].maker.as_deref(), Some("UnknownMaker"));
+        // 顶层取各 venue 最大值，便于 slot 水位守卫。
+        assert_eq!(snapshot.slot, Some(11));
+        assert_eq!(snapshot.block_number, Some(21));
+        assert_eq!(snapshot.per_pamm.len(), 2);
+    }
+
+    #[test]
+    fn same_slot_updates_are_not_dropped_by_version_guard() {
+        let mut last_slot = None;
+        let mut last_block = None;
+        let first = TitanOverridesSnapshot {
+            slot: Some(100),
+            block_number: Some(200),
+            ..Default::default()
+        };
+        let second = TitanOverridesSnapshot {
+            slot: Some(100),
+            block_number: Some(200),
+            ..Default::default()
+        };
+        assert!(accept_snapshot(&first, &mut last_slot, &mut last_block));
+        // 同 slot 的后续 sequence 更新必须继续交给 per-pair sequence 守卫处理。
+        assert!(accept_snapshot(&second, &mut last_slot, &mut last_block));
+    }
+
+    #[test]
+    fn parse_price_levels_v2_books() {
+        let payload = json!({
+            "slot": 15436468,
+            "block": 26197444,
+            "ts": 1792061637434840374u64,
+            "books": [{
+                "maker": "Tempest",
+                "quoteAddress": "0x00000003f1ec2379e79f58e12ec6c4f51ee92149",
+                "token1": "WETH",
+                "token2": "USDT",
+                "token1Address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                "token2Address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+                "calculated_from": 284752574598007134814732441u128,
+                "bids": [{"price": 2365.0436, "cumVolume": 0.005}],
+                "asks": [{"price": 2365.526259, "cumVolume": 0.004227389132525372}]
+            }]
+        });
+        let snapshot = TitanPriceLevelsSnapshot::parse(&payload).unwrap();
+        assert_eq!(snapshot.slot, Some(15436468));
+        assert_eq!(snapshot.block_number, Some(26197444));
+        assert_eq!(snapshot.books.len(), 1);
+        let book = &snapshot.books[0];
+        assert_eq!(book.maker.as_deref(), Some("Tempest"));
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.asks.len(), 1);
+        assert!(book.bids[0].price.contains("2365.04"));
     }
 }

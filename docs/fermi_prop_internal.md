@@ -1,9 +1,318 @@
 # Fermi PropAMM 模块内部设计文档
 
 > 面向长期迭代维护;记录 Fermi(Ethereum 主网 PropAMM)模块的架构、数据流、同步与模拟逻辑。
-> 所有链上事实均为 2026-08-23 实测验证;模块开发按本文件里程碑(M1→M5)推进。
+>
+> **当前生产版本：Titan v2 + 2026-11 的 Fermi 生产部署（Oracle `0x10e1…` / Router `0xF6d5…`）**。
+> 本文 §3 之后的 v1（2026-08）逆向记录仅作历史参考；默认部署、端点、lane 槽位和同步路径以 §0 为准。
 
-## 1. 目标
+## 0. 当前生产状态（Titan v2 升级，2026-12）
+
+### 0.1 部署地址
+
+| 角色 | 当前地址 | 说明 |
+|---|---|---|
+| Oracle / pricing engine | `0x10e1A2b624e14ac59426199E520320313a98b0bE` | `getPairs()` / `getPairParams()` / lane 存储 / `quote` |
+| Router / quote address | `0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977` | Titan v2 top-level `quoteAddress`；`fermi()` / `traderVault()` / `quoteAmounts` / Swapped 事件源 |
+| trader vault | `0x585d44727129B9C69791B10238Ca605932938B4F` | 8 个 pair 共享，未变更 |
+
+旧的 v1 engine/swapper/wrapper/registry 地址（`0x90f7…` / `0xb107…` / `0x5979…` / `0xDA7A…`）只保留为
+`FERMI_V1_*` 历史常量，不再作为默认部署或流匹配逻辑。
+
+### 0.2 Titan v2 端点与方法
+
+- state stream：`wss://eu.data.titanbuilder.xyz/ws/pamm_quote_stream_v2`
+- JSON-RPC：`https://eu.data.titanbuilder.xyz/data`，方法 `titan_getPammVenues`（参数 `[]`）
+- price levels（辅助，不参与状态同步）：`wss://eu.data.titanbuilder.xyz/ws/pamm_price_levels_v2`，
+  `titan_getPammBooks`
+- 旧的 `rpc.titanbuilder.xyz` 端点、`titan_getPammStateOverrides` /
+  `titan_getPammPriceLevels` 已从生产默认路径移除。
+
+v2 顶层结构为 `{"venues":[...]}`。每个 venue 含：
+`maker`、`quoteAddress`、`pricedAddresses`、`assetPairs`（`token_1`/`token_2`）、
+`pairSequences`（与 `assetPairs` 一一对应，数值可超过 u64，按 U256 解析）、`slot`、
+`blockNumber`、`timestamp`（纳秒，非区块时间）、`stateOverride`。
+`stateOverride` 是标准 Ethereum state override（账户可含 `balance`/`nonce`/`code`/`state`/`stateDiff`）。
+同一 slot 内可能收到多次报价更新，不能按 slot 去重。
+
+### 0.3 当前 Oracle lane 存储布局（已用 stateOverride + getPairParams 互相验证）
+
+`laneIndex = keccak256(abi.encode(token_a, token_b))`；
+`laneBase = keccak256(abi.encode(laneIndex, uint256(6)))`（mapping 位于槽 6）：
+
+| 槽 | 内容 |
+|---|---|
+| `base+0` | flag / active |
+| `base+1` | `fairPriceE8` |
+| `base+2` | meta：高 64 位 `b`、bits64..128 `a`、低 64 位 `update_block` |
+| `base+3` | `(c, d)` |
+| `base+4` | `(e, f)` |
+| `base+5` | `(g, h)` |
+| `base+6` | decimal scales：low128 = `10^decimals_a`，high128 = `10^decimals_b`（实测 WETH/USDT=`(1e6,1e18)`） |
+| `base+7` / `base+8` | token_a / token_b |
+| `base+9` / `base+10` | c1 / c2 动态数组长度 |
+
+Titan v2 的 `stateDiff` 实测每 pair 写 `base+1`（价格）与 `base+2`（meta）两个槽。
+最后成交记录迁移到存储槽 9 的嵌套映射：
+`keccak256(abi.encode(sub_key, keccak256(abi.encode(laneIndex, 9))))`。
+实测布局为 `(x << 64) | block`；正向 sub_key=0 的 `x = amountIn(base)*lane/scale`
+（quote notional），反向 sub_key=1 的 `x = amountIn(quote)`。
+
+当前 Oracle 的 `maxOutput` 不在 lane 中，而在全局 slot 10 mapping：
+`keccak256(abi.encode(token, 10))`；实测 WETH=1e18、USDT/USDC=4e12、WBTC/cbBTC=1e7。
+
+当前 Oracle 的报价有效期以区块号为准：交易在块 B 执行时要求
+`lane.update_block == B`，否则 revert（`SP` 或算术下溢）。AMMS 本地状态同步到
+`realtime_head = N`，Titan 当前给的是 pending 目标块（通常 `N+1`）的报价；本地只需判断
+该报价是否还“新鲜”（`lane.update_block > N`），不会去判断实际交易能否在 N+1 上链。
+不能再使用 v1 的 `updateTimestamp` 时间窗口，也不要用 `last_synced_block` 代替
+`realtime_head`。
+
+### 0.4 实现状态
+
+- 默认工厂、pool 字段已切到 `oracle_address` / `router_address` / `vault_address`；
+  `base_asset` / `quote_asset` 显式保留；`virtual_address` 基于当前 Oracle 与 token 方向计算。
+- `init_batch` 已改为逐 pair 独立初始化（不再克隆 seed pool 的 per-pair 状态）。
+- Titan v2 解析层保留 v1 兼容解析，但生产默认只走 v2 端点/方法；
+  venue 识别使用 `quoteAddress == router_address`。
+- Fermi 状态应用使用 Oracle `stateDiff` 的 `base+1/+2` 槽、per-pair `pairSequences`
+  单调守卫和 `update_block` 守卫，并在 outcome 中暴露解析/应用/丢包诊断计数。
+- `PairParams` 已扩展到 8 个静态参数（a..h）并更新 ABI；`FermiLane` 改为 v2 的
+  `update_block / fair_price_e8 / a / b / flag` 语义。
+- **当前 Oracle `quote`（exact-in / exact-out）的数学已完成逆向并逐位对拍**，见 §0.5。
+  注意：§7 的“100% 对齐”是 v1 历史结论，不能直接沿用为 v2；v2 的公式、maxOutput
+  位置、边界和同块成交语义均以 §0.5 为准。
+- maxOutput 不在 lane `+6`（那是 decimals scale），而在 Oracle 全局 slot 10 mapping：
+  `keccak(abi.encode(token, 10))`；`init` 现分别读取 `maxOutput[token_a]` /
+  `maxOutput[token_b]` 供双向 IL 使用。
+- `Router.Swapped` 成交事件现在会同时更新 Oracle 的 last-trade 记录（正向 sub0、
+  反向 sub1），供同块成交校正使用；布局 `(x << 64) | block`。
+
+### 0.5 当前 Oracle quote 数学（exact-in / exact-out，trace/eth_call 实证）
+
+记号：`D = pair_params.c`，`scale = 10^(8 + dec_a - dec_b)`，`u = amount_in`。
+
+1. **c1 数量归一化 + 同块 last-trade**
+   - 正向（base→quote）：`div1 = u*lane/scale`；若 last-trade 记录的 block == 当前块，
+     再加 `last_trade_x`；`a_norm = div1*1e18/D`。
+   - 反向（quote→base）：`a_norm = u*1e18/D`；若同块 last-trade，则用
+     `(u + last_trade_x)*1e18/D` 重新分档（`a_eff` 仍为原 `u`）。
+   - 反向 `a_norm` 超过 c1 末段上界时封顶：`a_norm = c1.last.x`，
+     `a_eff = a_norm*D/1e18`（输出不再随输入增长）。
+2. **c1 段内 delta**
+   - 找段满足 `y <= a_norm <= x`（下界闭区间；低于首段下界为 COR）。
+   - `p1 = (a_norm - y)*1e18/(x-y)`，`delta1 = c1.c * p1 / 1e18 + c1.d`。
+3. **c2 失衡度与 delta**
+   - 使用成交中点库存：正向 `baseMid = vault(a)+u/2`，
+     `quoteMid = vault(b) - (u/2)*lane/scale`；反向 `quoteMid = vault(b)+u/2`，
+     `baseMid = vault(a) - (u/2)*scale/lane`。
+   - `L2 = baseMid*lane/scale`，`L1 = quoteMid`，`S = L1+L2`，
+     `M = (L2 - S*b/1e4)*1e18/S`。
+   - 找段 `y <= M <= x`，`p2 = (M-y)*1e18/(x-y)`，
+     `delta2 = c2.c * p2 / 1e18 + c2.d`。
+4. **价格**
+   - `base = delta1 + pair_params.a`
+   - `X = max(pair_params.g, base - pair_params.h,
+     base * (1e18 -/+ delta2) / 1e18)`（正向是减号，反向是加号）。
+   - 正向：`price1 = lane*(1e22 - X)/1e22`，`out = u*price1/scale`。
+   - 反向：`price1 = lane*(1e22 + X)/1e22`，`out = a_eff*scale/price1`。
+5. **边界**
+   - IL：`vault(tokenIn)+u > maxOutput[tokenIn]` → revert `IL`（正向/反向都检查）。
+   - COR：c1 归一化没有命中任何段 → revert `COR`；反向越过末段为封顶而非 COR。
+   - 输出截断：`out = min(out, vault(tokenOut))`。反向大额先在 c1 封顶，再按 vault 截断。
+     余额为 0 是有效的链上状态，必须截断到 0；只有本地根本没有该 token 的记录才视为未知。
+     这一点由 `capped_out` 单独处理，曾经因为 `filter(!is_zero)` 导致长跑出现链上 0、
+     本地非 0 的误差。
+   - `SP`：真实 `eth_call` 在目标块上要求 lane `update_block == block.number`；本地
+     quote 用 `lane_is_fresh()` 判断 Titan 报价是否晚于已处理链头 `N`（正常 N+1），
+     见 §0.5.2，不使用 `last_synced_block` 当作链头/新鲜度。
+
+**对拍证据（2026-12-21，anvil mainnet fork block 26678637）**
+- WETH/USDT：正向 A=1e13/1e15/5e15 与反向 A=1e5/1e6/1e7 逐位一致；
+  正向/反向 IL 精确边界、反向 c1 上界封顶及 vault 截断均验证。
+- cbBTC/USDT：正向 A=1e3/1e4/1e5、反向 A=1e6..2e9 逐位一致；
+  段 c2 第 4 段（c=0,d=-0.9e18）与 a=5e17 的交互单独验证。
+- 改变 quote vault 跨 c2 5 个段、c1 末段封顶、`base-h` 下限、IL 精确边界、
+  同块 last-trade x=1e10/1e12/1.5e12 的逐位对拍均在 `engine_quote` 单测中固化。
+
+#### 0.5.1 exact-out（`amountSpecified < 0`，已本地化）
+
+入口：`engine_quote_signed(token_in, token_out, I256)` 镜像 Oracle 签名；返回
+`(amount_in, amount_out_effective)`。`engine_quote_exact_out` 只返回 `amountIn`
+（对应 Router `quoteExactOut`）。注意 exact-out 不是把 exact-in 的符号取反，实测流程：
+
+1. **c1 输出上限**：`c1_max_quote = D * c1.last.x / 1e18`；
+   正向 `c1_max_out = c1_max_quote`（quote raw），反向
+   `c1_max_out = c1_max_quote * scale / lane`（base raw）。
+   令 `curve_target = min(requested_out, c1_max_out)`，`effective_out =
+   min(requested_out, vault(tokenOut), c1_max_out)`。
+2. **c1 输入**：正向 `c1_input = curve_target`；反向
+   `c1_input = curve_target * lane / scale`。同块 last-trade 的 `x` 在**此处**
+   累加（正向 sub0、反向 sub1，单位都是 quote raw）；加完后不再封顶，若超出
+   c1 末段上界 → COR。**不要**在加 `x` 后再 clamp，否则会漏掉 COR。
+3. **M/price**：使用 `curve_target`（不是 `effective_out`，也不是未裁剪的请求值）
+   做中点库存，并沿用 exact-in 的 c1/c2 M 计算；last-trade `x` 不进入 M。
+4. **价格**：`base = delta1 + a`，
+   `X = min(base + h, max(g, base - h, base*(1e18 ∓ delta2)/1e18))`
+   （正向减、反向加；与 exact-in 的 `max` 相比多了一个 `base+h` 上界）。
+   正向 `price1 = lane*(1e22 - X)/1e22`，反向 `lane*(1e22 + X)/1e22`。
+5. **输入量**：正向 `amount_in = ceil(effective_out * scale / price1)`，
+   反向 `amount_in = ceil(effective_out * price1 / scale)`。
+6. **IL**：最终 `vault(tokenIn)+amount_in > maxOutput[tokenIn]` 仍为 IL/None；
+   该检查使用计算出的 `amount_in`，不是请求的 `amount_out`。
+7. **边界**：`amount_in=0` 或 `amount_out=0` 链上直接 revert `ZA`（优先于 SP），
+   本地返回 `None`；c1 归一化低于首段下界 → COR；请求输出超过 c1 上限/vault 时
+   返回截断后的 `amount_out_effective`。
+
+对拍证据（anvil fork block 26678945，WETH/USDT）：
+- 正向 target=1e6/1e8/1e10/1e12/1e14/1e16 的 `(amountIn,out_effective)` 全部一致；
+- 反向 target=1e12 COR；1e14..1e17 正向/反向均逐位一致，1e18/1e20 受 vault
+  截断（返回 vault 余额）一致；
+- c1 输出上限单独用 `vault USDT=1e20 / maxOutput WETH=1e30` 验证（target=1e14
+  → out=1.5e12）；反向用 `vault WETH=1e30 / maxOutput USDT=1e30` 验证；
+- 同块 last-trade：正向 target=1e6、x=1e10/1e12 一致、x=1.5e12 COR；
+  反向 target=1e14、x=1e12 一致、x=1e14 COR；
+- IL 边界用 override `maxOutput` 验证（threshold = vault+amountIn）。
+
+#### 0.5.2 报价新鲜度（SP）与 realtime_head（已本地化）
+
+约定：
+
+- AMMS 链上状态同步到 `realtime_head = N`（`StateSpace.realtime_head`，
+  `canonical_head` 在本链的 NewHeadsPull 路径下同步到 N）；
+- 每个 pool 的 `last_synced_block` 是事件处理水位，不是模拟目标块；
+- Titan venue 的 `blockNumber` / lane 的 `update_block` 是 pending/next 目标块 `T`，
+  正常运行下通常 `T = N + 1`（不硬编码，以字段为准）；
+- 本地使用 **当前 N 状态 + Titan 的 N+1 报价** 构建/模拟 swap，并在 N+1 执行；
+  本地不做“该交易最终能否在 N+1 上链”的判断，只做报价有效性判断。
+
+本地实现：
+
+- `FermiPropPool` 保存 `processed_head: Option<Arc<AtomicU64>>`（`serde(skip)`），
+  `StateSpace` 在 `insert_amm`、初始 head 建立后以及快照恢复时把它绑定到
+  `realtime_head` 的同一个原子变量；
+- `lane_is_fresh()`：绑定到 `StateSpace` 时要求
+  `lane.update_block > processed_head`（因此 N 的旧 lane 过期，正常 N+1 可用）；
+  单测/StateSpace 外可显式 `observe_target_block(T)`，按 `lane.update_block == T` 判断；
+- `PB` 价格带：要求 `e - e*f/10000 <= lane.fair_price_e8 <= e + e*f/10000`，
+  越界时 quote/exact-out 返回 `None`、price 返回 PB 错误、liquidity 为 false；
+  实测 WBTC/USDT `e=8e12, f=5000` 边界为 `[4e12, 12e12]`，USDC/USDT
+  `e=1e8, f=2000` 边界为 `[0.8e8, 1.2e8]`；
+- `engine_quote`/exact-out 在不 fresh 时返回 None；`simulate_swap` 返回 stale lane 错误，
+  `calculate_price` 返回错误，`has_sufficient_liquidity` 返回 false；
+- 链下停止更新时 `realtime_head` 继续前进，旧 lane 自动失效；head 未知（0）时保守拒绝。
+  `realtime_head` 是 StateSpace 已处理区块高度，不依赖 provider newHeads 任务。
+
+**链上 SP 的控制变量实测（2026-12-22，WBTC/USDT，链上 head=26683035）**：只改 meta
+低 64 位 `update_block` 后 `eth_call quote`：`head-1/-2/-5/-10/-100` → revert `SP`；
+`head` → 正常非零；`head+1/.../+100` → `arithmetic underflow or overflow`。这确认了
+“交易执行块必须等于 lane.update_block”的链上规则；本地 freshness 只负责过滤相对
+`realtime_head` 已过期的 Titan 报价，避免把旧报价继续用于下一次构建。
+
+### 0.6 逆向/对拍复现方法（后续维护必看，避免重复耗时）
+
+**源码可得性（2026-12 核实，别再重复找）**：当前 Oracle `0x10e1…` 在 Etherscan 为
+Unverified；Sourcify 无 exact match；bytecode metadata 指向的 IPFS CID 在本次网络环境下
+无法从公共网关取回；Router 是开源的，但 Fermi pricing engine 的数学源码未公开。
+Tembri/BuilderNet 的公开资料也把 Fermi engine 标为 unverified。结论：**只能走链上行为还原**。
+
+**本次真正有效的流程**（后续若 v3 再变，照此做）：
+
+1. 启动本地 `anvil --fork-url <ETHEREUM_RPC_URL>`，不要在 Chainstack 的
+   `debug_traceCall` 上死磕（其 `structLogs` 会在 ~2k–6k op 处截断，拿不到最终价格计算）。
+2. 对 `eth_call quote(tokenIn,tokenOut,amountSpecified,sender)` 固定 block，并用
+   `stateOverride` 把 lane meta 的 `update_block` 改成模拟块（否则 `SP` / `underflow`）。
+3. 用 anvil 的 `debug_traceCall` 取**完整** `structLogs`，配合 `stateOverride` 做单变量控制：
+   - 改 vault 余额（USDT 的 balance slot 在本次 trace 中已识别）观察 c2 分档/M；
+   - 改 c1/c2 点的 `c,d` 观察 delta；
+   - 改 `a,b,g,h` 观察 X 的三项 `max`；
+   - 改 last-trade 槽（`sub_key=0/1`）并同时改 block，观察同块校正；
+   - 用 `eth_getStorageAt` 直接读回 `maxOutput`、lane 槽位做交叉验证。
+4. 所有候选公式都必须回写成 `engine_quote` 单测向量，而不是只保留 `/tmp` 脚本。
+5. 关键陷阱：
+   - c1/c2 的 `c` 是**斜率/插值项**、`d` 是常数项（`delta = c*p/1e18 + d`）；
+   - c2 的 M 使用**成交中点库存**，不是交易前/后余额；
+   - X 不是单一乘法，而是 `max(g, base-h, base*(1∓delta2)/1e18)`；
+   - 反向输入超过 c1 末段上界是**封顶**不是 COR；正向下界越界才是 COR；
+   - 输出会被 `vault(tokenOut)` 截断；**vault=0 也必须截断到 0**（只有缺记录才视为未知）；
+     `vault+amount > maxOutput[tokenIn]` 是 IL；
+   - `maxOutput` 在全局 slot 10 mapping，不在 lane +6（+6 是 decimals scale）；
+   - 反向/正向的大额/小 vault 会出现中点库存减法下溢；Oracle 实际仍成功并截断输出，
+     本地用 `saturating_sub` 对齐（不要直接 `checked_sub` 返回 None）；
+   - last-trade 的 `x` 是 quote notional（正向 `amountIn*lane/scale`，反向 `amountIn`），
+     由 Router `Swapped` 事件同步，布局 `(x << 64) | block`。
+
+**回归入口**：`cargo test --lib fermi_prop::tests`。单测含两套夹具：block 26678637
+的 exact-in WETH/USDT+cbBTC/USDT，以及 block 26678945 的 exact-out WETH/USDT
+（`engine_quote_signed`/`engine_quote_exact_out`，覆盖 c1/vault 输出上限、COR、IL、
+同块 last-trade）。
+
+**实时环境验收（手动，需主网 RPC + Titan v2）**：
+```bash
+# 固定单块：8 active pair × 双向 × exact-in/exact-out × 3 金额 = 96 个 quote 对拍；
+# 另含 8 pair init_batch、vault balanceOf 一致性、Titan v2 快照应用。
+cargo test --test fermi_prop test_fermi_prop_v2_init_batch_and_titan_snapshot -- --nocapture
+
+# 10 分钟实时 WS 长跑：实时 lane 应用 + 每 20s 选一个 fresh pair 做多金额 quote
+# 对拍（同一 Titan stateOverride）。采样时从链上刷新 vault/pair_params/maxOutput/
+# last-trade，用于隔离 lane/quote 逻辑；ERC20 vault 事件账本由单独的链上同步路径负责。
+ETHEREUM_PROVIDER=<mainnet-rpc> FERMI_WS_VERIFY_SECS=600 \
+  FERMI_WS_SAMPLE_SECS=20 FERMI_WS_QUOTES_PER_COMBO=3 \
+  cargo test --test fermi_prop ws_live_verify -- --ignored --nocapture
+```
+实时长跑的验收统计包含 `snapshots / fermi_snapshots / lanes_applied /
+sequence_drops / stale_rejected / parse_errors / idle_timeouts / stream_restarts /
+samples / sample_skips / quotes_checked / quote_mismatches / lane_mismatches /
+stale_lane_pairs`，并打印每个 pair 的采样覆盖数。
+
+**当前已知缺口**：无 quote 时参数校验缺口。`PB`（price bounds，价格带）已本地化；
+`PBB` 属于 pair 参数注册/写入路径的参数范围校验，`UP` 是 v1 engine 的 Unknown Pair，
+当前 v2 quote 路径均不涉及。
+
+### 0.7 实时验收结果（2026-12-21）
+
+**1. 全 active pair 多金额对拍（固定块）**
+- 8 个 active pair × 正向/反向 × exact-in/exact-out × 3 档 = **96 个链上 quote 逐位一致**；
+- 同一测试还验证了 8 个 pool 独立 `init_batch` 初始化、vault 余额与 `balanceOf` 一致、
+  Titan v2 快照解析与应用；
+- 固定块对拍会把本地副本的 lane/head 固定到该块，并与链上 stateOverride 的
+  `meta.update_block` 对齐；它验证 quote 数学，实时 lane 新鲜度由 WS 长跑验证；
+- 测试入口：`tests/fermi_prop/mainnet_sync_drift.rs`；
+- 其中 WBTC/cbBTC pair 的 `maxOutput - vault` 余量很小，候选金额必须同时受
+  IL 输入上限和 c1 输出上限约束，否则会出现“样例金额不足”而非数值不一致。
+
+**2. 10 分钟 Titan v2 WS 实时长跑（最终 target 语义后）**
+- 运行 600s（另加启动时 8 个 pool 的链上初始化，测试进程总计约 647s）；
+- 收到 `snapshots=324`，其中 `fermi_snapshots=278`；
+- `lanes_applied=319`，`sequence_drops=0`，`stale_rejected=0`；
+- `parse_errors=0`，`idle_timeouts=1`，`stream_restarts=0`；
+- 实时采样 `samples=18`，`sample_skips=1`；
+- 同一 Titan stateOverride 下与链上逐位比较 `quotes_checked=216`：
+  `quote_mismatches=0`、`lane_mismatches=0`、`stale_lane_pairs=0`；
+- 采样时从链上按采样块刷新 vault/pair_params/maxOutput/last-trade，并在该块
+  `observe_target_block`，以隔离 live lane/quote 数学；ERC20 vault 事件账本属于链上
+  事件同步路径，不在这条 WS 长跑的 quote 采样中重复验证。该采样发生在目标块已经
+  出块之后；生产链路是 N 状态 + N+1 的 pending 报价，对应目标块选择由 StateSpace
+  `realtime_head` 绑定逻辑负责（见 §0.5.2）；
+- **实际覆盖**：本轮 Titan Fermi venue 采样覆盖时只有 5 个 pair（cbBTC/USDT、
+  USDC/USDT、cbBTC/USDC、WBTC/cbBTC、WETH/USDT）；未采样到 WBTC/USDT、WETH/USDC、
+  WBTC/USDC。Titan 的 `assetPairs` 是当前做市报价覆盖，会随做市商启停变化；这 3 个
+  pair 在链上仍 active，静态 8-pair 对拍已验证其 quote 数学，但实时流不一定给它们
+  更新 lane。生产上不能假设 8 个 active pair 都有 Titan lane；本地 SP 校验会在
+  head 前进后拒绝它们的旧 lane，而不会继续报旧价；
+- **本轮发现并修复**：链上 WETH vault 余额一度为 0，旧 `capped_out` 用
+  `.filter(|b| b != 0)` 把零余额误当未知，导致本地返回非零、链上返回 0；现已改为
+  余额存在（即使为 0）就截断，新增 `engine_quote_zero_vault_caps_output_to_zero`；
+- **SP/realtime_head 绑定验证**：单测
+  `state_space_attaches_processed_head_to_fermi_target` 验证 StateSpace 绑定
+  `realtime_head` 后，`N+1` 报价可用、`realtime_head` 推进到 `N+1` 后原报价过期；
+- **零金额/金库事件账本**：新增 `engine_quote_rejects_zero_amounts_like_chain_za`
+  （链上金额 0 直接 `ZA`）与 `sync_updates_vault_balances_from_erc20_transfer`
+  （vault 入/出金 Transfer 对账）单测；ERC20 vault 的长程事件同步仍建议在生产
+  StateSpace 上单独观察一次。
+- **PB 价格带**：上述 10 分钟长跑完成后又补了 `PB` 校验（`e ± e*f/10000`）；补后重跑
+  8 pair 96 quote 固定对拍与短 WS 均通过，新增 PB 边界单测。
+
+## 1. 目标（v1 历史，保留供参考）
 
 在 amms-rs 中实现 Fermi PropAMM 的本地实时同步与逐位对齐的 Swap 模拟:
 
@@ -19,7 +328,7 @@ FermiSwap 是 Ethereum 主网 PropAMM 中交易量最大的 venue(2026-08 占主
 - XLayer:报价更新直接上链(事件/交易可观察),用事件驱动本地同步;
 - Ethereum:报价更新走 Titan 私有流,链上只有"有吃单时才落块"的稀疏快照 → **必须新增 Titan 流作为第二数据源**。
 
-### 2.1 协议核心逻辑精炼（速览）
+### 2.1 协议核心逻辑精炼（v1 历史速览，当前 v2 报价见 §0.5）
 
 - **共享金库**：trader vault `0x585d...B4F` 为全部 8 对 pair 共用流动性金库；报价方向 =
   (baseAsset 高价值资产, quoteAsset 计价资产)，如 WETH/USDC 以 USDC 计价 WETH，与
@@ -737,7 +1046,7 @@ docs/fermi_prop_internal.md        # 本文档
 
 ## 12. 逆向工具链记录（2026-08-25 实测）
 
-- **生产 RPC**：`https://ethereum-mainnet.core.chainstack.com/06920df668e96f928404674b359b251f`；
+- **生产 RPC**：`<ETHEREUM_RPC_URL>`（只能放环境变量/临时脚本，不入库）；
   仅用于 `eth_call`/`eth_getStorageAt` 对拍与事件回放。注意 **Chainstack 的
   `debug_traceCall` 不支持 state override** → 需要 override 注入的场景一律走 anvil fork；
 - **state override 注入链路**：`anvil --fork-url <prod> --fork-block-number N` →

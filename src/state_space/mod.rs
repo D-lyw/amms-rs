@@ -2721,6 +2721,9 @@ where
         state_space.realtime_head = realtime_head.clone();
         state_space.canonical_head = canonical_head.clone();
         state_space.chain_id = chain_id;
+        // Initial pools were inserted before the builder created the final head
+        // Arcs; bind them to the live processed-head atomic now.
+        state_space.attach_fermi_processed_head(realtime_head.clone());
 
         let state_space = Arc::new(RwLock::new(state_space));
 
@@ -2993,11 +2996,25 @@ impl StateSpace {
         self.get_mut_cow(address)
     }
 
-    pub fn insert_amm(&mut self, amm: AMM) {
+    pub fn insert_amm(&mut self, mut amm: AMM) {
+        // Fermi 的 quote 目标块跟随全局 realtime_head + 1；插入/恢复时把
+        // StateSpace 的 head 原子变量绑定到 pool，后续 head 变化自动可见。
+        if let AMM::FermiPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
         self.state.insert(amm.address(), Arc::new(amm));
         if is_curve_legacy {
             self.rebuild_curve_legacy_meta_views();
+        }
+    }
+
+    /// 把全局 processed head 绑定到所有 Fermi pool（构建/恢复/替换 head Arc 后调用）。
+    pub fn attach_fermi_processed_head(&mut self, head: Arc<AtomicU64>) {
+        for amm in self.state.values_mut() {
+            if let AMM::FermiPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
         }
     }
 
@@ -5047,12 +5064,15 @@ impl From<SerializableStateSpace> for StateSpace {
             .into_iter()
             .map(|(address, amm)| (address, Arc::new(amm)))
             .collect();
-        StateSpace {
+        let mut state_space = StateSpace {
             state,
             realtime_head: Arc::new(AtomicU64::new(realtime_head)),
             canonical_head: Arc::new(AtomicU64::new(canonical_head)),
             chain_id: 0,
-        }
+        };
+        let head = state_space.realtime_head.clone();
+        state_space.attach_fermi_processed_head(head);
+        state_space
     }
 }
 

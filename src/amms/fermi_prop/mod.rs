@@ -18,12 +18,16 @@
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
     network::Network,
-    primitives::{Address, B256, U256},
+    primitives::{Address, B256, I256, U256},
     providers::Provider,
     rpc::types::eth::Log,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tracing::instrument;
 
 use crate::amms::{
@@ -36,12 +40,16 @@ pub mod titan;
 pub mod types;
 
 pub use types::{
-    fermi_engine_last_trade_slot, fermi_lane_index, fermi_max_output_slot,
-    fermi_registry_lane_slot, fermi_virtual_address, sorted_tokens, FermiCurveSegment, FermiLane,
-    FermiPairParams, IFermiERC20, IFermiEngine, IFermiRegistry, ERC20_TRANSFER_EVENT,
-    FERMI_CHAIN_ID, FERMI_ENGINE_ADDRESS, FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_PAIR_REGISTERED_EVENT,
-    FERMI_PAIR_UNREGISTERED_EVENT, FERMI_REGISTRY_ADDRESS, FERMI_SWAPPED_EVENT,
-    FERMI_SWAPPER_ADDRESS, FERMI_VAULT_ADDRESS, FERMI_WRAPPER_ADDRESS,
+    fermi_engine_last_trade_slot, fermi_last_trade_slot, fermi_lane_index, fermi_max_output_slot,
+    fermi_oracle_decimals_slot, fermi_oracle_lane_base_slot, fermi_oracle_max_output_slot,
+    fermi_oracle_meta_slot,
+    fermi_oracle_price_slot, fermi_registry_lane_slot, fermi_virtual_address, sorted_tokens,
+    FermiCurveSegment, FermiDeployment, FermiLane, FermiPairParams, IFermiERC20, IFermiEngine,
+    IFermiRegistry, ERC20_TRANSFER_EVENT, FERMI_CHAIN_ID, FERMI_ORACLE_ADDRESS,
+    FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_PAIR_REGISTERED_EVENT, FERMI_PAIR_UNREGISTERED_EVENT,
+    FERMI_ROUTER_ADDRESS, FERMI_SWAPPED_EVENT, FERMI_V1_ENGINE_ADDRESS,
+    FERMI_V1_REGISTRY_ADDRESS, FERMI_V1_SWAPPER_ADDRESS, FERMI_V1_WRAPPER_ADDRESS,
+    FERMI_VAULT_ADDRESS,
 };
 
 // ============================================================================
@@ -64,17 +72,13 @@ pub const FERMI_PRICE_E8_SCALE: u128 = 100_000_000;
 /// 实例内部保存该 pair 的 lane 报价、曲线参数与共享金库余额。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FermiPropPool {
-    /// engine 合约地址（quote/swap 核心，Pair 生命周期事件源）
-    pub engine_address: Address,
-    /// swapper 合约地址（执行层）
-    pub swapper_address: Address,
-    /// IPropAMM wrapper 地址（标准 quote/swap 入口，Swapped 事件源）
-    pub wrapper_address: Address,
-    /// registry（PrioUpdateRegistry）地址（lane 存储）
-    pub registry_address: Address,
+    /// Oracle / pricing engine 地址（pair 生命周期事件、lane 存储与 quote 核心）
+    pub oracle_address: Address,
+    /// Router / Titan quote address（执行层、Swapped 事件源）
+    pub router_address: Address,
     /// trader vault 地址（全部 pair 共享流动性金库）
     pub vault_address: Address,
-    /// 报价方向基准资产 token A（baseAsset；engine 报价方向，价格高的资产在前）
+    /// 报价方向基准资产 token A（baseAsset；Oracle 报价方向）
     pub token_a: Address,
     /// 报价方向计价资产 token B（quoteAsset；1 token_a = lane.fair_price_e8/1e8 token_b）
     pub token_b: Address,
@@ -84,25 +88,32 @@ pub struct FermiPropPool {
     pub decimals_b: u8,
     /// StateSpace key（虚拟子池地址）
     pub virtual_address: Address,
-    /// registry lane 索引：`keccak256(abi.encode(tokenA, tokenB))`
+    /// lane 索引：`keccak256(abi.encode(tokenA, tokenB))`
     pub lane_index: B256,
     /// pair 曲线参数（engine `getPairParams`）
     pub pair_params: FermiPairParams,
-    /// lane 报价状态（fair_price_e8 / update_timestamp / flag）
+    /// lane 报价状态（fair_price_e8 / update_block / flag + 打包 a/b）
     pub lane: FermiLane,
+    /// Titan v2 的 per-pair quote sequence 单调守卫值。
+    pub pair_sequence: U256,
     /// pair 是否活跃（engine isActive / PairActiveSet 事件）
     pub active: bool,
     /// 共享金库余额（token 地址 → 余额；全部 pair 共用同一金库）
     pub vault_balances: HashMap<Address, U256>,
-    /// 引擎全局输出上限 `maxOutput[token_a]`（storage slot `keccak256(abi.encode(token_a, 8))`）。
-    /// IL 检查：`vault(token_a) + amountIn > max_output` → revert `IL`；0 = 未初始化/跳过。
+    /// 当前 Oracle 全局 `maxOutput[token_a]`（slot 10：`keccak(token_a, 10)`）。
+    /// IL 检查：正向 `vault(token_a) + amountIn > max_output` → revert `IL`。
+    /// 0 = 未初始化/跳过。
     pub max_output: U256,
-    /// engine 全局"最后成交"记录（sub_key=0，正向路径；M4.5 trace 实证，2026-08-25）。
+    /// 当前 Oracle 全局 `maxOutput[token_b]`（反向 IL 检查使用：
+    /// `vault(token_b) + amountIn > max_output_b` → revert `IL`）。
+    #[serde(default)]
+    pub max_output_b: U256,
+    /// Oracle 全局"最后成交"记录（sub_key=0，正向路径）。
     /// 布局 `(last_trade_x << 64) | last_trade_block`；当 `last_trade_block ==
     /// last_synced_block`（同块成交）时，正向 `engine_quote` 把 `last_trade_x`
     /// 加进 div1。
     pub last_trade_word: U256,
-    /// engine 全局"最后成交"记录（sub_key=1，反向路径；M4.5 trace 实证，2026-08-25）。
+    /// Oracle 全局"最后成交"记录（sub_key=1，反向路径）。
     /// 布局同上；当 `last_trade_block == last_synced_block`（同块成交）时，
     /// 反向 `engine_quote` 用 `a_norm = (A + last_trade_x)*1e18/D` 选档，
     /// 但 `a_eff` 保持原始 `amount_in`（只影响分档、不影响金额）。
@@ -113,6 +124,15 @@ pub struct FermiPropPool {
     pub created_block: u64,
     /// 最后同步区块号
     pub last_synced_block: u64,
+    /// 绑定的 StateSpace 全局已处理链头 `N`。存在时，本地 quote 的目标块为
+    /// `N + 1`（Titan 的 pending/next block 报价目标）。`serde(skip)`，恢复后由
+    /// StateSpace 重新绑定。
+    #[serde(skip)]
+    pub processed_head: Option<Arc<AtomicU64>>,
+    /// 外部/单测显式指定的模拟目标执行块（通常在 StateSpace 外使用）。
+    /// 与 processed_head 同时存在时优先使用 processed_head + 1。
+    #[serde(skip)]
+    pub target_block: Arc<AtomicU64>,
 }
 
 impl FermiPropPool {
@@ -129,19 +149,75 @@ impl FermiPropPool {
         factory::init_batch::<N, P>(amms, block_number, provider).await
     }
 
-    /// 部署分组 key（同 engine/wrapper/registry/vault = 同一部署，共享链上状态）。
-    pub fn deployment_key(&self) -> (Address, Address, Address, Address) {
-        (
-            self.engine_address,
-            self.wrapper_address,
-            self.registry_address,
-            self.vault_address,
-        )
+    /// 部署分组 key（Oracle / Router / vault）。
+    pub fn deployment_key(&self) -> (Address, Address, Address) {
+        (self.oracle_address, self.router_address, self.vault_address)
+    }
+
+    /// 当前 pool 的报价基准资产。
+    pub fn base_asset(&self) -> Address {
+        self.token_a
+    }
+
+    /// 当前 pool 的报价计价资产。
+    pub fn quote_asset(&self) -> Address {
+        self.token_b
     }
 
     /// token 是否属于本 pair。
     pub fn is_token(&self, token: Address) -> bool {
         token == self.token_a || token == self.token_b
+    }
+
+    /// 绑定 StateSpace 的全局已处理链头原子变量 `N`。
+    /// 之后本地 quote 的目标块动态取 `N + 1`，即 Titan pending/next block 的目标块。
+    pub fn attach_processed_head(&mut self, head: Arc<AtomicU64>) {
+        self.processed_head = Some(head);
+    }
+
+    /// 单测/StateSpace 外调用方显式指定模拟目标块（如 N+1）。
+    pub fn observe_target_block(&self, target: u64) {
+        self.target_block.store(target, Ordering::Relaxed);
+    }
+
+    /// 当前模拟目标执行块：StateSpace 模式下为 processed_head + 1；
+    /// 否则为显式 target_block。0/未建立时为 None（保守拒绝报价）。
+    pub fn quote_target_block(&self) -> Option<u64> {
+        if let Some(head) = &self.processed_head {
+            let processed = head.load(Ordering::Relaxed);
+            (processed != 0).then(|| processed.saturating_add(1))
+        } else {
+            let target = self.target_block.load(Ordering::Relaxed);
+            (target != 0).then_some(target)
+        }
+    }
+
+    /// 报价有效期块必须晚于 StateSpace 当前已处理的 realtime head（正常就是
+    /// N+1）。若报价块 <= 已处理块，则说明链下已停止/未覆盖下一块，本地拒绝
+    /// quote/swap；这里不模拟交易最终能否在 N+1 上链。
+    pub fn lane_is_fresh(&self) -> bool {
+        if let Some(head) = &self.processed_head {
+            let processed = head.load(Ordering::Relaxed);
+            processed != 0 && self.lane.update_block > processed
+        } else {
+            let target = self.target_block.load(Ordering::Relaxed);
+            target != 0 && self.lane.update_block == target
+        }
+    }
+
+    /// 当前 Oracle 的 `PB`（Price Bounds）校验：lane 的 fairPriceE8 必须落在
+    /// `pair_params.e ± pair_params.e * f / 10000` 内。`e` 是价格中心，`f` 是
+    /// 万分比容许带宽（例如 f=5000 即 ±50%）。链上在 quote 时执行该校验；本地
+    /// 必须一致，否则 Titan 给出越界报价时本地会误报可成交，而链上 revert PB。
+    pub fn lane_price_within_pair_bounds(&self) -> bool {
+        let e = U256::from(self.pair_params.e);
+        if e.is_zero() {
+            return false;
+        }
+        let f = U256::from(self.pair_params.f);
+        let delta = e.saturating_mul(f) / U256::from(10_000u64);
+        let price = U256::from(self.lane.fair_price_e8);
+        price >= e.saturating_sub(delta) && price <= e.saturating_add(delta)
     }
 
     /// 返回 token 精度（未知 token 返回 0）。
@@ -155,18 +231,32 @@ impl FermiPropPool {
         }
     }
 
-    /// 应用 Titan 流快照中的 lane 更新（M4 实时同步入口）。
+    /// 应用 Titan v2 快照中的 lane 更新。
     ///
-    /// 版本守卫：update_timestamp 不回卷（Titan 最新者胜，slot 守卫在上游完成，
-    /// 这里兜底）。调用方（M4 的 Titan 流消费者）已按 venue 过滤。
-    pub fn apply_titan_lane(&mut self, lane: FermiLane) -> bool {
-        if lane.update_timestamp == 0 {
+    /// 守卫：
+    /// - `pair_sequence` 严格单调（同 slot 后续更新序列递增才接受）；
+    /// - `update_block` 不回卷（当前 Oracle 以区块号作为报价新鲜度基准）；
+    /// - 同值不触发下游变化。
+    ///
+    /// 返回 `true` 表示 lane 实际发生变化（需要触发下游通知）。
+    pub fn apply_titan_lane(&mut self, lane: FermiLane, sequence: Option<U256>) -> bool {
+        if let Some(seq) = sequence {
+            if seq <= self.pair_sequence {
+                return false;
+            }
+        }
+        if lane.update_block == 0 {
             return false;
         }
-        if lane.update_timestamp < self.lane.update_timestamp {
+        if lane.update_block < self.lane.update_block {
             return false;
         }
-        // 同值不触发下游（同批重复消息/轮询幂等）。
+        // lane 的 packed a/b 与 PairParams 同步（当前 Oracle quote 使用 lane 中的值）。
+        self.pair_params.a = lane.a as u128;
+        self.pair_params.b = lane.b;
+        if let Some(seq) = sequence {
+            self.pair_sequence = seq;
+        }
         if lane == self.lane {
             return false;
         }
@@ -202,12 +292,9 @@ impl FermiPropPool {
     /// 输出截断兜底：out ≤ min(金库余额(tokenOut), pair 容量上限)。
     /// 余额未知时不截断。
     fn capped_out(&self, token_out: Address, out: U256) -> U256 {
-        match self
-            .vault_balances
-            .get(&token_out)
-            .copied()
-            .filter(|b| !b.is_zero())
-        {
+        // 余额为 0 是有效状态（链上 vault 可能被提空），必须截断到 0；
+        // 只有本地根本没有该 token 的记录时才视为“未知、不截断”。
+        match self.vault_balances.get(&token_out).copied() {
             Some(balance) => out.min(balance),
             None => out,
         }
@@ -217,10 +304,8 @@ impl FermiPropPool {
 impl Default for FermiPropPool {
     fn default() -> Self {
         Self {
-            engine_address: FERMI_ENGINE_ADDRESS,
-            swapper_address: FERMI_SWAPPER_ADDRESS,
-            wrapper_address: FERMI_WRAPPER_ADDRESS,
-            registry_address: FERMI_REGISTRY_ADDRESS,
+            oracle_address: FERMI_ORACLE_ADDRESS,
+            router_address: FERMI_ROUTER_ADDRESS,
             vault_address: FERMI_VAULT_ADDRESS,
             token_a: Address::ZERO,
             token_b: Address::ZERO,
@@ -230,14 +315,18 @@ impl Default for FermiPropPool {
             lane_index: B256::ZERO,
             pair_params: FermiPairParams::default(),
             lane: FermiLane::default(),
+            pair_sequence: U256::ZERO,
             active: false,
             vault_balances: HashMap::new(),
             max_output: U256::ZERO,
+            max_output_b: U256::ZERO,
             last_trade_word: U256::ZERO,
             last_trade_rev_word: U256::ZERO,
             chain_id: FERMI_CHAIN_ID,
             created_block: 0,
             last_synced_block: 0,
+            processed_head: None,
+            target_block: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -247,48 +336,44 @@ impl Default for FermiPropPool {
 // ============================================================================
 
 impl FermiPropPool {
-    /// 本地 quote 复刻（token_in → token_out，exact-in），与 engine 字节码逐位对齐。
+    /// 本地 quote 复刻（token_in → token_out，exact-in），已按当前 Oracle 的
+    /// `eth_call` / anvil full trace 逐位对拍。
     ///
-    /// 数学（trace 级验证 @block 0x18a0d7b，lane=246288406772，WETH/USDC；M3.1 修正版）：
+    /// 当前公式（v2，2026-12 逆向；与 v1 engine 数学不同，旧 §7 不再适用）：
     ///
-    /// 前置（vault 余额 → 失衡度 → 基准价）：
     /// ```text
-    /// scale  = 1e(8 + dec_diff)                    # WETH/USDC = 1e20
-    /// L1     = vault(token_a)
-    /// L2     = vault(token_b) * lane / scale        # 折合 token_a 计价
-    /// S      = L1 + L2
-    /// M      = (L2 - S*b/1e4) * 1e18 / S             # b = pair_params.b（M4.6 实证；WETH 系 5000 ≡ S/2）
-    /// delta_c2 = c2 曲线对 M 的插值（段：y < M <= x，p1 = (M-y)*1e18/(x-y)，
-    ///            delta = c + p1*d/1e18；M>0 时 = -2M，M<0 时 = -0.4M，M 超 ±1e18 无法报价）
-    /// P0     = lane * (1e22 + delta_c2) / 1e22      # ★ 非 lane*K/1e22（旧 K 常量已废弃）
+    /// scale  = 1e(8 + dec_a - dec_b)
+    /// half   = A / 2
+    /// 正向：baseMid = vault(a) + half；quoteMid = vault(b) - (half*lane/scale)
+    /// 反向：quoteMid = vault(b) + half；baseMid = vault(a) - (half*scale/lane)
+    /// L2 = baseMid*lane/scale；L1 = quoteMid；S = L1+L2
+    /// M  = (L2 - S*b/1e4) * 1e18 / S
+    ///
+    /// c2：找段 y<=M<=x，p=(M-y)*1e18/(x-y)，delta2 = c*p/1e18 + d
+    /// c1：D=pair_params.c
+    ///     正向 div1 = A*lane/scale (+ 同块 last-trade x)，a_norm=div1*1e18/D
+    ///     反向 a_norm=A*1e18/D (+ 同块 last-trade x 仅重选档)，超过末段上界时
+    ///          a_norm 封顶为末段.x，A_eff = a_norm*D/1e18
+    ///     找段 y<=a_norm<=x，p=(a_norm-y)*1e18/(x-y)，delta1=c*p/1e18+d
+    /// base = delta1 + a
+    /// X    = max(g, base - h, base * (1e18 ∓ delta2) / 1e18)   # 正向减、反向加
+    /// price1 = lane*(1e22 - X)/1e22（正向）或 lane*(1e22 + X)/1e22（反向）
+    /// 正向 out = A*price1/scale；反向 out = A_eff*scale/price1
     /// ```
     ///
-    /// 正向（token_in == token_a，WETH→USDC 例）：
-    /// ```text
-    /// div1   = A * lane / scale
-    /// a_norm = div1 * 1e18 / D                      # D = pair_params.c（WETH 系 = 3e12）
-    /// 找段 i：c1[i].y < a_norm <= c1[i].x
-    /// p1     = (a_norm - y) * 1e18 / (x - y)
-    /// delta2 = c + p1 * d / 1e18 + a                # a = pair_params.a（M4.6 实证；非 c2[0].c）
-    /// price1 = P0 * (1e22 - delta2) / 1e22
-    /// out    = A * price1 / scale
-    /// ```
-    /// 反向（token_in == token_b，USDC→WETH 例；A 为 quote 原生单位）：
-    /// ```text
-    /// a_norm = A * 1e18 / D
-    /// a_norm > c1 末段.x → 封顶：a_norm = 末段.x，A_eff = a_norm * D / 1e18（out 持平）
-    /// price1 = P0 * (1e22 + delta2) / 1e22
-    /// out    = A_eff * scale / price1
-    /// ```
-    /// 边界（trace/eth_call 实证）：
-    /// - COR：`a_norm <= c1[0].y` → revert `COR`（正向 @ A < ~4.06e12；反向 @ A <= 10000）；
-    /// - IL：仅正向路径，`max_output[token_a] > 0 && vault(token_a) + A > max_output` → revert `IL`
-    ///   （maxOutput 为引擎槽位 8 的 mapping，按 base 资产索引；WETH = 1.8e21，
-    ///   故正向 IL 边界 = 1.8e21 - vault(WETH) = 253005317793142188091 @block 0x18a0d7b）；
-    /// - 输出截断：`out = min(out, vault(token_out))`（反向大额精确等于 vault 余额）。
+    /// 边界：
+    /// - 正向/反向 IL：`vault(tokenIn)+A > maxOutput[tokenIn]` → revert `IL`；
+    ///   maxOutput 位于当前 Oracle 全局 slot 10 mapping：`keccak(abi.encode(token,10))`；
+    /// - COR：c1 数量归一化低于/超出 c1 段范围（反向超过末段上界时改为封顶）；
+    /// - 输出截断：`out = min(out, vault(tokenOut))`；
+    /// - 同块 last-trade：`last_trade_block == last_synced_block` 时生效；正向加到 div1，
+    ///   反向只参与 a_norm 重新分档，不改变 A_eff。
     ///
-    /// 返回 `None` 表示链上会 revert（COR/IL）或本地无法精确模拟（防御性：缺 vault 余额/
-    /// c2 曲线、M 超 ±1e18、delta2 为负等）。
+    /// 本函数只覆盖 exact-in 正金额；exact-out 见 `engine_quote_signed` /
+    /// `engine_quote_exact_out`。报价前会检查 Oracle SP 的本地模拟：
+    /// `lane.update_block == quote_target_block()`。StateSpace 模式下目标块为
+    /// 已处理链头 `N + 1`；外部调用方用 `observe_target_block` 指定。目标未知
+    /// 或 lane 过期时返回 `None`。
     pub fn engine_quote(
         &self,
         token_in: Address,
@@ -298,11 +383,16 @@ impl FermiPropPool {
         if !self.is_token(token_in) || !self.is_token(token_out) || token_in == token_out {
             return None;
         }
+        if !self.lane_is_fresh() {
+            return None;
+        }
+        // Oracle 对金额 0 直接 revert ZA（优先于 SP），本地同一行为：不报价。
         if amount_in.is_zero() {
-            return Some(U256::ZERO);
+            return None;
         }
         if !self.active
             || self.lane.fair_price_e8 == 0
+            || !self.lane_price_within_pair_bounds()
             || self.pair_params.c1.is_empty()
             || self.pair_params.c2.is_empty()
         {
@@ -313,116 +403,115 @@ impl FermiPropPool {
             return None;
         }
         let lane = U256::from(self.lane.fair_price_e8);
-        // 全部 Fermi 对满足 dec_a >= dec_b（WETH 18/USDC 6、WBTC 8/USDC 6、6/6、8/8）。
+        let forward = token_in == self.token_a;
         let dec_diff = self.decimals_a.saturating_sub(self.decimals_b) as u32;
-        let scale = U256::from(10u128.pow(8 + dec_diff)); // 1e(8+dec_diff)
+        let scale = U256::from(10u128.pow(8 + dec_diff));
         let one_e18 = U256::from(1_000_000_000_000_000_000u128);
         let one_e22 = U256::from(10_000_000_000_000_000_000_000u128);
-        let forward = token_in == self.token_a;
-        let (c1, c2) = (&self.pair_params.c1, &self.pair_params.c2);
 
-        // IL：仅正向路径执行（trace 实证：反向不经过 IL 检查，超大金额恒封顶）。
-        if forward && !self.max_output.is_zero() {
+        // IL：输入侧库存上限。当前 Oracle 全局 slot 10 mapping：
+        // 正向用 maxOutput[token_a]，反向用 maxOutput[token_b]。
+        let max_out = if forward {
+            self.max_output
+        } else {
+            self.max_output_b
+        };
+        if !max_out.is_zero() {
             if let Some(vault_in) = self.vault_balances.get(&token_in).copied() {
                 if vault_in
                     .checked_add(amount_in)
-                    .map_or(true, |s| s > self.max_output)
+                    .map_or(true, |s| s > max_out)
                 {
                     return None;
                 }
             }
         }
 
-        // P0 = lane * (1e22 + delta_c2) / 1e22；delta_c2 来自 vault 失衡度 M 经 c2 曲线插值。
-        // ★ M 以 quote 资产（token_b）为单位（trace 实证）：L1 = vault(token_b)，
-        //   L2 = vault(token_a) * lane / scale（base 资产折合 quote 计价）。
-        let l1 = self.vault_balances.get(&self.token_b).copied()?;
-        let l2_raw = self.vault_balances.get(&self.token_a).copied()?;
-        let l2 = l2_raw.checked_mul(lane)? / scale;
-        let s = l1.checked_add(l2)?;
-        // M = (L2 - S*b/1e4) * 1e18 / S（M4.6 trace 实证 @25827361 WBTC/USDC：
-        //   引擎用 `S * pair_params.b / 10000` 作失衡基准，非 S/2。
-        //   WETH 系 b=5000 → S*b/1e4 ≡ S/2，与旧公式一致；WBTC 系 b=3333 必须用 b）。
-        let m = imbalance_m(l1, l2, s, self.pair_params.b as u64, one_e18)?;
-        let delta_c2 = c2_delta(m, c2)?;
-        let p0_num = 10_000_000_000_000_000_000_000i128 + delta_c2; // 1e22 + delta_c2 恒 > 0
-        let p0 = lane.checked_mul(U256::from(p0_num as u128))? / one_e22;
+        let vault_a = self.vault_balances.get(&self.token_a).copied()?;
+        let vault_b = self.vault_balances.get(&self.token_b).copied()?;
+        let half = amount_in / U256::from(2);
 
-        // a_norm 归一化；反向超曲线上限时封顶（out 持平，trace 实证）。
+        // c2 失衡度 M 使用"成交中点库存"（trace 实证）：
+        // 正向 baseVault += amount/2, quoteVault -= notional(amount)/2；
+        // 反向 quoteVault += amount/2, baseVault -= base(amount)/2。
+        // 随后按与当前 Oracle 相同的整数顺序折算 L2 = base * lane / scale。
+        let (base_mid, quote_mid) = if forward {
+            let q_half = half.checked_mul(lane)? / scale;
+            (
+                vault_a.checked_add(half)?,
+                vault_b.saturating_sub(q_half),
+            )
+        } else {
+            let b_half = half.checked_mul(scale)? / lane;
+            (
+                vault_a.saturating_sub(b_half),
+                vault_b.checked_add(half)?,
+            )
+        };
+        let l2 = base_mid.checked_mul(lane)? / scale;
+        let l1 = quote_mid;
+        let s = l1.checked_add(l2)?;
+        let m = imbalance_m(l1, l2, s, self.pair_params.b as u64, one_e18)?;
+        let delta2 = c2_delta(m, &self.pair_params.c2)?;
+
+        // c1 数量曲线归一化与同块 last-trade 校正。
+        // 正向：div1 = amount*lane/scale (+ last_trade_x)，a_norm = div1*1e18/D；
+        // 反向：a_norm = amount*1e18/D (+ last_trade_x 后重新分档)，a_eff = amount。
+        // 反向超过 c1 末段上界时封顶（输出不再增长，eth_call 实证）。
+        let c1 = &self.pair_params.c1;
         let last = c1.last()?;
         let last_x = U256::from(last.x as u128);
         let (a_eff, a_norm) = if forward {
-            // 同块成交校正（M4.5 trace 实证）：engine 全局 last-trade 槽
-            // `(last_trade_x << 64) | last_trade_block`，当 `last_trade_block ==
-            // 当前同步块` 时把 `last_trade_x` 加进 div1（仅在正向路径，反向无）。
             let mut div1 = amount_in.checked_mul(lane)? / scale;
-            if !self.last_trade_word.is_zero() {
-                // low 32 位 = 成交区块号（布局实证，bits 32-63 恒 0）
-                let trade_block = (self.last_trade_word & U256::from(0xffff_ffffu64)).to::<u64>();
-                if trade_block == self.last_synced_block {
-                    let x = self.last_trade_word >> U256::from(64);
-                    div1 = div1.checked_add(x)?;
-                }
+            if let Some(x) = self.same_block_last_trade_x(self.last_trade_word) {
+                div1 = div1.checked_add(x)?;
             }
             (amount_in, div1.checked_mul(one_e18)? / d)
         } else {
-            // 反向：无同块成交时 `a_norm = A*1e18/D`，超曲线上限（> last_x）封顶
-            // （a_eff = last_x*D/1e18，out 持平，eth_call 实证）。
             let a_norm_raw = amount_in.checked_mul(one_e18)? / d;
             if a_norm_raw > last_x {
                 (last_x.checked_mul(d)? / one_e18, last_x)
             } else {
-                // 同块成交校正（M4.5 trace 实证 @25828239）：`a_norm = (A + X')*1e18/D`
-                // 重新选档；`a_eff` 保持原始 `amount_in`（校正只影响分档、不影响金额）。
-                // 校正后 a_norm 若超过 last_x（如 A=1e12 同块成交 @25828950），
-                // 引擎无段可匹配 → revert COR（本地返回 None，与链上 COR 对齐）。
                 let mut a_norm = a_norm_raw;
-                if !self.last_trade_rev_word.is_zero() {
-                    let trade_block =
-                        (self.last_trade_rev_word & U256::from(0xffff_ffffu64)).to::<u64>();
-                    if trade_block == self.last_synced_block {
-                        let x = self.last_trade_rev_word >> U256::from(64);
-                        let a_base = amount_in.checked_add(x)?;
-                        a_norm = a_base.checked_mul(one_e18)? / d;
-                    }
+                if let Some(x) = self.same_block_last_trade_x(self.last_trade_rev_word) {
+                    a_norm = amount_in.checked_add(x)?.checked_mul(one_e18)? / d;
                 }
                 (amount_in, a_norm)
             }
         };
 
-        // COR：a_norm <= c1[0].y（下界）→ revert COR。
-        if a_norm <= U256::from(c1[0].y as u128) {
+        // c1：y <= a_norm <= x，delta1 = c*p/1e18 + d。
+        // 当前 Oracle 的区间下界是闭区间（a_norm == c1[0].y 时仍可报价；
+        // a_norm < 下界 → COR）。
+        let a_norm_i = i128::try_from(a_norm).ok()?;
+        let seg1 = find_segment(c1, a_norm_i)?;
+        let delta1 = segment_delta(seg1, a_norm_i)?;
+        let base_val = delta1.checked_add(i128::try_from(self.pair_params.a).ok()?)?;
+
+        let one_e18_i = 1_000_000_000_000_000_000i128;
+        let factor_num = if forward {
+            one_e18_i.checked_sub(delta2)?
+        } else {
+            one_e18_i.checked_add(delta2)?
+        };
+        let raw_x = base_val.checked_mul(factor_num)? / one_e18_i;
+        // 当前 Oracle 的 X 取三个候选的最大值：
+        //   g                                  （全局下限）
+        //   (delta1+a) - h                     （base 较大时的下限；trace 实证）
+        //   (delta1+a)*(1 ∓ delta2/1e18)       （曲线项；正向减、反向加）
+        let g_i = i128::try_from(self.pair_params.g).ok()?;
+        let h_i = i128::try_from(self.pair_params.h).ok()?;
+        let floor_h = base_val.checked_sub(h_i)?;
+        let x_i = raw_x.max(g_i).max(floor_h);
+        if x_i < 0 {
             return None;
         }
-
-        // 找档 i：y < a_norm <= x（x 为上界、y 为下界，M3.1 修正的 ABI 顺序）。
-        let mut seg = None;
-        for s in c1 {
-            if a_norm > U256::from(s.y as u128) && a_norm <= U256::from(s.x as u128) {
-                seg = Some(s);
-                break;
-            }
-        }
-        let seg = seg?;
-        let x1 = U256::from(seg.y as u128);
-        let x2 = U256::from(seg.x as u128);
-
-        let p1 = (a_norm - x1).checked_mul(one_e18)? / (x2 - x1); // <= 1e18
-        let p1i = i128::try_from(p1.to::<u128>()).ok()?;
-        let one_e18i: i128 = 1_000_000_000_000_000_000;
-        // delta2 = c + p1*d/1e18 + a（a = pair_params.a，M4.6 trace 实证 @25827458
-        // cbBTC/USDC：c2[0].c=0 时链上仍加 2e17，来自打包参数槽的 a 字段；
-        // WETH/WBTC 系 a 与 c2[0].c 恰同为 2e17，故早期分析误判为 c2[0].c）。
-        let delta2i = seg.c + p1i.checked_mul(seg.d)? / one_e18i + self.pair_params.a as i128;
-        if delta2i < 0 {
-            return None; // Fermi 曲线恒正；防御性
-        }
-        let delta2 = U256::from(delta2i as u128);
+        let x = U256::from(x_i as u128);
 
         let price1 = if forward {
-            p0.checked_mul(one_e22 - delta2)? / one_e22
+            lane.checked_mul(one_e22.checked_sub(x)?)? / one_e22
         } else {
-            p0.checked_mul(one_e22 + delta2)? / one_e22
+            lane.checked_mul(one_e22.checked_add(x)?)? / one_e22
         };
         let out = if forward {
             a_eff.checked_mul(price1)? / scale
@@ -430,6 +519,201 @@ impl FermiPropPool {
             a_eff.checked_mul(scale)? / price1
         };
         Some(self.capped_out(token_out, out))
+    }
+
+    /// 与 Oracle `quote(tokenIn,tokenOut,amountSpecified,sender)` 一致的 signed 入口：
+    /// - `amountSpecified > 0`：exact-in，返回 `(amountIn, amountOut)`；
+    /// - `amountSpecified < 0`：exact-out，返回 `(amountIn, amountOut_effective)`，
+    ///   `amountOut_effective` 可能因 vault 余额或 c1 输出上限而小于请求值；
+    /// - `0`：链上 revert `ZA`，本地返回 `None`。
+    pub fn engine_quote_signed(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_specified: I256,
+    ) -> Option<(U256, U256)> {
+        if amount_specified.is_negative() {
+            self.engine_quote_exact_out_amounts(
+                token_in,
+                token_out,
+                amount_specified.unsigned_abs(),
+            )
+        } else {
+            let amount_in = amount_specified.unsigned_abs();
+            let amount_out = self.engine_quote(token_in, token_out, amount_in)?;
+            Some((amount_in, amount_out))
+        }
+    }
+
+    /// exact-out 便利入口：返回所需输入 `amountIn`（与 chain wrapper `quoteExactOut` 对应）。
+    /// 若请求的输出超过 vault / c1 输出上限，调用方需要 `engine_quote_signed` 才能拿到
+    /// 实际可成交的 `amountOut_effective`。
+    pub fn engine_quote_exact_out(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: U256,
+    ) -> Option<U256> {
+        self.engine_quote_exact_out_amounts(token_in, token_out, amount_out)
+            .map(|v| v.0)
+    }
+
+    /// exact-out 核心（exact-in 的逆向；trace/eth_call 对拍）：
+    /// - 先取 `curve_target = min(target, c1_max_out)`，c1 归一化与 M/price 都用该值；
+    /// - c1 归一化后再加同块 last-trade x；超过末段上界为 COR（不能在加 x 后再封顶）；
+    /// - 输出上限 `min(target, vault(tokenOut), c1_max_out)`；
+    /// - `price1` 的 X 取 `min(base+h, max(g, base-h, base*(1∓delta2)/1e18))`；
+    /// - 最后按输出上限向上取整算 `amountIn`，并检查输入侧 maxOutput/IL。
+    fn engine_quote_exact_out_amounts(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: U256,
+    ) -> Option<(U256, U256)> {
+        if !self.is_token(token_in) || !self.is_token(token_out) || token_in == token_out {
+            return None;
+        }
+        if !self.lane_is_fresh() {
+            return None;
+        }
+        // Oracle 对金额 0 直接 revert ZA（优先于 SP）。
+        if amount_out.is_zero() {
+            return None;
+        }
+        if !self.active
+            || self.lane.fair_price_e8 == 0
+            || !self.lane_price_within_pair_bounds()
+            || self.pair_params.c1.is_empty()
+            || self.pair_params.c2.is_empty()
+        {
+            return None;
+        }
+        let d = U256::from(self.pair_params.c);
+        if d.is_zero() {
+            return None;
+        }
+        let lane = U256::from(self.lane.fair_price_e8);
+        let forward = token_in == self.token_a;
+        let dec_diff = self.decimals_a.saturating_sub(self.decimals_b) as u32;
+        let scale = U256::from(10u128.pow(8 + dec_diff));
+        let one_e18 = U256::from(1_000_000_000_000_000_000u128);
+        let one_e22 = U256::from(10_000_000_000_000_000_000_000u128);
+
+        let vault_a = self.vault_balances.get(&self.token_a).copied()?;
+        let vault_b = self.vault_balances.get(&self.token_b).copied()?;
+        let (vault_in, vault_out) = if forward {
+            (vault_a, vault_b)
+        } else {
+            (vault_b, vault_a)
+        };
+
+        // c1 输出上限：a_norm=last_x 时的最大输出（forward 直接是 quote raw；
+        // 反向先折算成 quote notional 再退回 base 单位）。
+        let last = self.pair_params.c1.last()?;
+        let last_x = U256::from(last.x as u128);
+        let c1_max_quote = d.checked_mul(last_x)? / one_e18;
+        let c1_max_out = if forward {
+            c1_max_quote
+        } else {
+            c1_max_quote.checked_mul(scale)? / lane
+        };
+        let curve_target = amount_out.min(c1_max_out);
+        let effective_out = amount_out.min(vault_out).min(c1_max_out);
+
+        // c1 归一化（M/price 用 curve_target；last-trade 只在 c1 分档前累加，
+        // 且加完后不再封顶，超过末段即 COR）。
+        let mut c1_input = if forward {
+            curve_target
+        } else {
+            curve_target.checked_mul(lane)? / scale
+        };
+        let last_trade_word = if forward {
+            self.last_trade_word
+        } else {
+            self.last_trade_rev_word
+        };
+        if let Some(x) = self.same_block_last_trade_x(last_trade_word) {
+            c1_input = c1_input.checked_add(x)?;
+        }
+        let a_norm = c1_input.checked_mul(one_e18)? / d;
+        let a_norm_i = i128::try_from(a_norm).ok()?;
+        let seg1 = find_segment(&self.pair_params.c1, a_norm_i)?;
+        let delta1 = segment_delta(seg1, a_norm_i)?;
+        let base_val = delta1.checked_add(i128::try_from(self.pair_params.a).ok()?)?;
+
+        // c2 的中点库存使用 curve_target（不含 last-trade x）。
+        let (base_mid, quote_mid) = if forward {
+            let equiv_base = curve_target.checked_mul(scale)? / lane;
+            (
+                vault_a.checked_add(equiv_base / U256::from(2))?,
+                vault_b.saturating_sub(curve_target / U256::from(2)),
+            )
+        } else {
+            let equiv_quote = curve_target.checked_mul(lane)? / scale;
+            (
+                vault_a.saturating_sub(curve_target / U256::from(2)),
+                vault_b.checked_add(equiv_quote / U256::from(2))?,
+            )
+        };
+        let l2 = base_mid.checked_mul(lane)? / scale;
+        let s = quote_mid.checked_add(l2)?;
+        let m = imbalance_m(quote_mid, l2, s, self.pair_params.b as u64, one_e18)?;
+        let delta2 = c2_delta(m, &self.pair_params.c2)?;
+
+        let one_e18_i = 1_000_000_000_000_000_000i128;
+        let factor_num = if forward {
+            one_e18_i.checked_sub(delta2)?
+        } else {
+            one_e18_i.checked_add(delta2)?
+        };
+        let mult = base_val.checked_mul(factor_num)? / one_e18_i;
+        let g_i = i128::try_from(self.pair_params.g).ok()?;
+        let h_i = i128::try_from(self.pair_params.h).ok()?;
+        let mut x_i = mult.max(g_i).max(base_val.checked_sub(h_i)?);
+        x_i = x_i.min(base_val.checked_add(h_i)?);
+        if x_i < 0 {
+            return None;
+        }
+        let x = U256::from(x_i as u128);
+
+        let price1 = if forward {
+            lane.checked_mul(one_e22.checked_sub(x)?)? / one_e22
+        } else {
+            lane.checked_mul(one_e22.checked_add(x)?)? / one_e22
+        };
+        let amount_in = if forward {
+            ceil_div(effective_out.checked_mul(scale)?, price1)?
+        } else {
+            ceil_div(effective_out.checked_mul(price1)?, scale)?
+        };
+
+        // exact-out 的 IL 同样检查最终计算出的输入量。
+        let max_in = if forward {
+            self.max_output
+        } else {
+            self.max_output_b
+        };
+        if !max_in.is_zero() {
+            if vault_in
+                .checked_add(amount_in)
+                .map_or(true, |v| v > max_in)
+            {
+                return None;
+            }
+        }
+        Some((amount_in, effective_out))
+    }
+
+    /// 读取同块 last-trade 记录的 x；仅当记录块号等于当前模拟块时有效。
+    fn same_block_last_trade_x(&self, word: U256) -> Option<U256> {
+        if word.is_zero() {
+            return None;
+        }
+        let trade_block = (word & U256::from(u64::MAX)).to::<u64>();
+        if trade_block != self.last_synced_block {
+            return None;
+        }
+        Some(word >> U256::from(64))
     }
 }
 
@@ -453,18 +737,41 @@ fn imbalance_m(l1: U256, l2: U256, s: U256, b: u64, one_e18: U256) -> Option<i12
     })
 }
 
-/// c2 曲线插值：段 `y < m <= x`，`p1 = (m - y) * 1e18 / (x - y)`，
-/// `delta = c + p1 * d / 1e18`（WETH/USDC：M>0 → -2M；M<0 → -0.4M；恒在 ±1e18 内）。
-/// M 不在任何段（|M| > 1e18）时返回 None（引擎行为未知，防御性不报价）。
-fn c2_delta(m: i128, c2: &[FermiCurveSegment]) -> Option<i128> {
-    let one_e18: i128 = 1_000_000_000_000_000_000;
-    for s in c2 {
-        if s.y < m && m <= s.x {
-            let p1 = (m - s.y).checked_mul(one_e18)? / (s.x - s.y);
-            return Some(s.c + p1.checked_mul(s.d)? / one_e18);
-        }
+/// 向上取整除法（exact-out 输入量）。
+fn ceil_div(numer: U256, denom: U256) -> Option<U256> {
+    if denom.is_zero() {
+        return None;
     }
-    None
+    let q = numer / denom;
+    let r = numer % denom;
+    Some(if r.is_zero() { q } else { q + U256::from(1) })
+}
+
+/// 区间查找：`y <= value <= x`（下界闭区间；边界处相邻段连续）。
+fn find_segment<'a>(
+    segments: &'a [FermiCurveSegment],
+    value: i128,
+) -> Option<&'a FermiCurveSegment> {
+    segments
+        .iter()
+        .find(|s| s.y <= value && value <= s.x)
+}
+
+/// 曲线段内 delta：`c * p / 1e18 + d`，`p = (value - y) * 1e18 / (x - y)`。
+fn segment_delta(seg: &FermiCurveSegment, value: i128) -> Option<i128> {
+    let one_e18: i128 = 1_000_000_000_000_000_000;
+    let p = value
+        .checked_sub(seg.y)?
+        .checked_mul(one_e18)?
+        / seg.x.checked_sub(seg.y)?;
+    Some(seg.c.checked_mul(p)? / one_e18 + seg.d)
+}
+
+/// c2 曲线插值：段 `y <= m <= x`，`delta = c*p/1e18 + d`。
+/// M 不在任何段（|M| > 1e18）时返回 None（防御性不报价）。
+fn c2_delta(m: i128, c2: &[FermiCurveSegment]) -> Option<i128> {
+    let seg = find_segment(c2, m)?;
+    segment_delta(seg, m)
 }
 
 // ============================================================================
@@ -510,7 +817,7 @@ impl AutomatedMarketMaker for FermiPropPool {
         let topics = log.topics();
 
         // L0: engine PairActiveSet → pair 启停
-        if log.address() == self.engine_address
+        if log.address() == self.oracle_address
             && topics.len() == 3
             && topics[0] == FERMI_PAIR_ACTIVE_SET_EVENT
         {
@@ -538,10 +845,37 @@ impl AutomatedMarketMaker for FermiPropPool {
         // vault 余额会造成重复记账（余额随事件数线性漂移）。故此处不再变更
         // vault_balances，仅作为本 pair 成交信号返回；权威余额由 L2 的
         // Transfer 账本维护（含跨 pair 成交与其它 vault 收付）。
-        if log.address() == self.wrapper_address
+        if log.address() == self.router_address
             && topics.len() == 4
             && topics[0] == FERMI_SWAPPED_EVENT
         {
+            // 同块成交校正源：当前 Oracle 在 swap 时写 last-trade：
+            //   正向 sub_key=0：x = amountIn(base) * lane / scale（quote notional）
+            //   反向 sub_key=1：x = amountIn(quote)
+            //   布局 `(x << 64) | block`；见 engine_quote 的 same-block 逻辑。
+            // 事件字段：amountIn 在 data[0..32]。
+            let token_in = Address::from_word(topics[2]);
+            let token_out = Address::from_word(topics[3]);
+            if let Some(block) = log.block_number {
+                let data = log.data().data.as_ref();
+                if data.len() >= 32 {
+                    let amount_in = U256::from_be_slice(&data[..32]);
+                    let block_word = U256::from(block);
+                    if token_in == self.token_a && token_out == self.token_b {
+                        let dec_diff =
+                            self.decimals_a.saturating_sub(self.decimals_b) as u32;
+                        let scale = U256::from(10u128.pow(8 + dec_diff));
+                        let lane = U256::from(self.lane.fair_price_e8);
+                        if let Some(notional) = amount_in.checked_mul(lane) {
+                            let x = notional / scale;
+                            self.last_trade_word = (x << U256::from(64)) | block_word;
+                        }
+                    } else if token_in == self.token_b && token_out == self.token_a {
+                        self.last_trade_rev_word =
+                            (amount_in << U256::from(64)) | block_word;
+                    }
+                }
+            }
             return Ok(SyncAction::None);
         }
 
@@ -587,6 +921,12 @@ impl AutomatedMarketMaker for FermiPropPool {
         if base_token == quote_token {
             return Ok(1.0);
         }
+        if !self.lane_is_fresh() {
+            return Err(AMMError::Msg("fermi: stale lane (SP)".to_string()));
+        }
+        if !self.lane_price_within_pair_bounds() {
+            return Err(AMMError::Msg("fermi: price outside pair bounds (PB)".to_string()));
+        }
         let price_e8 = self.lane.fair_price_e8 as f64 / FERMI_PRICE_E8_SCALE as f64;
         let (p, dec_base, dec_quote) = if base_token == self.token_a {
             (price_e8, self.decimals_a, self.decimals_b)
@@ -605,7 +945,10 @@ impl AutomatedMarketMaker for FermiPropPool {
     }
 
     fn has_sufficient_liquidity(&self) -> bool {
-        self.active && self.lane.fair_price_e8 != 0
+        self.active
+            && self.lane.fair_price_e8 != 0
+            && self.lane_is_fresh()
+            && self.lane_price_within_pair_bounds()
     }
 
     fn simulate_swap(
@@ -614,6 +957,9 @@ impl AutomatedMarketMaker for FermiPropPool {
         token_out: Address,
         amount_in: U256,
     ) -> Result<U256, AMMError> {
+        if !self.lane_is_fresh() {
+            return Err(AMMError::Msg("fermi: stale lane (SP)".to_string()));
+        }
         self.engine_quote(token_in, token_out, amount_in)
             .ok_or_else(|| AMMError::Msg("fermi: no quote for pair".to_string()))
     }
@@ -651,12 +997,11 @@ impl AutomatedMarketMaker for FermiPropPool {
             BlockId::Number(n) => BlockId::Number(n),
             _ => BlockId::latest(),
         };
-        let engine = IFermiEngine::new(self.engine_address, provider.clone());
+        let engine = IFermiEngine::new(self.oracle_address, provider.clone());
 
         // 1. 报价方向探测 + 曲线参数。
-        // getPairParams 方向敏感（2026-08-23 实测：getPairParams(WETH, USDC)
-        // 正常返回，getPairParams(USDC, WETH) 返回空），而 engine getPairs 返回
-        // 的是 IPropAMM 标准地址排序（token0 < token1），与报价方向可能相反。
+        // getPairParams 方向敏感；保留探测逻辑以兼容显式构造/旧数据，但当前
+        // Oracle 的 getPairs() 已直接返回 base/quote 顺序，优先按给定方向保留。
         // 探测失败则交换 token_a/token_b 并重算 virtual_address/lane_index。
         let mut swapped = false;
         let params = match engine
@@ -676,7 +1021,7 @@ impl AutomatedMarketMaker for FermiPropPool {
                 std::mem::swap(&mut self.token_a, &mut self.token_b);
                 std::mem::swap(&mut self.decimals_a, &mut self.decimals_b);
                 self.virtual_address =
-                    fermi_virtual_address(self.engine_address, self.token_a, self.token_b);
+                    fermi_virtual_address(self.oracle_address, self.token_a, self.token_b);
                 self.lane_index = fermi_lane_index(self.token_a, self.token_b);
                 swapped = true;
                 engine
@@ -704,39 +1049,31 @@ impl AutomatedMarketMaker for FermiPropPool {
             }
         }
 
-        // 3. lane 状态。
-        // 首选：registry 存储槽直读（M3.1 已破解映射，2026-08-24 8/8 pair 验证）：
-        //   slot = keccak256(abi.encode(engine, laneIndex))，对所有 pair 有效，
-        //   无 getState 的新鲜度/调用方限制；Titan 流接管后由 M4 实时覆盖。
-        let registry = IFermiRegistry::new(self.registry_address, provider.clone());
-        let lane_slot = U256::from_be_bytes(
-            fermi_registry_lane_slot(self.engine_address, self.token_a, self.token_b).0,
-        );
-        match provider
-            .get_storage_at(self.registry_address, lane_slot)
+        // 3. lane 状态：当前 Oracle 的 lane 结构位于 mapping 槽 6，
+        //    base = keccak256(abi.encode(laneIndex, uint256(6)))。
+        //    +0 flag / +1 fairPriceE8 / +2 packed meta(a,b,updateBlock)。
+        //    Titan v2 流接管后，实时报价由 stateOverride 覆盖。
+        let base = fermi_oracle_lane_base_slot(self.token_a, self.token_b);
+        let price_slot = base + U256::from(1);
+        let meta_slot = base + U256::from(2);
+        let flag = provider
+            .get_storage_at(self.oracle_address, base)
             .block_id(block)
             .await
-        {
-            Ok(word) => {
-                if let Some(lane) = FermiLane::from_slot_word(word) {
-                    self.lane = lane;
-                }
-            }
-            Err(_) => {
-                // 兜底：registry getState（受调用方与新鲜度限制，可能失败）。
-                if let Ok(r) = registry
-                    .getState(self.lane_index.into(), 0, u32::MAX)
-                    .block(block)
-                    .call()
-                    .await
-                {
-                    self.lane = FermiLane {
-                        update_timestamp: r.updateTimestamp,
-                        flag: r.flag,
-                        fair_price_e8: r.fairPriceE8.to::<u64>(),
-                    };
-                }
-            }
+            .map(|w| (w & U256::from(0xff)).to::<u8>())
+            .unwrap_or(1);
+        let price_word = provider
+            .get_storage_at(self.oracle_address, price_slot)
+            .block_id(block)
+            .await
+            .unwrap_or_default();
+        let meta_word = provider
+            .get_storage_at(self.oracle_address, meta_slot)
+            .block_id(block)
+            .await
+            .ok();
+        if let Some(lane) = FermiLane::from_v2_slots(price_word, meta_word, flag) {
+            self.lane = lane;
         }
 
         // 4. decimals + vault 余额（本 pair 涉及的两个 token）
@@ -764,47 +1101,53 @@ impl AutomatedMarketMaker for FermiPropPool {
             }
         }
 
-        // 5. 引擎全局输出上限 maxOutput[token_a]（IL 检查用；槽位 8 的 mapping）。
-        //    读取失败不阻断 init（max_output = 0 时本地跳过 IL 检查，与引擎
-        //    `maxOutput == 0 → 跳过` 的分支一致）。
-        let max_out_slot = U256::from_be_bytes(fermi_max_output_slot(self.token_a).0);
-        if let Ok(max_out) = provider
-            .get_storage_at(self.engine_address, max_out_slot)
+        // 5. lane +6 是 decimal scales，不是 maxOutput；当前 Oracle 的
+        //    maxOutput 是全局 slot 10 mapping：keccak(abi.encode(token, 10))。
+        //    正向 IL 用 token_a、反向 IL 用 token_b（见 engine_quote）。
+        let _decimals_slot = fermi_oracle_decimals_slot(self.token_a, self.token_b);
+        let max_out_a_slot =
+            U256::from_be_bytes(fermi_oracle_max_output_slot(self.token_a).0);
+        if let Ok(v) = provider
+            .get_storage_at(self.oracle_address, max_out_a_slot)
             .block_id(block)
             .await
         {
-            self.max_output = max_out;
-        } else {
-            tracing::warn!(
-                target: "amms::fermi_prop",
-                pool = %self.virtual_address,
-                "fermi: max_output storage read failed, IL check disabled"
-            );
+            self.max_output = v;
+        }
+        let max_out_b_slot =
+            U256::from_be_bytes(fermi_oracle_max_output_slot(self.token_b).0);
+        if let Ok(v) = provider
+            .get_storage_at(self.oracle_address, max_out_b_slot)
+            .block_id(block)
+            .await
+        {
+            self.max_output_b = v;
         }
 
         // 6. engine 全局 last-trade 槽（同块成交校正用，见 engine_quote 注释）。
         //    正向读 sub_key=0、反向读 sub_key=1；读取失败不阻断 init
         //    （word = 0 时校正自然跳过）。
         let last_trade_slot =
-            U256::from_be_bytes(fermi_engine_last_trade_slot(self.token_a, self.token_b, 0).0);
+            U256::from_be_bytes(fermi_last_trade_slot(self.token_a, self.token_b, 0).0);
         if let Ok(word) = provider
-            .get_storage_at(self.engine_address, last_trade_slot)
+            .get_storage_at(self.oracle_address, last_trade_slot)
             .block_id(block)
             .await
         {
             self.last_trade_word = word;
         }
         let last_trade_rev_slot =
-            U256::from_be_bytes(fermi_engine_last_trade_slot(self.token_a, self.token_b, 1).0);
+            U256::from_be_bytes(fermi_last_trade_slot(self.token_a, self.token_b, 1).0);
         if let Ok(word) = provider
-            .get_storage_at(self.engine_address, last_trade_rev_slot)
+            .get_storage_at(self.oracle_address, last_trade_rev_slot)
             .block_id(block)
             .await
         {
             self.last_trade_rev_word = word;
         }
 
-        // 记录 init 区块（供同块成交校正判断）。
+        // 记录 init 区块（供同块成交校正判断）。quote 的目标块由
+        // StateSpace 绑定 processed_head 后动态取 N+1；init 本身不猜目标块。
         if let BlockId::Number(BlockNumberOrTag::Number(n)) = block {
             self.last_synced_block = n;
         }
@@ -831,373 +1174,981 @@ mod tests {
     use super::*;
     use alloy::primitives::{address, b256};
 
-    // ---- WETH/USDC @block 25817758 对拍基准（trace 级实测） ----
+    // ---- 当前 Oracle 实测量（anvil fork block 26678637）----
+    // 夹具中的 lane.update_block / last_synced_block 均固定为 BLOCK；
+    // 链上 eth_call 通过 stateOverride 把 lane meta 的 update_block 改成同一块。
+    const BLOCK: u64 = 26_678_637;
 
-    /// lane：1 WETH = 2462.88406772 USDC（E8 定点 @block 0x18a0d7b，生产对拍基准）。
-    const TEST_LANE: u64 = 246_288_406_772;
-    /// engine maxOutput[WETH]（slot keccak(abi.encode(WETH, 8))，= 1.8e21）。
-    const TEST_MAX_OUTPUT: u128 = 1_800_000_000_000_000_000_000;
-    /// vault WETH 余额（@block 0x18a0d7b；正向 IL 边界 = maxOutput - vault = 253005317793142188091）。
-    const TEST_VAULT_WETH: u128 = 1_546_994_682_206_857_811_909;
-    /// vault USDC 余额（@block 0x18a0d7b）。
-    const TEST_VAULT_USDC: u128 = 1_705_359_318_173;
-    /// 反向大额封顶输出（a_norm 封顶在 c1 末段.x 时，A >= 3e12 USDC 恒为此值，eth_call 实证）。
-    const TEST_REV_CAP_OUT: u128 = 1_214_462_937_530_800_654_669;
+    const WETH_USDT_LANE: u64 = 149_786_497_077;
+    const WETH_USDT_A: u128 = 0;
+    const WETH_USDT_B: u16 = 6000;
+    const WETH_USDT_G: u128 = 600_000_000_000_000_000;
+    const WETH_USDT_VAULT_WETH: u128 = 880_899_733_536_001_733;
+    const WETH_USDT_VAULT_USDT: u128 = 3_435_494_577;
+    const WETH_USDT_MAX_WETH: u128 = 1_000_000_000_000_000_000;
+    const WETH_USDT_MAX_USDT: u128 = 4_000_000_000_000;
 
-    /// WETH/USDC 8 档正区间曲线（getPairParams @block 0x18a0d7b；(x,y,a,b,c,d)，
-    /// x=上界、y=下界、c=截距、d=斜率——M3.1 修正的真实 ABI 顺序，不再交换）。
-    fn weth_usdc_segments() -> Vec<FermiCurveSegment> {
-        let raw: [(i128, i128, i128, i128, i128, i128); 8] = [
-            (
-                1_666_666_666_666_667,
-                3_333_333_333,
-                0,
-                0,
-                500_000_000_000_000_000,
-                100_000_000_000_000_000,
-            ),
-            (
-                16_666_666_666_666_666,
-                1_666_666_666_666_667,
-                0,
-                0,
-                600_000_000_000_000_000,
-                400_000_000_000_000_000,
-            ),
-            (
-                33_333_333_333_333_332,
-                16_666_666_666_666_666,
-                0,
-                0,
-                1_000_000_000_000_000_000,
-                500_000_000_000_000_000,
-            ),
-            (
-                100_000_000_000_000_000,
-                33_333_333_333_333_332,
-                0,
-                0,
-                1_500_000_000_000_000_000,
-                1_000_000_000_000_000_000,
-            ),
-            (
-                166_666_666_666_666_656,
-                100_000_000_000_000_000,
-                0,
-                0,
-                2_500_000_000_000_000_000,
-                2_500_000_000_000_000_000,
-            ),
-            (
-                333_333_333_333_333_312,
-                166_666_666_666_666_656,
-                0,
-                0,
-                5_000_000_000_000_000_000,
-                3_000_000_000_000_000_000,
-            ),
-            (
-                666_666_666_666_666_624,
-                333_333_333_333_333_312,
-                0,
-                0,
-                8_000_000_000_000_000_000,
-                7_000_000_000_000_000_000,
-            ),
-            (
-                1_000_000_000_000_000_000,
-                666_666_666_666_666_624,
-                0,
-                0,
-                15_000_000_000_000_000_000,
-                15_000_000_000_000_000_000,
-            ),
+    const CBBTC_USDT_LANE: u64 = 4_517_611_331_832;
+    const CBBTC_USDT_A: u128 = 500_000_000_000_000_000;
+    const CBBTC_USDT_B: u16 = 2000;
+    const CBBTC_USDT_G: u128 = 600_000_000_000_000_000;
+    const CBBTC_USDT_VAULT_CBBTC: u128 = 9_651_982;
+    const CBBTC_USDT_VAULT_USDT: u128 = 3_435_494_577;
+    const CBBTC_USDT_MAX_CBBTC: u128 = 10_000_000;
+    const CBBTC_USDT_MAX_USDT: u128 = 4_000_000_000_000;
+
+    // exact-out 链上对拍夹具（anvil fork block 26678945；WETH/USDT 参数与
+    // 上面的 26678637 夹具相同，lane/vault 为当下值）。
+    const EXACT_OUT_BLOCK: u64 = 26_678_945;
+    const EXACT_OUT_LANE: u64 = 149_202_171_896;
+    const EXACT_OUT_VAULT_WETH: u128 = 267_137_437_920_637_046;
+    const EXACT_OUT_VAULT_USDT: u128 = 70_360_004;
+
+    fn weth_usdt_c1() -> Vec<FermiCurveSegment> {
+        let raw: [(i128, i128, i128, i128, i128, i128); 7] = [
+            (3_333_333_333_333_334, 6_666_666_667, 0, 0, 0, 500_000_000_000_000_000),
+            (33_333_333_333_333_332, 3_333_333_333_333_334, 0, 0, 500_000_000_000_000_000, 500_000_000_000_000_000),
+            (66_666_666_666_666_664, 33_333_333_333_333_332, 0, 0, 500_000_000_000_000_000, 1_000_000_000_000_000_000),
+            (200_000_000_000_000_000, 66_666_666_666_666_664, 0, 0, 1_000_000_000_000_000_000, 1_500_000_000_000_000_000),
+            (333_333_333_333_333_312, 200_000_000_000_000_000, 0, 0, 2_500_000_000_000_000_000, 2_500_000_000_000_000_000),
+            (666_666_666_666_666_624, 333_333_333_333_333_312, 0, 0, 3_000_000_000_000_000_000, 5_000_000_000_000_000_000),
+            (1_000_000_000_000_000_000, 666_666_666_666_666_624, 0, 0, 2_000_000_000_000_000_000, 8_000_000_000_000_000_000),
         ];
         raw.iter()
             .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
             .collect()
     }
 
-    /// WETH/USDC 4 档负区间曲线（getPairParams @block 0x18a0d7b；M 失衡度插值用）。
-    /// P0 修正：M ∈ (0,5e17] → delta = -2M；M ∈ (-5e17,0) → delta = -0.4M。
-    fn weth_usdc_c2_segments() -> Vec<FermiCurveSegment> {
-        let raw: [(i128, i128, i128, i128, i128, i128); 4] = [
-            (
-                -500_000_000_000_000_000,
-                -1_000_000_000_000_000_000,
-                0,
-                0,
-                200_000_000_000_000_000,
-                0,
-            ),
-            (
-                0,
-                -500_000_000_000_000_000,
-                0,
-                0,
-                200_000_000_000_000_000,
-                -200_000_000_000_000_000,
-            ),
-            (
-                500_000_000_000_000_000,
-                0,
-                0,
-                0,
-                0,
-                -1_000_000_000_000_000_000,
-            ),
-            (
-                1_000_000_000_000_000_000,
-                500_000_000_000_000_000,
-                0,
-                0,
-                -1_000_000_000_000_000_000,
-                0,
-            ),
+    fn weth_usdt_c2() -> Vec<FermiCurveSegment> {
+        let raw: [(i128, i128, i128, i128, i128, i128); 5] = [
+            (-250_000_000_000_000_000, -1_000_000_000_000_000_000, 0, 0, 0, 900_000_000_000_000_000),
+            (-100_000_000_000_000_000, -250_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 900_000_000_000_000_000),
+            (100_000_000_000_000_000, -100_000_000_000_000_000, 0, 0, 0, 0),
+            (250_000_000_000_000_000, 100_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 0),
+            (1_000_000_000_000_000_000, 250_000_000_000_000_000, 0, 0, 0, -900_000_000_000_000_000),
         ];
         raw.iter()
             .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
             .collect()
     }
 
-    /// WETH/USDC 池子（报价方向 token_a=WETH 基准资产，token_b=USDC 计价资产）。
-    fn weth_usdc_pool() -> FermiPropPool {
+    fn cbbtc_usdt_c1() -> Vec<FermiCurveSegment> {
+        let raw: [(i128, i128, i128, i128, i128, i128); 7] = [
+            (5_000_000_000_000_000, 10_000_000_000, 0, 0, 0, 1_000_000_000_000_000_000),
+            (50_000_000_000_000_000, 5_000_000_000_000_000, 0, 0, 0, 1_000_000_000_000_000_000),
+            (100_000_000_000_000_000, 50_000_000_000_000_000, 0, 0, 500_000_000_000_000_000, 1_000_000_000_000_000_000),
+            (300_000_000_000_000_000, 100_000_000_000_000_000, 0, 0, 1_000_000_000_000_000_000, 1_500_000_000_000_000_000),
+            (500_000_000_000_000_000, 300_000_000_000_000_000, 0, 0, 2_500_000_000_000_000_000, 2_500_000_000_000_000_000),
+            (1_000_000_000_000_000_000, 500_000_000_000_000_000, 0, 0, 3_000_000_000_000_000_000, 5_000_000_000_000_000_000),
+            (1_500_000_000_000_000_000, 1_000_000_000_000_000_000, 0, 0, 2_000_000_000_000_000_000, 8_000_000_000_000_000_000),
+        ];
+        raw.iter()
+            .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
+            .collect()
+    }
+
+    fn cbbtc_usdt_c2() -> Vec<FermiCurveSegment> {
+        let raw: [(i128, i128, i128, i128, i128, i128); 5] = [
+            (-150_000_000_000_000_000, -1_000_000_000_000_000_000, 0, 0, 0, 900_000_000_000_000_000),
+            (-60_000_000_000_000_000, -150_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 900_000_000_000_000_000),
+            (60_000_000_000_000_000, -60_000_000_000_000_000, 0, 0, 0, 0),
+            (200_000_000_000_000_000, 60_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 0),
+            (1_000_000_000_000_000_000, 200_000_000_000_000_000, 0, 0, 0, -900_000_000_000_000_000),
+        ];
+        raw.iter()
+            .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
+            .collect()
+    }
+
+    fn weth_usdt_pool() -> FermiPropPool {
         let weth = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-        let usdc = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let usdt = address!("0xdac17f958d2ee523a2206206994597c13d831ec7");
         let mut pool = FermiPropPool {
             token_a: weth,
-            token_b: usdc,
+            token_b: usdt,
             decimals_a: 18,
             decimals_b: 6,
-            lane_index: fermi_lane_index(weth, usdc),
-            virtual_address: fermi_virtual_address(FERMI_ENGINE_ADDRESS, weth, usdc),
+            lane_index: fermi_lane_index(weth, usdt),
+            virtual_address: fermi_virtual_address(FERMI_ORACLE_ADDRESS, weth, usdt),
             active: true,
-            max_output: U256::from(TEST_MAX_OUTPUT),
+            max_output: U256::from(WETH_USDT_MAX_WETH),
+            max_output_b: U256::from(WETH_USDT_MAX_USDT),
+            last_synced_block: BLOCK,
             ..Default::default()
         };
+        pool.observe_target_block(BLOCK);
         pool.lane = FermiLane {
-            update_timestamp: 1,
+            update_block: BLOCK,
             flag: 1,
-            fair_price_e8: TEST_LANE,
+            fair_price_e8: WETH_USDT_LANE,
+            a: WETH_USDT_A as u64,
+            b: WETH_USDT_B,
         };
-        pool.pair_params.a = 500_000_000_000_000_000;
-        pool.pair_params.b = 5000;
-        pool.pair_params.c = 3_000_000_000_000;
-        pool.pair_params.d = 3_000_000_000_000;
-        pool.pair_params.c1 = weth_usdc_segments();
-        pool.pair_params.c2 = weth_usdc_c2_segments();
+        pool.pair_params.a = WETH_USDT_A;
+        pool.pair_params.b = WETH_USDT_B;
+        pool.pair_params.c = 1_500_000_000_000;
+        pool.pair_params.d = 1_500_000_000_000;
+        pool.pair_params.e = 240_000_000_000;
+        pool.pair_params.f = 5000;
+        pool.pair_params.g = WETH_USDT_G;
+        pool.pair_params.h = 2_000_000_000_000_000_000;
+        pool.pair_params.c1 = weth_usdt_c1();
+        pool.pair_params.c2 = weth_usdt_c2();
+        pool.vault_balances.insert(weth, U256::from(WETH_USDT_VAULT_WETH));
+        pool.vault_balances.insert(usdt, U256::from(WETH_USDT_VAULT_USDT));
+        pool
+    }
+
+    /// exact-out 夹具：与 26678945 链上状态一致（lane/vault），last-trade 置零。
+    fn weth_usdt_exact_out_pool() -> FermiPropPool {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        pool.lane.fair_price_e8 = EXACT_OUT_LANE;
+        pool.lane.update_block = EXACT_OUT_BLOCK;
+        pool.last_synced_block = EXACT_OUT_BLOCK;
+        pool.observe_target_block(EXACT_OUT_BLOCK);
         pool.vault_balances
-            .insert(weth, U256::from(TEST_VAULT_WETH));
+            .insert(weth, U256::from(EXACT_OUT_VAULT_WETH));
         pool.vault_balances
-            .insert(usdc, U256::from(TEST_VAULT_USDC));
+            .insert(usdt, U256::from(EXACT_OUT_VAULT_USDT));
+        pool.last_trade_word = U256::ZERO;
+        pool.last_trade_rev_word = U256::ZERO;
+        pool
+    }
+
+    fn signed_amount(amount_out: u128) -> I256 {
+        I256::try_from(-(amount_out as i128)).expect("int256 amount")
+    }
+
+    fn cbbtc_usdt_pool() -> FermiPropPool {
+        let cbbtc = address!("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
+        let usdt = address!("0xdac17f958d2ee523a2206206994597c13d831ec7");
+        let mut pool = FermiPropPool {
+            token_a: cbbtc,
+            token_b: usdt,
+            decimals_a: 8,
+            decimals_b: 6,
+            lane_index: fermi_lane_index(cbbtc, usdt),
+            virtual_address: fermi_virtual_address(FERMI_ORACLE_ADDRESS, cbbtc, usdt),
+            active: true,
+            max_output: U256::from(CBBTC_USDT_MAX_CBBTC),
+            max_output_b: U256::from(CBBTC_USDT_MAX_USDT),
+            last_synced_block: BLOCK,
+            ..Default::default()
+        };
+        pool.observe_target_block(BLOCK);
+        pool.lane = FermiLane {
+            update_block: BLOCK,
+            flag: 1,
+            fair_price_e8: CBBTC_USDT_LANE,
+            a: CBBTC_USDT_A as u64,
+            b: CBBTC_USDT_B,
+        };
+        pool.pair_params.a = CBBTC_USDT_A;
+        pool.pair_params.b = CBBTC_USDT_B;
+        pool.pair_params.c = 1_000_000_000_000;
+        pool.pair_params.d = 1_000_000_000_000;
+        pool.pair_params.e = 8_000_000_000_000;
+        pool.pair_params.f = 5000;
+        pool.pair_params.g = CBBTC_USDT_G;
+        pool.pair_params.h = 2_000_000_000_000_000_000;
+        pool.pair_params.c1 = cbbtc_usdt_c1();
+        pool.pair_params.c2 = cbbtc_usdt_c2();
+        pool.vault_balances.insert(cbbtc, U256::from(CBBTC_USDT_VAULT_CBBTC));
+        pool.vault_balances.insert(usdt, U256::from(CBBTC_USDT_VAULT_USDT));
         pool
     }
 
     #[test]
-    fn engine_quote_forward_matches_chain() {
-        let pool = weth_usdc_pool();
-        let (weth, usdc) = (pool.token_a, pool.token_b);
-        // (amount_in, amount_out) — 生产 RPC eth_call(engine.quote) @block 0x18a0d7b，
-        // fresh lane override（真实链上 lane 已过期），lane=246288406772，vault USDC=1705359318173，
-        // vault WETH=1546994682206857811909（正向输出均低于 vault 上限，未触发截断）。
-        let cases: [(u128, u128); 8] = [
-            (10_000_000_000_000, 24_626),
-            (100_000_000_000_000, 246_261),
-            (1_000_000_000_000_000, 2_462_617),
-            (10_000_000_000_000_000, 24_626_175),
-            (100_000_000_000_000_000, 246_261_647),
-            (1_000_000_000_000_000_000, 2_462_605_556),
-            (10_000_000_000_000_000_000, 24_625_500_894),
-            (50_000_000_000_000_000_000, 123_117_145_455),
+    fn engine_quote_forward_weth_usdt_matches_chain() {
+        let pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        let cases: [(u128, u128); 3] = [
+            (10_000_000_000_000, 14_977),
+            (1_000_000_000_000_000, 1_497_775),
+            (5_000_000_000_000_000, 7_488_875),
         ];
         for (a, expected) in cases {
             let out = pool
-                .engine_quote(weth, usdc, U256::from(a))
-                .unwrap_or_else(|| panic!("fwd A={a} returned None"));
-            assert_eq!(out, U256::from(expected), "fwd A={a}");
+                .engine_quote(weth, usdt, U256::from(a))
+                .unwrap_or_else(|| panic!("weth fwd A={a} returned None"));
+            assert_eq!(out, U256::from(expected), "weth fwd A={a}");
         }
     }
 
     #[test]
-    fn engine_quote_reverse_matches_chain() {
-        let pool = weth_usdc_pool();
-        let (weth, usdc) = (pool.token_a, pool.token_b);
-        // (amount_in USDC 1e6, amount_out WETH wei) — 生产 RPC eth_call(engine.quote)
-        // @block 0x18a0d7b（同上 fresh lane override）。
-        let cases: [(u128, u128); 8] = [
-            (100_000_000, 40_601_503_628_722_709),
-            (1_000_000_000, 406_014_305_511_483_392),
-            (10_000_000_000, 4_060_092_533_081_223_139),
-            (100_000_000_000, 40_597_452_286_569_227_071),
-            (1_000_000_000_000, 405_710_855_633_618_704_143),
-            (3_000_000_000_000, 1_214_462_937_530_800_654_669),
-            (10_000_000_000_000, TEST_REV_CAP_OUT),
-            (1_000_000_000_000_000, TEST_REV_CAP_OUT),
+    fn engine_quote_reverse_weth_usdt_matches_chain() {
+        let pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        let cases: [(u128, u128); 3] = [
+            (100_000, 66_755_350_351_214),
+            (1_000_000, 667_553_503_512_142),
+            (10_000_000, 6_675_535_035_121_426),
         ];
         for (a, expected) in cases {
             let out = pool
-                .engine_quote(usdc, weth, U256::from(a))
-                .unwrap_or_else(|| panic!("rev A={a} returned None"));
-            assert_eq!(out, U256::from(expected), "rev A={a}");
+                .engine_quote(usdt, weth, U256::from(a))
+                .unwrap_or_else(|| panic!("weth rev A={a} returned None"));
+            assert_eq!(out, U256::from(expected), "weth rev A={a}");
         }
     }
 
     #[test]
-    fn engine_quote_cor_boundary() {
-        let pool = weth_usdc_pool();
-        let (weth, usdc) = (pool.token_a, pool.token_b);
-        // 正向 COR：a_norm <= c1[0].y（div1=10000 时 a_norm=3333333333 = 下界）→ revert COR。
-        // div1 = A*lane//scale，A≈4.06e12 处 div1 跨过 10000。
-        assert!(pool
-            .engine_quote(weth, usdc, U256::from(4_060_000_000_000u128))
-            .is_none());
-        assert!(pool
-            .engine_quote(weth, usdc, U256::from(4_061_000_000_000u128))
-            .is_some());
-        // 反向 COR：a_norm <= c1[0].y（A <= 10000 USDC）→ revert COR。
-        assert!(pool
-            .engine_quote(usdc, weth, U256::from(9_999u128))
-            .is_none());
-        assert!(pool
-            .engine_quote(usdc, weth, U256::from(10_000u128))
-            .is_none());
-        assert!(pool
-            .engine_quote(usdc, weth, U256::from(10_001u128))
-            .is_some());
+    fn engine_quote_forward_cbbtc_usdt_matches_chain() {
+        let pool = cbbtc_usdt_pool();
+        let (cbbtc, usdt) = (pool.token_a, pool.token_b);
+        let cases: [(u128, u128); 3] = [
+            (1_000, 451_632),
+            (10_000, 4_516_323),
+            (100_000, 45_163_238),
+        ];
+        for (a, expected) in cases {
+            let out = pool
+                .engine_quote(cbbtc, usdt, U256::from(a))
+                .unwrap_or_else(|| panic!("cbbtc fwd A={a} returned None"));
+            assert_eq!(out, U256::from(expected), "cbbtc fwd A={a}");
+        }
     }
 
     #[test]
-    fn engine_quote_il_boundary() {
-        let pool = weth_usdc_pool();
-        let (weth, usdc) = (pool.token_a, pool.token_b);
-        // 正向 IL：vault(WETH) + A > maxOutput[WETH]（边界 = 1.8e21 - vault = 253005317793142188091）。
-        assert!(pool
-            .engine_quote(weth, usdc, U256::from(253_005_317_793_142_188_092u128))
-            .is_none());
-        assert!(pool
-            .engine_quote(weth, usdc, U256::from(200_000_000_000_000_000_000u128))
-            .is_some());
-        // 反向无 IL：超大金额恒返回封顶值（trace 实证）。
+    fn engine_quote_reverse_cbbtc_usdt_matches_chain() {
+        let pool = cbbtc_usdt_pool();
+        let (cbbtc, usdt) = (pool.token_a, pool.token_b);
+        let cases: [(u128, u128); 5] = [
+            (1_000_000, 2_213),
+            (10_000_000, 22_134),
+            (100_000_000, 221_342),
+            (1_000_000_000, 2_213_426),
+            (2_000_000_000, 4_426_852),
+        ];
+        for (a, expected) in cases {
+            let out = pool
+                .engine_quote(usdt, cbbtc, U256::from(a))
+                .unwrap_or_else(|| panic!("cbbtc rev A={a} returned None"));
+            assert_eq!(out, U256::from(expected), "cbbtc rev A={a}");
+        }
+    }
+
+    #[test]
+    fn engine_quote_zero_vault_caps_output_to_zero() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        pool.vault_balances.insert(usdt, U256::ZERO);
         assert_eq!(
-            pool.engine_quote(usdc, weth, U256::from(10u128.pow(30)))
-                .unwrap(),
-            U256::from(TEST_REV_CAP_OUT)
+            pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128)),
+            Some(U256::ZERO)
+        );
+        pool.vault_balances.insert(weth, U256::ZERO);
+        assert_eq!(
+            pool.engine_quote(usdt, weth, U256::from(1_000_000u128)),
+            Some(U256::ZERO)
         );
     }
 
     #[test]
-    fn engine_quote_imbalance_sweep_matches_chain() {
-        // 生产 RPC eth_call @block 0x18a0d7b（fresh lane override + 合成 vault 余额）逐位对拍，
-        // 覆盖 M<0（r=0.05/0.1/0.25）、M=0（r=0.5）、M>0（r=0.75）与反向 vault 余额封顶。
-        let base = weth_usdc_pool();
-        let (weth, usdc) = (base.token_a, base.token_b);
-        let lane = base.lane.fair_price_e8 as u128;
-        let scale = 10u128.pow(8 + (base.decimals_a - base.decimals_b) as u32);
-        let l1 = 10u128.pow(12); // vault USDC（quote 资产）
-                                 // (r_percent, [(fwd A, fwd out)], [(rev A, rev out)])
-        let cases: [(u128, &[(u128, u128)], &[(u128, u128)]); 5] = [
-            (
-                5,
-                &[(10u128.pow(18), 2_462_743_862)],
-                &[(10u128.pow(11), 21_369_897_039_337_042_465)],
-            ),
-            (
-                10,
-                &[(10u128.pow(13), 24_627), (10u128.pow(18), 2_462_738_937)],
-                &[
-                    (10u128.pow(8), 40_599_304_670_398_550),
-                    (10u128.pow(11), 40_595_253_547_538_641_164),
-                ],
-            ),
-            (25, &[(10u128.pow(18), 2_462_724_161)], &[]),
-            (
-                50,
-                &[(10u128.pow(18), 2_462_699_534)],
-                &[(10u128.pow(8), 40_599_954_259_085_464)],
-            ),
-            (
-                75,
-                &[(10u128.pow(18), 2_462_576_399)],
-                &[
-                    (10u128.pow(8), 40_601_984_358_499_446),
-                    (10u128.pow(11), 40_597_932_968_375_201_464),
-                ],
-            ),
+    fn state_space_attaches_processed_head_to_fermi_target() {
+        use crate::amms::fermi_prop::types::IFermiEngine::TokenPair;
+        use crate::state_space::StateSpace;
+
+        let factory = crate::amms::fermi_prop::factory::FermiPropFactory::new_default(1, 1);
+        let mut pool = factory.skeleton(
+            TokenPair {
+                token0: address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"),
+                token1: address!("0xdac17f958d2ee523a2206206994597c13d831ec7"),
+                active: true,
+            },
+            1,
+        );
+        let address = pool.virtual_address;
+        pool.lane.update_block = 101;
+        let head = Arc::new(AtomicU64::new(100));
+        let mut state = StateSpace::default();
+        state.realtime_head = head.clone();
+        state.insert_amm(AMM::FermiPropPool(pool));
+
+        let target = {
+            let AMM::FermiPropPool(pool) = state.get(&address).unwrap() else {
+                panic!("expected Fermi pool");
+            };
+            assert_eq!(pool.quote_target_block(), Some(101));
+            assert!(pool.lane_is_fresh());
+            pool.quote_target_block()
+        };
+        assert_eq!(target, Some(101));
+
+        // 已处理块推进到 101 后，101 的报价立即过期（目标块必须晚于 head）。
+        head.store(101, Ordering::Relaxed);
+        {
+            let AMM::FermiPropPool(pool) = state.get(&address).unwrap() else {
+                panic!("expected Fermi pool");
+            };
+            assert!(!pool.lane_is_fresh());
+        }
+
+        let AMM::FermiPropPool(pool) = state.get_mut(&address).unwrap() else {
+            panic!("expected Fermi pool");
+        };
+        pool.lane.update_block = 102;
+        assert!(pool.lane_is_fresh());
+    }
+
+    #[test]
+    fn engine_quote_targets_processed_head_plus_one() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        let head = Arc::new(AtomicU64::new(BLOCK));
+        pool.attach_processed_head(head.clone());
+
+        // AMMS 已处理 N=BLOCK 时，Titan pending 报价目标应是 N+1。
+        assert_eq!(pool.quote_target_block(), Some(BLOCK + 1));
+        assert!(!pool.lane_is_fresh());
+        assert!(pool.lane.update_block == BLOCK);
+        assert!(pool
+            .engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+            .is_none());
+
+        pool.lane.update_block = BLOCK + 1;
+        assert!(pool.lane_is_fresh());
+        assert!(pool
+            .engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+            .is_some());
+
+        // 链上状态推进到 N+1 后，原 N+1 lane 立即过期，目标变为 N+2。
+        head.store(BLOCK + 1, Ordering::Relaxed);
+        assert_eq!(pool.quote_target_block(), Some(BLOCK + 2));
+        assert!(!pool.lane_is_fresh());
+        assert!(pool
+            .engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+            .is_none());
+    }
+
+    #[test]
+    fn engine_quote_rejects_price_outside_pair_bounds_pb() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        let e = pool.pair_params.e;
+        let f = pool.pair_params.f as u128;
+        let delta = e * f / 10_000;
+        let amount = U256::from(10_000_000_000_000u128);
+
+        assert!(pool.lane_price_within_pair_bounds());
+        pool.lane.fair_price_e8 = (e - delta) as u64;
+        assert!(pool.lane_price_within_pair_bounds());
+        pool.lane.fair_price_e8 = (e - delta - 1) as u64;
+        assert!(!pool.lane_price_within_pair_bounds());
+        assert!(pool.engine_quote(weth, usdt, amount).is_none());
+
+        pool.lane.fair_price_e8 = (e + delta) as u64;
+        assert!(pool.lane_price_within_pair_bounds());
+        pool.lane.fair_price_e8 = (e + delta + 1) as u64;
+        assert!(!pool.lane_price_within_pair_bounds());
+        assert!(pool.engine_quote(weth, usdt, amount).is_none());
+
+        // exact-out 同样经过 PB 校验。
+        assert!(pool
+            .engine_quote_exact_out(weth, usdt, U256::from(1_000_000u64))
+            .is_none());
+    }
+
+    #[test]
+    fn engine_quote_rejects_zero_amounts_like_chain_za() {
+        let pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        assert!(pool.engine_quote(weth, usdt, U256::ZERO).is_none());
+        assert!(pool.engine_quote(usdt, weth, U256::ZERO).is_none());
+        assert!(pool
+            .engine_quote_signed(weth, usdt, I256::ZERO)
+            .is_none());
+        assert!(pool
+            .engine_quote_exact_out(weth, usdt, U256::ZERO)
+            .is_none());
+    }
+
+    #[test]
+    fn engine_quote_rejects_stale_or_unknown_lane() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        let amount_in = U256::from(10_000_000_000_000u128);
+        let exact_out = I256::try_from(-1_000_000i128).unwrap();
+
+        assert!(pool.lane_is_fresh());
+        assert!(pool.engine_quote(weth, usdt, amount_in).is_some());
+
+        // 链头推进而 Titan lane 没有更新：Oracle 的 quote 会因为 SP 失败，
+        // 本地也必须拒绝 exact-in/exact-out、swap 模拟、价格与流动性判断。
+        pool.observe_target_block(BLOCK + 1);
+        assert!(!pool.lane_is_fresh());
+        assert!(pool.engine_quote(weth, usdt, amount_in).is_none());
+        assert!(pool.engine_quote_signed(weth, usdt, exact_out).is_none());
+        assert!(pool.simulate_swap(weth, usdt, amount_in).is_err());
+        assert!(pool.calculate_price(weth, usdt).is_err());
+        assert!(!pool.has_sufficient_liquidity());
+
+        // lane 追上 head 后恢复可用；lane 走在 head 前面（未到块）同样拒绝。
+        pool.lane.update_block = BLOCK + 1;
+        assert!(pool.lane_is_fresh());
+        assert!(pool.engine_quote(weth, usdt, amount_in).is_some());
+        assert!(pool.has_sufficient_liquidity());
+        pool.observe_target_block(BLOCK);
+        assert!(pool.engine_quote(weth, usdt, amount_in).is_none());
+
+        // head 尚未建立（0）时保守拒绝，避免“未知新鲜度”被当作有效报价。
+        pool.observe_target_block(0);
+        assert!(pool.engine_quote(weth, usdt, amount_in).is_none());
+    }
+
+    #[test]
+    fn engine_quote_cor_boundaries() {
+        let weth_pool = weth_usdt_pool();
+        let (weth, usdt) = (weth_pool.token_a, weth_pool.token_b);
+        // 正向低金额：div1=10000 → a_norm=6,666,666,666 < 下界 6,666,666,667。
+        let a_min = 6_676_836_827_861u128;
+        assert!(weth_pool.engine_quote(weth, usdt, U256::from(a_min - 1)).is_none());
+        assert_eq!(
+            weth_pool.engine_quote(weth, usdt, U256::from(a_min)).unwrap(),
+            U256::from(10_000u128)
+        );
+        // 反向：A=10000 → a_norm=6,666,666,666 < 下界；A=10001 起可报价。
+        assert!(weth_pool.engine_quote(usdt, weth, U256::from(10_000u128)).is_none());
+        assert_eq!(
+            weth_pool.engine_quote(usdt, weth, U256::from(10_001u128)).unwrap(),
+            U256::from(6_676_202_588_624u128)
+        );
+
+        let cbbtc_pool = cbbtc_usdt_pool();
+        let (cbbtc, usdt2) = (cbbtc_pool.token_a, cbbtc_pool.token_b);
+        assert!(cbbtc_pool.engine_quote(cbbtc, usdt2, U256::from(22u128)).is_none());
+        assert_eq!(
+            cbbtc_pool.engine_quote(cbbtc, usdt2, U256::from(23u128)).unwrap(),
+            U256::from(10_387u128)
+        );
+    }
+
+    #[test]
+    fn engine_quote_il_boundaries_use_global_slot10_max_output() {
+        let pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+
+        // 正向：maxOutput[WETH] = 1e18；vault(WETH)+A > 1e18 → IL。
+        let fwd_ok = WETH_USDT_MAX_WETH - WETH_USDT_VAULT_WETH;
+        assert!(pool
+            .engine_quote(weth, usdt, U256::from(fwd_ok))
+            .is_some());
+        assert!(pool
+            .engine_quote(weth, usdt, U256::from(fwd_ok + 1))
+            .is_none());
+
+        // 反向：maxOutput[USDT] = 4e12；vault(USDT)+A > 4e12 → IL。
+        let rev_ok = WETH_USDT_MAX_USDT - WETH_USDT_VAULT_USDT;
+        assert_eq!(
+            pool.engine_quote(usdt, weth, U256::from(rev_ok)).unwrap(),
+            U256::from(WETH_USDT_VAULT_WETH)
+        );
+        assert!(pool
+            .engine_quote(usdt, weth, U256::from(rev_ok + 1))
+            .is_none());
+
+        // cbBTC/USDT：maxOutput[cbBTC] = 1e7；vault(cbBTC)=9,651,982。
+        let cbbtc_pool = cbbtc_usdt_pool();
+        let (cbbtc, usdt2) = (cbbtc_pool.token_a, cbbtc_pool.token_b);
+        assert!(cbbtc_pool
+            .engine_quote(cbbtc, usdt2, U256::from(348_018u128))
+            .is_some());
+        assert!(cbbtc_pool
+            .engine_quote(cbbtc, usdt2, U256::from(348_019u128))
+            .is_none());
+    }
+
+    #[test]
+    fn engine_quote_vault_imbalance_sweep_matches_chain() {
+        let base = weth_usdt_pool();
+        let (weth, usdt) = (base.token_a, base.token_b);
+        // 固定 base vault，改变 quote vault 使 M 落在 c2 各段；A=1e16 正向。
+        let fwd_cases: [(u128, u128); 7] = [
+            (100_000_000, 14_977_226),
+            (200_000_000, 14_977_226),
+            (300_000_000, 14_977_364),
+            (400_000_000, 14_977_578),
+            (600_000_000, 14_977_750),
+            (1_500_000_000, 14_977_750),
+            (2_000_000_000, 14_977_750),
         ];
-        for (r_pct, fwd, rev) in cases {
+        for (v, expected) in fwd_cases {
             let mut pool = base.clone();
-            let l2 = r_pct * l1 / (100 - r_pct); // USDC 计价，折合 quote 资产
-            let v_weth = l2 * scale / lane;
-            pool.vault_balances.insert(weth, U256::from(v_weth));
-            pool.vault_balances.insert(usdc, U256::from(l1));
-            for &(a, expected) in fwd {
-                let out = pool
-                    .engine_quote(weth, usdc, U256::from(a))
-                    .unwrap_or_else(|| panic!("r={r_pct} fwd A={a} returned None"));
-                assert_eq!(out, U256::from(expected), "r={r_pct} fwd A={a}");
-            }
-            for &(a, expected) in rev {
-                let out = pool
-                    .engine_quote(usdc, weth, U256::from(a))
-                    .unwrap_or_else(|| panic!("r={r_pct} rev A={a} returned None"));
-                assert_eq!(out, U256::from(expected), "r={r_pct} rev A={a}");
-            }
+            pool.vault_balances.insert(usdt, U256::from(v));
+            let out = pool
+                .engine_quote(weth, usdt, U256::from(10u128.pow(16)))
+                .unwrap_or_else(|| panic!("fwd V={v} returned None"));
+            assert_eq!(out, U256::from(expected), "fwd V={v}");
+        }
+
+        // 反向 A=1e6，V 跨 c2 段（含 c2.c 插值项）。
+        let rev_cases: [(u128, u128); 4] = [
+            (100_000_000, 667_576_866_485_671),
+            (1_500_000_000, 667_576_866_485_671),
+            (2_000_000_000, 667_562_984_010_259),
+            (4_000_000_000, 667_553_503_512_142),
+        ];
+        for (v, expected) in rev_cases {
+            let mut pool = base.clone();
+            pool.vault_balances.insert(usdt, U256::from(v));
+            let out = pool
+                .engine_quote(usdt, weth, U256::from(1_000_000u128))
+                .unwrap_or_else(|| panic!("rev V={v} returned None"));
+            assert_eq!(out, U256::from(expected), "rev V={v}");
         }
     }
 
     #[test]
-    fn engine_quote_caps_at_vault_balance() {
-        let mut pool = weth_usdc_pool();
-        let (weth, usdc) = (pool.token_a, pool.token_b);
-        // 金库只有 1000 USDC：1 WETH 的链上输出（2462605556）被截断为 1000e6。
-        pool.vault_balances
-            .insert(usdc, U256::from(1_000_000_000u128));
+    fn engine_quote_cbbtc_imbalance_segment4_matches_chain() {
+        let mut pool = cbbtc_usdt_pool();
+        let (cbbtc, usdt) = (pool.token_a, pool.token_b);
+        pool.vault_balances.insert(usdt, U256::from(10_000_000_000u128));
+        // M 落入 c2 第 4 段（d=-0.9e18）；a=5e17 使 delta1+a 放大。
         let out = pool
-            .engine_quote(weth, usdc, U256::from(10u128.pow(18)))
+            .engine_quote(cbbtc, usdt, U256::from(100_000u128))
             .unwrap();
-        assert_eq!(out, U256::from(1_000_000_000u128));
+        assert_eq!(out, U256::from(45_167_367u128));
+    }
+
+    #[test]
+    fn engine_quote_last_trade_same_block_correction() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+
+        // 正向：同块 last-trade x 加到 div1，改变 c1 分档。
+        // 链上 stateOverride @block26678637: x=1e12 → out=14969；x=1.5e12 → COR。
+        pool.last_trade_word = (U256::from(1_000_000_000_000u128) << U256::from(64))
+            | U256::from(BLOCK);
+        assert_eq!(
+            pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+                .unwrap(),
+            U256::from(14_969u128)
+        );
+        pool.last_trade_word = (U256::from(1_500_000_000_000u128) << U256::from(64))
+            | U256::from(BLOCK);
+        assert!(pool
+            .engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+            .is_none());
+
+        // 反向：同块 last-trade x 只参与重新分档，a_eff 保持原输入。
+        let mut pool = weth_usdt_pool();
+        pool.last_trade_rev_word = (U256::from(10_000_000_000u128) << U256::from(64))
+            | U256::from(BLOCK);
+        assert_eq!(
+            pool.engine_quote(usdt, weth, U256::from(1_000_000u128))
+                .unwrap(),
+            U256::from(667_546_456_448_228u128)
+        );
+
+        // 块号不同则不触发（fixture 初始字为 0，本条验证显式非当前块）。
+        let mut pool = weth_usdt_pool();
+        pool.last_trade_word = (U256::from(1_000_000_000_000u128) << U256::from(64))
+            | U256::from(BLOCK - 1);
+        assert_eq!(
+            pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+                .unwrap(),
+            U256::from(14_977u128)
+        );
+    }
+
+    #[test]
+    fn engine_quote_reverse_c1_upper_cap_matches_chain() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        // 放大 base vault，避免输出被 vault 余额截断，观察 c1 上界封顶本身。
+        pool.vault_balances
+            .insert(weth, U256::from(1_000_000_000_000_000_000_000_000_000_000u128));
+        let a = 3_000_000_000_000u128;
+        let out = pool.engine_quote(usdt, weth, U256::from(a)).unwrap();
+        assert_eq!(out, U256::from(1_000_624_881_740_005_971_484u128));
+        let out2 = pool.engine_quote(usdt, weth, U256::from(a + 1)).unwrap();
+        assert_eq!(out2, out);
+    }
+
+    #[test]
+    fn engine_quote_caps_at_vault_balance() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        pool.vault_balances.insert(usdt, U256::from(1_000_000u128));
+        let out = pool
+            .engine_quote(weth, usdt, U256::from(100_000_000_000_000_000u128))
+            .unwrap();
+        assert_eq!(out, U256::from(1_000_000u128));
     }
 
     #[test]
     fn lane_apply_guard() {
-        let mut pool = weth_usdc_pool();
+        let mut pool = weth_usdt_pool();
         let newer = FermiLane {
-            update_timestamp: 200,
+            update_block: BLOCK + 1,
             flag: 1,
             fair_price_e8: 123,
+            a: 0,
+            b: 6000,
         };
         let older = FermiLane {
-            update_timestamp: 100,
+            update_block: BLOCK,
             flag: 1,
             fair_price_e8: 456,
+            a: 0,
+            b: 6000,
         };
-        assert!(pool.apply_titan_lane(newer));
-        assert!(!pool.apply_titan_lane(older));
+        assert!(pool.apply_titan_lane(newer, Some(U256::from(2))));
+        assert!(!pool.apply_titan_lane(older, Some(U256::from(3))));
         assert_eq!(pool.lane.fair_price_e8, 123);
     }
 
     #[test]
     fn deployment_key_and_virtual_address() {
-        let pool = weth_usdc_pool();
+        let pool = weth_usdt_pool();
         assert_eq!(
             pool.deployment_key(),
             (
-                FERMI_ENGINE_ADDRESS,
-                FERMI_WRAPPER_ADDRESS,
-                FERMI_REGISTRY_ADDRESS,
+                FERMI_ORACLE_ADDRESS,
+                FERMI_ROUTER_ADDRESS,
                 FERMI_VAULT_ADDRESS
             )
         );
         assert_ne!(pool.virtual_address, Address::ZERO);
     }
 
+    fn address_topic(addr: Address) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[12..].copy_from_slice(addr.as_slice());
+        B256::from(bytes)
+    }
+
+    fn swapped_log(token_in: Address, token_out: Address, amount_in: U256) -> Log {
+        let mut data = Vec::with_capacity(96);
+        data.extend_from_slice(&amount_in.to_be_bytes::<32>());
+        data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        let topics = vec![
+            FERMI_SWAPPED_EVENT,
+            address_topic(Address::ZERO),
+            address_topic(token_in),
+            address_topic(token_out),
+        ];
+        let log_data =
+            alloy::primitives::LogData::new(topics, alloy::primitives::Bytes::from(data))
+                .expect("test log data");
+        Log {
+            inner: alloy::primitives::Log {
+                address: FERMI_ROUTER_ADDRESS,
+                data: log_data,
+            },
+            block_hash: None,
+            block_number: Some(BLOCK),
+            block_timestamp: Some(0),
+            transaction_hash: None,
+            transaction_index: Some(0),
+            log_index: Some(0),
+            removed: false,
+        }
+    }
+
+    #[test]
+    fn sync_updates_last_trade_from_router_swapped() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+
+        // 正向：x = amountIn(base) * lane / scale。
+        let amt = U256::from(1_000_000_000_000_000u128);
+        let log = swapped_log(weth, usdt, amt);
+        let _ = pool.sync(&log).unwrap();
+        let x = (1_000_000_000_000_000u128 * WETH_USDT_LANE as u128) / 10u128.pow(20);
+        assert_eq!(
+            pool.last_trade_word,
+            (U256::from(x) << U256::from(64)) | U256::from(BLOCK)
+        );
+
+        // 反向：x = amountIn(quote)，直接以 quote 原单位记录。
+        let mut pool = weth_usdt_pool();
+        let log = swapped_log(usdt, weth, U256::from(1_000_000u128));
+        let _ = pool.sync(&log).unwrap();
+        assert_eq!(
+            pool.last_trade_rev_word,
+            (U256::from(1_000_000u128) << U256::from(64)) | U256::from(BLOCK)
+        );
+    }
+
     #[test]
     fn max_output_slot_matches_trace() {
         let weth = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-        // trace 实证的 SLOAD key（IL 检查 @block 25817758）。
+        // v1 历史槽（slot 8），保留对照。
         assert_eq!(
             fermi_max_output_slot(weth),
             b256!("5cc08dfcef394bb3e1501dd9c602b313a910bc96e6e3b9f14c10c5608560cb26")
         );
+        // 当前 Oracle：slot 10 mapping key，实测 eth_getStorageAt 即 IL 边界来源。
+        assert_eq!(
+            fermi_oracle_max_output_slot(weth),
+            b256!("d0bcf4df132c65dad73803c5e5e1c826f151a3342680034a8a4c8e5f8eb0c13c")
+        );
     }
+
+    fn transfer_log(token: Address, from: Address, to: Address, amount: U256) -> Log {
+        let data = amount.to_be_bytes::<32>().to_vec();
+        let topics = vec![
+            ERC20_TRANSFER_EVENT,
+            address_topic(from),
+            address_topic(to),
+        ];
+        let log_data =
+            alloy::primitives::LogData::new(topics, alloy::primitives::Bytes::from(data))
+                .expect("test log data");
+        Log {
+            inner: alloy::primitives::Log {
+                address: token,
+                data: log_data,
+            },
+            block_hash: None,
+            block_number: Some(BLOCK),
+            block_timestamp: Some(0),
+            transaction_hash: None,
+            transaction_index: Some(0),
+            log_index: Some(1),
+            removed: false,
+        }
+    }
+
+    #[test]
+    fn sync_updates_vault_balances_from_erc20_transfer() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        let vault = pool.vault_address;
+        let user = address!("0x00000000000000000000000000000000000000aa");
+        let before_weth = pool.vault_balances[&weth];
+        let before_usdt = pool.vault_balances[&usdt];
+        let amount = U256::from(123_456_789u128);
+
+        // token 转入 vault：增加余额；token 转出 vault：减少余额。
+        let _ = pool
+            .sync(&transfer_log(weth, user, vault, amount))
+            .unwrap();
+        assert_eq!(pool.vault_balances[&weth], before_weth + amount);
+        assert_eq!(pool.vault_balances[&usdt], before_usdt);
+
+        let _ = pool
+            .sync(&transfer_log(weth, vault, user, amount))
+            .unwrap();
+        assert_eq!(pool.vault_balances[&weth], before_weth);
+
+        // 其它 token 流入 vault 也加入本地账本（共享 vault 可能收取其它 token）。
+        let other = address!("0x00000000000000000000000000000000000000bb");
+        let _ = pool
+            .sync(&transfer_log(other, user, vault, U256::from(7u64)))
+            .unwrap();
+        assert_eq!(pool.vault_balances[&other], U256::from(7u64));
+
+        // 与 vault 无关的 Transfer 不改变余额。
+        let _ = pool
+            .sync(&transfer_log(weth, user, other, amount))
+            .unwrap();
+        assert_eq!(pool.vault_balances[&weth], before_weth);
+    }
+
+    #[test]
+    fn engine_quote_signed_exact_out_weth_usdt_matches_chain() {
+        let pool = weth_usdt_exact_out_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+
+        // 正向：请求 USDT 输出；部分目标被 vault / c1 上限截断。
+        let fwd: [(u128, u128, u128); 6] = [
+            (1_000_000, 670_295_208_388_425, 1_000_000),
+            (100_000_000, 47_161_973_543_390_359, 70_360_004),
+            (10_000_000_000, 47_162_471_416_834_166, 70_360_004),
+            (1_000_000_000_000, 47_204_697_853_578_474, 70_360_004),
+            (100_000_000_000_000, 47_214_150_136_084_652, 70_360_004),
+            (10_000_000_000_000_000, 47_214_150_136_084_652, 70_360_004),
+        ];
+        for (target, expected_in, expected_out) in fwd {
+            let got = pool
+                .engine_quote_signed(weth, usdt, signed_amount(target))
+                .unwrap_or_else(|| panic!("exact-out fwd target={target} returned None"));
+            assert_eq!(got.0, U256::from(expected_in), "exact-out fwd in target={target}");
+            assert_eq!(got.1, U256::from(expected_out), "exact-out fwd out target={target}");
+            assert_eq!(
+                pool.engine_quote_exact_out(weth, usdt, U256::from(target)),
+                Some(U256::from(expected_in)),
+                "exact-out convenience target={target}"
+            );
+        }
+
+        // 反向：请求 WETH 输出；target<=V-1e12 为 COR；超过 vault 时返回 vault。
+        let rev: [(u128, Option<(u128, u128)>); 7] = [
+            (1_000_000_000_000, None),
+            (100_000_000_000_000, Some((149_212, 100_000_000_000_000))),
+            (1_000_000_000_000_000, Some((1_492_112, 1_000_000_000_000_000))),
+            (10_000_000_000_000_000, Some((14_921_113, 10_000_000_000_000_000))),
+            (100_000_000_000_000_000, Some((149_211_125, 100_000_000_000_000_000))),
+            (
+                1_000_000_000_000_000_000,
+                Some((398_612_724, 267_137_437_920_637_046)),
+            ),
+            (
+                100_000_000_000_000_000_000,
+                Some((398_707_084, 267_137_437_920_637_046)),
+            ),
+        ];
+        for (target, expected) in rev {
+            let got = pool.engine_quote_signed(usdt, weth, signed_amount(target));
+            match expected {
+                None => assert!(got.is_none(), "exact-out rev target={target} should be COR"),
+                Some((expected_in, expected_out)) => {
+                    let got = got.unwrap_or_else(|| panic!("exact-out rev target={target} returned None"));
+                    assert_eq!(
+                        got.0,
+                        U256::from(expected_in),
+                        "exact-out rev in target={target}"
+                    );
+                    assert_eq!(
+                        got.1,
+                        U256::from(expected_out),
+                        "exact-out rev out target={target}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn engine_quote_exact_out_last_trade_same_block() {
+        let (weth, usdt) = {
+            let p = weth_usdt_exact_out_pool();
+            (p.token_a, p.token_b)
+        };
+
+        // 正向：x 在 c1 分档前累加到“输出目标”；加完后不封顶，超过末段即 COR。
+        let cases: [(u128, Option<(u128, u128)>); 3] = [
+            (10_000_000_000, Some((670_302_285_889_800, 1_000_000))),
+            (1_000_000_000_000, Some((670_902_433_043_926, 1_000_000))),
+            (1_500_000_000_000, None),
+        ];
+        for (x, expected) in cases {
+            let mut pool = weth_usdt_exact_out_pool();
+            pool.last_trade_word =
+                (U256::from(x) << U256::from(64)) | U256::from(EXACT_OUT_BLOCK);
+            let got = pool.engine_quote_signed(weth, usdt, signed_amount(1_000_000));
+            match expected {
+                None => assert!(got.is_none(), "fwd last-trade x={x} should be COR"),
+                Some((expected_in, expected_out)) => {
+                    let got = got.unwrap_or_else(|| panic!("fwd last-trade x={x} None"));
+                    assert_eq!(got, (U256::from(expected_in), U256::from(expected_out)));
+                }
+            }
+        }
+
+        // 反向用 sub_key=1；同一 x 先折算成 quote notional 再加。
+        let rev_cases: [(u128, Option<(u128, u128)>); 2] = [
+            (1_000_000_000_000, Some((149_292, 100_000_000_000_000))),
+            (100_000_000_000_000, None),
+        ];
+        for (x, expected) in rev_cases {
+            let mut pool = weth_usdt_exact_out_pool();
+            pool.last_trade_rev_word =
+                (U256::from(x) << U256::from(64)) | U256::from(EXACT_OUT_BLOCK);
+            let got = pool.engine_quote_signed(usdt, weth, signed_amount(100_000_000_000_000));
+            match expected {
+                None => assert!(got.is_none(), "rev last-trade x={x} should be COR"),
+                Some((expected_in, expected_out)) => {
+                    let got = got.unwrap_or_else(|| panic!("rev last-trade x={x} None"));
+                    assert_eq!(got, (U256::from(expected_in), U256::from(expected_out)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn engine_quote_exact_out_c1_and_vault_output_caps() {
+        // WETH/USDT 参数下 c1 输出上限：forward=1.5e12 USDT raw。
+        // 提高 USDT vault 使 vault 不再先截断，验证 c1 上限直接生效。
+        let mut pool = weth_usdt_exact_out_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        pool.vault_balances.insert(usdt, U256::from(100_000_000_000_000_000_000u128));
+        pool.max_output = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
+        let got = pool
+            .engine_quote_signed(weth, usdt, signed_amount(100_000_000_000_000))
+            .expect("fwd c1 cap");
+        assert_eq!(
+            got,
+            (
+                U256::from(1_006_152_217_288_015_631_504u128),
+                U256::from(1_500_000_000_000u128)
+            )
+        );
+
+        // 反向：提高 WETH vault/maxOutput_b，允许请求超过 c1 上限；
+        // 实际输出被 c1 上限折算到 base：1.5e12*scale/lane。
+        let mut pool = weth_usdt_exact_out_pool();
+        pool.vault_balances
+            .insert(weth, U256::from(1_000_000_000_000_000_000_000_000_000_000u128));
+        pool.max_output_b = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
+        let got = pool
+            .engine_quote_signed(usdt, weth, signed_amount(2_000_000_000_000_000_000_000))
+            .expect("rev c1 cap");
+        assert_eq!(
+            got,
+            (
+                U256::from(1_501_199_999_995u128),
+                U256::from(1_005_347_295_510_926_735_926u128)
+            )
+        );
+    }
+
+    #[test]
+    fn engine_quote_exact_out_c2_midpoint_uses_curve_target() {
+        // target 超过 c1 上限时，M 使用 curve_target=min(target,c1_max_out)；
+        // 用 vault USDT=1.5e12 让 "原 target" 与 "c1 截断 target" 的 M
+        // 落在不同 c2 段（链上 target=1e14 的实测值）。
+        let mut pool = weth_usdt_exact_out_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        pool.vault_balances
+            .insert(usdt, U256::from(1_500_000_000_000u128));
+        pool.max_output = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
+        let got = pool
+            .engine_quote_signed(weth, usdt, signed_amount(100_000_000_000_000))
+            .expect("fwd c2 curve target");
+        assert_eq!(
+            got,
+            (
+                U256::from(1_006_353_649_160_788_994_466u128),
+                U256::from(1_500_000_000_000u128)
+            )
+        );
+    }
+
+    #[test]
+    fn engine_quote_exact_out_il_uses_computed_input() {
+        let (weth, usdt) = {
+            let p = weth_usdt_exact_out_pool();
+            (p.token_a, p.token_b)
+        };
+
+        // 正向 target=1e6 USDT 需 670295208388425 wei WETH；IL 边界在
+        // vaultWETH + amountIn。
+        let mut pool = weth_usdt_exact_out_pool();
+        let ain = 670_295_208_388_425u128;
+        pool.max_output = U256::from(EXACT_OUT_VAULT_WETH + ain);
+        assert!(pool
+            .engine_quote_signed(weth, usdt, signed_amount(1_000_000))
+            .is_some());
+        pool.max_output = U256::from(EXACT_OUT_VAULT_WETH + ain - 1);
+        assert!(pool
+            .engine_quote_signed(weth, usdt, signed_amount(1_000_000))
+            .is_none());
+
+        // 反向 target=1e14 WETH 需 149212 raw USDT。
+        let mut pool = weth_usdt_exact_out_pool();
+        pool.max_output_b = U256::from(EXACT_OUT_VAULT_USDT + 149_212);
+        assert!(pool
+            .engine_quote_signed(usdt, weth, signed_amount(100_000_000_000_000))
+            .is_some());
+        pool.max_output_b = U256::from(EXACT_OUT_VAULT_USDT + 149_212 - 1);
+        assert!(pool
+            .engine_quote_signed(usdt, weth, signed_amount(100_000_000_000_000))
+            .is_none());
+    }
+
 }

@@ -1,10 +1,11 @@
-//! Fermi Titan 快照应用器(M4)。
+//! Fermi Titan v2 快照应用器。
 //!
 //! 将 `state_space::titan_stream` 的 overrides 快照应用到 `FermiPropPool`：
 //!
-//! - **lane**：用 M3.1 槽位公式（`fermi_registry_lane_slot`）计算本 pair 的
-//!   registry 存储槽位，在快照 `stateDiff` 中查找并解码 `FermiLane`，
-//!   经 `apply_titan_lane` 版本守卫（update_timestamp 不回卷、同值不触发）更新；
+//! - **venue 识别**：v2 `quoteAddress == router_address`（当前为 Router `0xF6d5…`）；
+//! - **lane**：在当前 Oracle 账户的 `stateDiff` 中读取 lane `base+1`（价格）与
+//!   `base+2`（meta: a/b/update_block），经 per-pair `pairSequences` 单调守卫和
+//!   `update_block` 守卫后更新；
 //! - **余额**：Titan 快照账户的 `balance` 是**原生 ETH 余额**（stateOverride 语义），
 //!   不是 ERC20 金库余额；ERC20 余额需从 token 合约 `stateDiff`（balance 槽位）解码，
 //!   Titan 实测快照不含。故 vault ERC20 余额**不来自 Titan 流**，完全依赖
@@ -13,16 +14,16 @@
 //! - **输出**：实际变化的 pool `virtual_address` 列表，供 state_space 触发下游
 //!   变化检测（复用 HookRegistry affected pools 通知）。
 //!
-//! 版本守卫双层：上游 `accept_snapshot` 的 slot 单调 + 此处 lane update_timestamp
-//! 不回卷；同批更新共享 timestamp、价格可能微调——timestamp 相等即接受。
-
-use std::collections::HashMap;
+//! 版本守卫双层：上游 `accept_snapshot` 的 slot 单调（同 slot 接受）+ 此处 per-pair
+//! `pairSequences` 严格单调 / `update_block` 不回卷。
 
 use alloy::primitives::Address;
 
-use crate::state_space::titan_stream::{TitanAccountOverride, TitanOverridesSnapshot};
+use crate::state_space::titan_stream::{TitanOverridesSnapshot, TitanVenue};
 
-use super::{fermi_registry_lane_slot, FermiLane, FermiPropPool};
+use super::{
+    fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane, FermiPropPool,
+};
 
 /// 单次快照应用到单池的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,41 +34,28 @@ pub struct FermiTitanApplyOutcome {
     pub lanes_applied: usize,
     /// 快照 beacon slot（透传，便于日志）。
     pub slot: Option<u64>,
+    /// 本条快照解析到的 venue 数。
+    pub venues_seen: usize,
+    /// 命中本 Fermi pool 的 venue 更新数。
+    pub fermi_venue_updates: usize,
+    /// 因 pair sequence 非单调被丢弃的更新数。
+    pub sequence_drops: usize,
+    /// 因 update_block 回卷/过期被拒绝的更新数。
+    pub stale_rejected: usize,
 }
 
-/// 收集快照中本部署（swapper/wrapper venue）的账户 override，按账户合并。
-///
-/// Fermi 在流中实测出现两个 key（swapper 与 wrapper），逐条轮换；两者携带的
-/// registry `stateDiff` 内容一致（或部分重叠），按账户地址合并、槽位级后到覆盖。
-fn collect_venue_overrides(
-    pool: &FermiPropPool,
-    snapshot: &TitanOverridesSnapshot,
-) -> HashMap<Address, TitanAccountOverride> {
-    let mut merged: HashMap<Address, TitanAccountOverride> = HashMap::new();
-    for (venue, pamm) in &snapshot.per_pamm {
-        if *venue != pool.swapper_address && *venue != pool.wrapper_address {
-            continue;
-        }
-        for (account, override_) in &pamm.accounts {
-            let entry = merged.entry(*account).or_default();
-            if let Some(balance) = override_.balance {
-                entry.balance = Some(balance);
-            }
-            if let Some(nonce) = override_.nonce {
-                entry.nonce = Some(nonce);
-            }
-            for (slot, value) in &override_.state_diff {
-                entry.state_diff.insert(*slot, *value);
-            }
-        }
-    }
-    merged
+/// 找到当前 pool 在 v2 venue 中对应的 pair 序号（用于 pairSequences）。
+fn pair_index(venue: &TitanVenue, pool: &FermiPropPool) -> Option<usize> {
+    venue.asset_pairs.iter().position(|p| {
+        (p.token_1 == pool.token_a && p.token_2 == pool.token_b)
+            || (p.token_1 == pool.token_b && p.token_2 == pool.token_a)
+    })
 }
 
 /// 将 Titan overrides 快照应用到单个 Fermi pool。
 ///
-/// - 快照不含本部署（swapper/wrapper）条目 → 无操作；
-/// - registry `stateDiff` 不含本 pair 槽位 → 该 pair 无新报价，跳过；
+/// - 快照不含当前 Fermi Router venue → 无操作；
+/// - 当前 Oracle `stateDiff` 不含本 pair 槽位 → 该 pair 无新报价，跳过；
 /// - lane 经 `apply_titan_lane` 守卫后实际变化 → 计入 `affected_pools`。
 pub fn apply_titan_snapshot(
     pool: &mut FermiPropPool,
@@ -75,24 +63,68 @@ pub fn apply_titan_snapshot(
 ) -> FermiTitanApplyOutcome {
     let mut outcome = FermiTitanApplyOutcome {
         slot: snapshot.slot,
+        venues_seen: snapshot.venues.len(),
         ..Default::default()
     };
 
-    let merged = collect_venue_overrides(pool, snapshot);
-    if merged.is_empty() {
-        return outcome;
-    }
+    for venue in &snapshot.venues {
+        // 当前 Fermi venue 顶层身份是 Router（quoteAddress），不再匹配旧 swapper/wrapper。
+        if venue.quote_address != pool.router_address {
+            continue;
+        }
+        outcome.fermi_venue_updates += 1;
 
-    // 1. lane：本 pair registry 槽位 → 解码 → 版本守卫应用。
-    let slot_key = fermi_registry_lane_slot(pool.engine_address, pool.token_a, pool.token_b);
-    if let Some(registry) = merged.get(&pool.registry_address) {
-        if let Some(word) = registry.state_diff.get(&slot_key) {
-            if let Some(lane) = FermiLane::from_slot_word(*word) {
-                if pool.apply_titan_lane(lane) {
-                    outcome.lanes_applied += 1;
-                    outcome.affected_pools.push(pool.virtual_address);
-                }
+        // pair sequence：与 assetPairs 一一对应；同 slot 多次更新靠它单调推进。
+        let sequence = pair_index(venue, pool)
+            .and_then(|idx| venue.pair_sequences.get(idx).copied());
+        if let Some(seq) = sequence {
+            if seq <= pool.pair_sequence {
+                outcome.sequence_drops += 1;
+                continue;
             }
+        }
+
+        // 当前 Oracle 账户的 stateDiff 才是 lane 报价来源。
+        let Some(oracle_account) = venue.accounts.get(&pool.oracle_address) else {
+            continue;
+        };
+        let price_slot = fermi_oracle_price_slot(pool.token_a, pool.token_b);
+        let meta_slot = fermi_oracle_meta_slot(pool.token_a, pool.token_b);
+        let price_word = oracle_account.state_diff.get(&price_slot).copied();
+        let meta_word = oracle_account.state_diff.get(&meta_slot).copied();
+        if price_word.is_none() && meta_word.is_none() {
+            continue;
+        }
+
+        let fair_price_e8 = price_word
+            .map(|w| (w & alloy::primitives::U256::from(u64::MAX)).to::<u64>())
+            .unwrap_or(pool.lane.fair_price_e8);
+        let lane = match meta_word {
+            Some(meta) => FermiLane::from_v2_slots(price_word.unwrap_or_default(), Some(meta), 1)
+                .map(|mut lane| {
+                    lane.fair_price_e8 = fair_price_e8;
+                    lane
+                }),
+            None => Some(FermiLane {
+                update_block: venue
+                    .block_number
+                    .unwrap_or(pool.lane.update_block),
+                flag: 1,
+                fair_price_e8,
+                a: pool.pair_params.a as u64,
+                b: pool.pair_params.b,
+            }),
+        };
+        let Some(lane) = lane else {
+            continue;
+        };
+        if lane.update_block != 0 && lane.update_block < pool.lane.update_block {
+            outcome.stale_rejected += 1;
+            continue;
+        }
+        if pool.apply_titan_lane(lane, sequence) {
+            outcome.lanes_applied += 1;
+            outcome.affected_pools.push(pool.virtual_address);
         }
     }
 
@@ -102,9 +134,8 @@ pub fn apply_titan_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::{address, b256, U256};
+    use alloy::primitives::{address, U256};
     use serde_json::json;
-    use std::str::FromStr;
 
     use crate::state_space::titan_stream::TitanOverridesSnapshot;
 
@@ -115,142 +146,129 @@ mod tests {
         address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
     }
 
-    /// 2026-08-24 实测 WETH/USDC lane 槽位与打包值（Titan 快照）。
-    fn real_slot_value(price_e8: u64, ts: u32) -> U256 {
-        (U256::from(ts) << U256::from(224))
-            | (U256::from(0x01u64) << U256::from(216))
-            | U256::from(price_e8)
-    }
-
     fn pool_fixture() -> FermiPropPool {
-        let mut pool = crate::amms::fermi_prop::factory::FermiPropFactory::new_default(1, 1)
-            .skeleton(
-                crate::amms::fermi_prop::types::IFermiEngine::TokenPair {
-                    token0: usdc(),
-                    token1: weth(),
-                    active: true,
-                },
-                1,
-            );
-        // 方向：WETH 为 base、USDC 为 quote（与链上报价方向一致）。
-        pool.token_a = weth();
-        pool.token_b = usdc();
-        pool.lane_index = crate::amms::fermi_prop::fermi_lane_index(pool.token_a, pool.token_b);
-        pool
+        crate::amms::fermi_prop::factory::FermiPropFactory::new_default(1, 1).skeleton(
+            crate::amms::fermi_prop::types::IFermiEngine::TokenPair {
+                token0: weth(),
+                token1: usdc(),
+                active: true,
+            },
+            1,
+        )
     }
 
-    fn snapshot_with_lane(price_e8: u64, ts: u32) -> TitanOverridesSnapshot {
-        let slot_key = crate::amms::fermi_prop::fermi_registry_lane_slot(
-            pool_fixture().engine_address,
-            weth(),
-            usdc(),
-        );
+    fn meta_word(a: u64, b: u16, update_block: u64) -> U256 {
+        (U256::from(b) << U256::from(192)) | (U256::from(a) << U256::from(64)) | U256::from(update_block)
+    }
+
+    fn snapshot_with_lane(
+        price_e8: u64,
+        update_block: u64,
+        sequence: u64,
+    ) -> TitanOverridesSnapshot {
+        let price_slot = crate::amms::fermi_prop::fermi_oracle_price_slot(weth(), usdc());
+        let meta_slot = crate::amms::fermi_prop::fermi_oracle_meta_slot(weth(), usdc());
         let payload = json!({
-            "slot": 15058570,
-            "blockNumber": 25821077,
-            "0xb1076fe3ab5e28005c7c323bac5ac06a680d452e": {
+            "venues": [{
+                "maker": "Fermi",
+                "quoteAddress": crate::amms::fermi_prop::FERMI_ROUTER_ADDRESS.to_string(),
+                "pricedAddresses": [crate::amms::fermi_prop::FERMI_ROUTER_ADDRESS.to_string()],
+                "assetPairs": [{"token_1": weth().to_string(), "token_2": usdc().to_string()}],
+                "pairSequences": [sequence.to_string()],
+                "slot": 15918450u64,
+                "blockNumber": update_block,
+                "timestamp": 1797845423999102305u64,
                 "stateOverride": {
-                    "0xda7afeed01fe625cf15d187a19f94b45f00b8c5f": {
+                    crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS.to_string(): {
                         "stateDiff": {
-                            slot_key.to_string(): format!("{:#x}", real_slot_value(price_e8, ts))
+                            price_slot.to_string(): format!("{:#x}", U256::from(price_e8)),
+                            meta_slot.to_string(): format!("{:#x}", meta_word(0, 5000, update_block)),
                         }
                     }
                 }
-            }
+            }]
         });
         TitanOverridesSnapshot::parse(&payload).unwrap()
     }
 
     #[test]
-    fn applies_lane_from_real_snapshot() {
+    fn applies_lane_from_v2_snapshot() {
         let mut pool = pool_fixture();
         let price_e8 = 242374096470u64;
-        let ts = 0x6a8ae2b7;
-        let outcome = apply_titan_snapshot(&mut pool, &snapshot_with_lane(price_e8, ts));
+        let outcome = apply_titan_snapshot(&mut pool, &snapshot_with_lane(price_e8, 26677872, 1));
         assert_eq!(outcome.lanes_applied, 1);
+        assert_eq!(outcome.fermi_venue_updates, 1);
         assert_eq!(outcome.affected_pools, vec![pool.virtual_address]);
         assert_eq!(pool.lane.fair_price_e8, price_e8);
-        assert_eq!(pool.lane.update_timestamp, ts);
+        assert_eq!(pool.lane.update_block, 26677872);
         assert_eq!(pool.lane.flag, 1);
+        assert_eq!(pool.pair_sequence, U256::from(1));
     }
 
     #[test]
-    fn same_value_is_idempotent() {
+    fn same_value_and_sequence_is_idempotent() {
         let mut pool = pool_fixture();
-        let price_e8 = 242374096470u64;
-        let ts = 0x6a8ae2b7;
-        let snapshot = snapshot_with_lane(price_e8, ts);
+        let snapshot = snapshot_with_lane(242374096470, 26677872, 1);
         let first = apply_titan_snapshot(&mut pool, &snapshot);
         assert_eq!(first.lanes_applied, 1);
         let second = apply_titan_snapshot(&mut pool, &snapshot);
         assert_eq!(second.lanes_applied, 0);
+        assert_eq!(second.sequence_drops, 1);
         assert!(second.affected_pools.is_empty());
     }
 
     #[test]
-    fn newer_timestamp_updates_same_slot() {
+    fn newer_block_updates_same_slot() {
         let mut pool = pool_fixture();
-        apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 0x6a8ae2b7));
-        let outcome =
-            apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 0x6a8ae2b8));
+        apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677872, 1));
+        let outcome = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 26677873, 2));
         assert_eq!(outcome.lanes_applied, 1);
         assert_eq!(pool.lane.fair_price_e8, 242375000000);
+        assert_eq!(pool.lane.update_block, 26677873);
     }
 
     #[test]
-    fn older_timestamp_rejected() {
+    fn older_block_is_rejected_but_sequence_is_checked_first() {
         let mut pool = pool_fixture();
-        apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 0x6a8ae2b8));
-        let outcome =
-            apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 0x6a8ae2b7));
+        apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 26677874, 2));
+        let outcome = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677873, 3));
         assert_eq!(outcome.lanes_applied, 0);
-        assert!(outcome.affected_pools.is_empty());
+        assert_eq!(outcome.stale_rejected, 1);
         assert_eq!(pool.lane.fair_price_e8, 242375000000);
     }
 
     #[test]
-    fn wrapper_venue_key_also_drives_updates() {
-        // wrapper key（与 swapper 交替出现）携带相同 stateDiff 时同样生效且幂等。
-        let slot_key = crate::amms::fermi_prop::fermi_registry_lane_slot(
-            pool_fixture().engine_address,
-            weth(),
-            usdc(),
-        );
-        let payload = json!({
-            "slot": 15058570,
-            "blockNumber": 25821077,
-            "0x5979458912f80b96d30d4220af8e2e4925a33320": {
-                "stateOverride": {
-                    "0xda7afeed01fe625cf15d187a19f94b45f00b8c5f": {
-                        "stateDiff": {
-                            slot_key.to_string(): format!("{:#x}", real_slot_value(242374096470, 0x6a8ae2b7))
-                        }
-                    }
-                }
-            }
-        });
-        let snapshot = TitanOverridesSnapshot::parse(&payload).unwrap();
+    fn same_slot_sequence_updates_are_applied_in_order() {
         let mut pool = pool_fixture();
-        let outcome = apply_titan_snapshot(&mut pool, &snapshot);
-        assert_eq!(outcome.lanes_applied, 1);
-        assert_eq!(pool.lane.fair_price_e8, 242374096470);
+        let first = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677872, 1));
+        let second = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096471, 26677872, 2));
+        assert_eq!(first.lanes_applied, 1);
+        assert_eq!(second.lanes_applied, 1);
+        assert_eq!(pool.lane.fair_price_e8, 242374096471);
+        // 同一 sequence 的迟到更新必须被丢弃。
+        let stale = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096472, 26677872, 2));
+        assert_eq!(stale.lanes_applied, 0);
+        assert_eq!(stale.sequence_drops, 1);
     }
 
     #[test]
     fn missing_pair_slot_is_skipped() {
-        // 快照只含其它 pair 的槽位 → 本 pair 无更新、不视为 affected。
-        let other_slot = b256!("1111111111111111111111111111111111111111111111111111111111111111");
         let payload = json!({
-            "slot": 15058570,
-            "0xb1076fe3ab5e28005c7c323bac5ac06a680d452e": {
+            "venues": [{
+                "maker": "Fermi",
+                "quoteAddress": crate::amms::fermi_prop::FERMI_ROUTER_ADDRESS.to_string(),
+                "assetPairs": [{"token_1": weth().to_string(), "token_2": usdc().to_string()}],
+                "pairSequences": ["1"],
+                "slot": 15918450u64,
+                "blockNumber": 26677872u64,
                 "stateOverride": {
-                    "0xda7afeed01fe625cf15d187a19f94b45f00b8c5f": {
+                    crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS.to_string(): {
                         "stateDiff": {
-                            other_slot.to_string(): "0x6a8ae2b70100000000000000000000000000000000000000000000386e9f3656"
+                            "0x1111111111111111111111111111111111111111111111111111111111111111": "0x1"
                         }
                     }
                 }
-            }
+            }]
         });
         let snapshot = TitanOverridesSnapshot::parse(&payload).unwrap();
         let mut pool = pool_fixture();
@@ -262,23 +280,25 @@ mod tests {
 
     #[test]
     fn unknown_venue_is_ignored() {
-        // 其它 venue（如 bopAMM）的 stateDiff 不影响 Fermi pool。
         let payload = json!({
-            "slot": 15058570,
-            "0xb0999914b3de1be58ef2416af09bd2e7f8aad03c": {
+            "venues": [{
+                "maker": "Bebop",
+                "quoteAddress": "0xb09aaa8933626d7e4c48d65dad2d77021cfbca9a",
+                "assetPairs": [],
+                "pairSequences": [],
+                "slot": 15918450u64,
+                "blockNumber": 26677872u64,
                 "stateOverride": {
-                    "0xda7afeed01fe625cf15d187a19f94b45f00b8c5f": {
-                        "stateDiff": {
-                            "0x1111111111111111111111111111111111111111111111111111111111111111": "0x1"
-                        }
+                    crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS.to_string(): {
+                        "stateDiff": {}
                     }
                 }
-            }
+            }]
         });
         let snapshot = TitanOverridesSnapshot::parse(&payload).unwrap();
         let mut pool = pool_fixture();
         let outcome = apply_titan_snapshot(&mut pool, &snapshot);
         assert_eq!(outcome.lanes_applied, 0);
-        assert!(outcome.affected_pools.is_empty());
+        assert_eq!(outcome.fermi_venue_updates, 0);
     }
 }
