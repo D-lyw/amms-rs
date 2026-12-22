@@ -281,7 +281,7 @@
 
 - 默认生产部署地址可从 amms 常量/默认 factory 获取；
 - 显式构造 `FermiPropFactory::new(...)` 仍可用，便于 poolindex 从数据库配置恢复；
-- 每个 pair 的确定性 `virtual_address` 必须基于当前 Oracle/部署地址与新 token pair 计算，确保 StateSpace 和 poolindex 一致；
+- 每个 pair 的确定性 `virtual_address` 必须基于当前 Oracle/部署地址与**排序后的 token 对**计算（`("FermiProp", oracle, min(token), max(token))`），确保 StateSpace 和 poolindex 一致；
 - `base_asset` / `quote_asset` 的报价方向必须可显式保留，不要只依赖排序后的 `token_a/token_b`；
 - 在文档中给出 poolindex 应落库的静态字段：`oracle`、`router`、`vault`、`base_asset`、`quote_asset`、`virtual_address`；明确 poolindex 不存 lane/实时报价。
 

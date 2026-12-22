@@ -527,14 +527,18 @@ pub fn fermi_registry_lane_slot(engine: Address, token_a: Address, token_b: Addr
 
 /// 生成 Fermi 虚拟子池地址（StateSpace key）。
 ///
-/// 同一 engine 部署下的每个 (tokenA, tokenB) 有序对映射一个确定地址；
-/// 与 BinaryFi 同款命名空间哈希，避免与真实合约地址冲突。
+/// 先对 token 对按地址排序，再与 engine 一起做命名空间哈希：
+/// 这样虚拟地址不受 `getPairs()` 的 base/quote 方向影响，与 poolindex
+/// 落库的 `virtual_address` 保持一致；`token_a`/`token_b` 自身仍保留
+/// base/quote 方向供 lane_index 和报价使用。
 pub fn fermi_virtual_address(engine: Address, token_a: Address, token_b: Address) -> Address {
+    let (token_a, token_b) = sorted_tokens(token_a, token_b);
     let digest = keccak256(("FermiProp", engine, token_a, token_b).abi_encode());
     Address::from_word(digest)
 }
 
-/// 有序 token 对（token0 < token1），与 engine `getPairs` 的排序一致。
+/// 有序 token 对（token0 < token1）。当前 v2 Oracle 的 `getPairs()` 保留
+/// base/quote 报价方向，不保证地址有序；因此仅用于地址派生和拓扑索引。
 pub fn sorted_tokens(token_a: Address, token_b: Address) -> (Address, Address) {
     if token_a < token_b {
         (token_a, token_b)
@@ -643,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_address_is_deterministic() {
+    fn virtual_address_is_deterministic_and_sorted() {
         let engine = FERMI_ORACLE_ADDRESS;
         let a = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
         let b = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
@@ -651,9 +655,20 @@ mod tests {
             fermi_virtual_address(engine, a, b),
             fermi_virtual_address(engine, a, b)
         );
-        assert_ne!(
+        assert_eq!(
             fermi_virtual_address(engine, a, b),
             fermi_virtual_address(engine, b, a)
+        );
+        // 与 poolindex 的 StateSpace key 约定一致（排序后的 WETH/USDC）。
+        assert_eq!(
+            fermi_virtual_address(engine, a, b),
+            address!("0xebdec197da91e9316fe0e52df29adb95804b78f2")
+        );
+        // cbBTC/USDC：base 地址大于 quote，排序后地址与 base/quote 顺序不同。
+        let cbbtc = address!("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
+        assert_eq!(
+            fermi_virtual_address(engine, cbbtc, b),
+            address!("0x28ecb419d7d22a3761dda988570c206a1e1de516")
         );
     }
 }
