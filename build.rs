@@ -59,6 +59,18 @@ const TARGET_CONTRACTS: &[&str] = &[
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 只有在本仓库开发时显式开启 codegen 才调用 Foundry。仓库内的
+    // .cargo/config.toml 会设置该变量；下游项目不会读取该配置，因此构建
+    // amms 依赖时默认跳过 forge，直接使用已提交的 ABI/bytecode。
+    println!("cargo:rerun-if-env-changed=AMMS_CODEGEN");
+    let codegen_enabled = std::env::var("AMMS_CODEGEN")
+        .map(|value| matches!(value.as_str(), "1" | "true"))
+        .unwrap_or(false);
+    if !codegen_enabled {
+        println!("cargo:rerun-if-changed=build.rs");
+        return Ok(());
+    }
+
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     let status = Command::new("forge")
