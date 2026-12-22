@@ -85,7 +85,8 @@ impl FermiPropFactory {
     /// 构建池子骨架（曲线参数/lane/余额在 init 时填充）。
     pub fn skeleton(&self, pair: TokenPair, created_block: u64) -> FermiPropPool {
         // 当前 Oracle 的 getPairs() 直接返回 base/quote 报价方向，不再按地址排序。
-        // 显式保留 base/quote，确保 virtual_address 与 poolindex 一致。
+        // token_a/token_b 保留该方向供 lane/quote 使用；virtual_address 内部
+        // 按排序 token 对派生，与 poolindex 的 StateSpace key 一致。
         let (token_a, token_b) = (pair.token0, pair.token1);
         FermiPropPool {
             oracle_address: self.deployment.oracle,
