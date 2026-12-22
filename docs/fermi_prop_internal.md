@@ -72,6 +72,12 @@ Titan v2 的 `stateDiff` 实测每 pair 写 `base+1`（价格）与 `base+2`（m
 - 默认工厂、pool 字段已切到 `oracle_address` / `router_address` / `vault_address`；
   `base_asset` / `quote_asset` 显式保留；`virtual_address` 按
   `("FermiProp", oracle, min(token), max(token))` 计算，与 poolindex 的 StateSpace key 一致。
+- 生产初始化不走 `FermiPropFactory`：loader 只用
+  `FermiPropPool::new(router, base_asset, quote_asset)` 传入定位键。Oracle、vault 在
+  `init` / `init_batch` 内通过 `Router.fermi()`、`Router.traderVault()` 解析；
+  PairParams / active / decimals / vault 余额由 `GetFermiPropStateBatchRequest`
+  一次批量 `eth_call` 读取，lane / maxOutput / lastTrade 存储槽由
+  `amms::evm_storage` bulk-SLOAD 一次读回。Factory 仅保留发现/测试兼容路径。
 - `init_batch` 已改为逐 pair 独立初始化（不再克隆 seed pool 的 per-pair 状态）。
 - Titan v2 解析层保留 v1 兼容解析，但生产默认只走 v2 端点/方法；
   venue 识别使用 `quoteAddress == router_address`。
