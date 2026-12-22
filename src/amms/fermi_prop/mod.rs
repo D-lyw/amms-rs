@@ -16,7 +16,7 @@
 //! （lane 报价、PairParams、vault 余额）。
 
 use alloy::{
-    eips::{BlockId, BlockNumberOrTag},
+    eips::BlockId,
     network::Network,
     primitives::{Address, B256, I256, U256},
     providers::Provider,
@@ -38,6 +38,7 @@ use crate::amms::{
 pub mod factory;
 pub mod titan;
 pub mod types;
+mod batch;
 
 pub use types::{
     fermi_engine_last_trade_slot, fermi_last_trade_slot, fermi_lane_index, fermi_max_output_slot,
@@ -136,6 +137,32 @@ pub struct FermiPropPool {
 }
 
 impl FermiPropPool {
+    /// 直接构造 Fermi 池子骨架（loader / StateSpace 初始化入口）。
+    ///
+    /// 只接收定位池子所需的三个关键参数：Router、base_asset、quote_asset。
+    ///
+    /// Oracle、vault 由 `init` / `init_batch` 通过 Router 的 `fermi()` /
+    /// `traderVault()` 获取；`virtual_address` 在 Oracle 解析后派生；pair_params、
+    /// lane、decimals、vault 余额、maxOutput、last-trade 均由初始化入口拉取。
+    pub fn new(
+        router_address: Address,
+        token_a: Address,
+        token_b: Address,
+    ) -> Self {
+        Self {
+            oracle_address: Address::ZERO,
+            router_address,
+            vault_address: Address::ZERO,
+            token_a,
+            token_b,
+            decimals_a: 18,
+            decimals_b: 18,
+            virtual_address: Address::ZERO,
+            lane_index: fermi_lane_index(token_a, token_b),
+            ..Default::default()
+        }
+    }
+
     /// 批量初始化（供 Variant::init_batch 调用）。
     pub async fn init_batch<N, P>(
         amms: Vec<AMM>,
@@ -987,172 +1014,13 @@ impl AutomatedMarketMaker for FermiPropPool {
         Ok(out)
     }
 
-    #[instrument(skip_all, fields(pool = %self.virtual_address))]
-    async fn init<N, P>(mut self, block_number: BlockId, provider: P) -> Result<Self, AMMError>
+    #[instrument(skip_all, fields(pool = %self.router_address))]
+    async fn init<N, P>(self, block_number: BlockId, provider: P) -> Result<Self, AMMError>
     where
         N: Network,
         P: Provider<N> + Clone,
     {
-        let block = match block_number {
-            BlockId::Number(n) => BlockId::Number(n),
-            _ => BlockId::latest(),
-        };
-        let engine = IFermiEngine::new(self.oracle_address, provider.clone());
-
-        // 1. 报价方向探测 + 曲线参数。
-        // getPairParams 方向敏感；保留探测逻辑以兼容显式构造/旧数据，但当前
-        // Oracle 的 getPairs() 已直接返回 base/quote 顺序，优先按给定方向保留。
-        // 探测失败则交换 token_a/token_b 并重算 virtual_address/lane_index。
-        let mut swapped = false;
-        let params = match engine
-            .getPairParams(self.token_a, self.token_b)
-            .block(block)
-            .call()
-            .await
-        {
-            Ok(p) => p,
-            Err(_) => {
-                tracing::debug!(
-                    target: "amms::fermi_prop",
-                    token_a = %self.token_a,
-                    token_b = %self.token_b,
-                    "fermi: getPairParams direction mismatch, swapping"
-                );
-                std::mem::swap(&mut self.token_a, &mut self.token_b);
-                std::mem::swap(&mut self.decimals_a, &mut self.decimals_b);
-                self.virtual_address =
-                    fermi_virtual_address(self.oracle_address, self.token_a, self.token_b);
-                self.lane_index = fermi_lane_index(self.token_a, self.token_b);
-                swapped = true;
-                engine
-                    .getPairParams(self.token_a, self.token_b)
-                    .block(block)
-                    .call()
-                    .await
-                    .map_err(|e| AMMError::Msg(format!("fermi: getPairParams failed: {e}")))?
-            }
-        };
-        self.pair_params = FermiPairParams::from_sol(params);
-        let _ = swapped;
-
-        // 2. pair 活跃状态
-        match engine
-            .isActive(self.token_a, self.token_b)
-            .block(block)
-            .call()
-            .await
-        {
-            Ok(active) => self.active = active,
-            Err(e) => {
-                tracing::warn!(target: "amms::fermi_prop", pool = %self.virtual_address, error = %e, "fermi: isActive failed");
-                self.active = false;
-            }
-        }
-
-        // 3. lane 状态：当前 Oracle 的 lane 结构位于 mapping 槽 6，
-        //    base = keccak256(abi.encode(laneIndex, uint256(6)))。
-        //    +0 flag / +1 fairPriceE8 / +2 packed meta(a,b,updateBlock)。
-        //    Titan v2 流接管后，实时报价由 stateOverride 覆盖。
-        let base = fermi_oracle_lane_base_slot(self.token_a, self.token_b);
-        let price_slot = base + U256::from(1);
-        let meta_slot = base + U256::from(2);
-        let flag = provider
-            .get_storage_at(self.oracle_address, base)
-            .block_id(block)
-            .await
-            .map(|w| (w & U256::from(0xff)).to::<u8>())
-            .unwrap_or(1);
-        let price_word = provider
-            .get_storage_at(self.oracle_address, price_slot)
-            .block_id(block)
-            .await
-            .unwrap_or_default();
-        let meta_word = provider
-            .get_storage_at(self.oracle_address, meta_slot)
-            .block_id(block)
-            .await
-            .ok();
-        if let Some(lane) = FermiLane::from_v2_slots(price_word, meta_word, flag) {
-            self.lane = lane;
-        }
-
-        // 4. decimals + vault 余额（本 pair 涉及的两个 token）
-        for token in [self.token_a, self.token_b] {
-            let erc20 = IFermiERC20::new(token, provider.clone());
-            if let Ok(dec) = erc20.decimals().block(block).call().await {
-                if token == self.token_a {
-                    self.decimals_a = dec;
-                } else {
-                    self.decimals_b = dec;
-                }
-            }
-            match erc20
-                .balanceOf(self.vault_address)
-                .block(block)
-                .call()
-                .await
-            {
-                Ok(balance) => {
-                    self.vault_balances.insert(token, balance);
-                }
-                Err(e) => {
-                    tracing::warn!(target: "amms::fermi_prop", token = %token, error = %e, "fermi: balanceOf failed");
-                }
-            }
-        }
-
-        // 5. lane +6 是 decimal scales，不是 maxOutput；当前 Oracle 的
-        //    maxOutput 是全局 slot 10 mapping：keccak(abi.encode(token, 10))。
-        //    正向 IL 用 token_a、反向 IL 用 token_b（见 engine_quote）。
-        let _decimals_slot = fermi_oracle_decimals_slot(self.token_a, self.token_b);
-        let max_out_a_slot =
-            U256::from_be_bytes(fermi_oracle_max_output_slot(self.token_a).0);
-        if let Ok(v) = provider
-            .get_storage_at(self.oracle_address, max_out_a_slot)
-            .block_id(block)
-            .await
-        {
-            self.max_output = v;
-        }
-        let max_out_b_slot =
-            U256::from_be_bytes(fermi_oracle_max_output_slot(self.token_b).0);
-        if let Ok(v) = provider
-            .get_storage_at(self.oracle_address, max_out_b_slot)
-            .block_id(block)
-            .await
-        {
-            self.max_output_b = v;
-        }
-
-        // 6. engine 全局 last-trade 槽（同块成交校正用，见 engine_quote 注释）。
-        //    正向读 sub_key=0、反向读 sub_key=1；读取失败不阻断 init
-        //    （word = 0 时校正自然跳过）。
-        let last_trade_slot =
-            U256::from_be_bytes(fermi_last_trade_slot(self.token_a, self.token_b, 0).0);
-        if let Ok(word) = provider
-            .get_storage_at(self.oracle_address, last_trade_slot)
-            .block_id(block)
-            .await
-        {
-            self.last_trade_word = word;
-        }
-        let last_trade_rev_slot =
-            U256::from_be_bytes(fermi_last_trade_slot(self.token_a, self.token_b, 1).0);
-        if let Ok(word) = provider
-            .get_storage_at(self.oracle_address, last_trade_rev_slot)
-            .block_id(block)
-            .await
-        {
-            self.last_trade_rev_word = word;
-        }
-
-        // 记录 init 区块（供同块成交校正判断）。quote 的目标块由
-        // StateSpace 绑定 processed_head 后动态取 N+1；init 本身不猜目标块。
-        if let BlockId::Number(BlockNumberOrTag::Number(n)) = block {
-            self.last_synced_block = n;
-        }
-
-        Ok(self)
+        batch::init_one(self, block_number, provider).await
     }
 
     async fn update<N, P>(&mut self, _provider: P) -> Result<(), AMMError>
@@ -1811,6 +1679,22 @@ mod tests {
             )
         );
         assert_ne!(pool.virtual_address, Address::ZERO);
+    }
+
+    #[test]
+    fn new_takes_router_and_records_key_fields() {
+        let router = address!("0x00000000000000000000000000000000000000aa");
+        let base = address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let quote = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+
+        let pool = FermiPropPool::new(router, base, quote);
+        assert_eq!(pool.router_address, router);
+        assert_eq!(pool.token_a, base);
+        assert_eq!(pool.token_b, quote);
+        assert_eq!(pool.lane_index, fermi_lane_index(base, quote));
+        assert_eq!(pool.oracle_address, Address::ZERO);
+        assert_eq!(pool.vault_address, Address::ZERO);
+        assert_eq!(pool.virtual_address, Address::ZERO);
     }
 
     fn address_topic(addr: Address) -> B256 {

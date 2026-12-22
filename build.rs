@@ -52,6 +52,7 @@ const TARGET_CONTRACTS: &[&str] = &[
     // Caliber
     "GetCaliberPropLadderBatchRequest",
     "GetBinaryFiPropStateBatchRequest",
+    "GetFermiPropStateBatchRequest",
     "GetMetadexBasicPoolDataBatchRequest",
     "GetMetadexSlipstreamV3PoolDataBatchRequest",
     "GetMetadexSlipstreamV3PoolTickDataBatchRequest",

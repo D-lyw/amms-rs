@@ -202,6 +202,54 @@ sol! {
 sol! {
     #[allow(missing_docs)]
     #[sol(rpc)]
+    GetFermiPropStateBatchRequest,
+    "src/amms/abi/GetFermiPropStateBatchRequest.json",
+}
+
+sol! {
+    #[allow(missing_docs)]
+    #[derive(Debug, PartialEq)]
+    struct FermiBatchCurveSegment {
+        int128 x;
+        int128 y;
+        int128 a;
+        int128 b;
+        int128 c;
+        int128 d;
+    }
+
+    #[allow(missing_docs)]
+    #[derive(Debug, PartialEq)]
+    struct FermiBatchPairParams {
+        uint128 a;
+        uint16 b;
+        uint128 c;
+        uint128 d;
+        uint128 e;
+        uint16 f;
+        uint128 g;
+        uint128 h;
+        FermiBatchCurveSegment[] c1;
+        FermiBatchCurveSegment[] c2;
+    }
+
+    #[allow(missing_docs)]
+    #[derive(Debug, PartialEq)]
+    struct FermiBatchSnapshot {
+        address oracle;
+        address vault;
+        FermiBatchPairParams[] params;
+        bool[] active;
+        uint8[] decimals_a;
+        uint8[] decimals_b;
+        uint256[] vault_balances_a;
+        uint256[] vault_balances_b;
+    }
+}
+
+sol! {
+    #[allow(missing_docs)]
+    #[sol(rpc)]
     interface IFermiSwapper {
         function quoteAmounts(address tokenIn, address tokenOut, int256 amountSpecified)
             external

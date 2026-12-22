@@ -12,16 +12,17 @@ use alloy::{
     rpc::types::Log,
 };
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
 use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     error::AMMError,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 
 use super::types::{FermiDeployment, IFermiEngine, IFermiEngine::TokenPair};
-use super::{fermi_lane_index, fermi_virtual_address, FermiPropPool};
+use super::{fermi_virtual_address, FermiPropPool};
+#[cfg(test)]
+use super::fermi_lane_index;
 
 // ============================================================================
 // FermiPropFactory
@@ -87,23 +88,15 @@ impl FermiPropFactory {
         // 当前 Oracle 的 getPairs() 直接返回 base/quote 报价方向，不再按地址排序。
         // token_a/token_b 保留该方向供 lane/quote 使用；virtual_address 内部
         // 按排序 token 对派生，与 poolindex 的 StateSpace key 一致。
-        let (token_a, token_b) = (pair.token0, pair.token1);
-        FermiPropPool {
-            oracle_address: self.deployment.oracle,
-            router_address: self.deployment.router,
-            vault_address: self.deployment.vault,
-            token_a,
-            token_b,
-            decimals_a: 18,
-            decimals_b: 18,
-            virtual_address: fermi_virtual_address(self.deployment.oracle, token_a, token_b),
-            lane_index: fermi_lane_index(token_a, token_b),
-            active: pair.active,
-            chain_id: self.deployment.chain_id,
-            created_block,
-            last_synced_block: 0,
-            ..Default::default()
-        }
+        let mut pool = FermiPropPool::new(self.deployment.router, pair.token0, pair.token1);
+        pool.oracle_address = self.deployment.oracle;
+        pool.vault_address = self.deployment.vault;
+        pool.virtual_address =
+            fermi_virtual_address(self.deployment.oracle, pair.token0, pair.token1);
+        pool.active = pair.active;
+        pool.chain_id = self.deployment.chain_id;
+        pool.created_block = created_block;
+        pool
     }
 }
 
@@ -225,22 +218,7 @@ where
     N: Network,
     P: Provider<N> + Clone,
 {
-    let mut initialized = Vec::with_capacity(amms.len());
-    for amm in amms {
-        let address = amm.address();
-        match amm.init::<N, P>(block_number, provider.clone()).await {
-            Ok(p) => initialized.push(p),
-            Err(e) => {
-                warn!(
-                    target: "amms::fermi_prop",
-                    pool = %address,
-                    error = %e,
-                    "fermi: failed to init pool"
-                );
-            }
-        }
-    }
-    Ok(initialized)
+    super::batch::init_batch::<N, P>(amms, block_number, provider).await
 }
 
 #[cfg(test)]
