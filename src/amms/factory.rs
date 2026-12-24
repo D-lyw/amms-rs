@@ -23,6 +23,7 @@ use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
 use crate::amms::sky::SkyConverter;
 use crate::amms::stelaxis_prop::factory::StelaxisPropFactory;
+use crate::amms::tempest_prop::factory::TempestPropFactory;
 use crate::amms::sushi_v2::SushiV2Factory;
 use crate::amms::uniswap_v4::UniswapV4Factory;
 use crate::amms::{balancer_v2::BalancerV2Factory, balancer_v3::BalancerV3Factory};
@@ -179,6 +180,12 @@ impl Variant {
                 )
                 .await
             }
+            Variant::TempestPropPool => {
+                crate::amms::tempest_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
             Variant::MetadexBasicPool => {
                 MetadexBasicPool::init_batch::<N, _>(amms, to_block, provider).await
             }
@@ -277,6 +284,12 @@ impl Variant {
             }
             Variant::StelaxisPropPool => {
                 crate::amms::stelaxis_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
+            Variant::TempestPropPool => {
+                crate::amms::tempest_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
                 )
                 .await
@@ -400,7 +413,8 @@ factory!(
     BinaryFiPropFactory,
     FermiPropFactory,
     ElfomoFiPropFactory,
-    StelaxisPropFactory
+    StelaxisPropFactory,
+    TempestPropFactory
 );
 
 #[derive(Default)]
