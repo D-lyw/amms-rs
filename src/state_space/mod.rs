@@ -2001,6 +2001,11 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.venue);
                     }
                 }
+                AMM::TempestPropPool(p) => {
+                    if has_events {
+                        topic_addresses.insert(p.venue);
+                    }
+                }
                 _ => {
                     if has_events {
                         topic_addresses.insert(amm.address());
@@ -3011,6 +3016,9 @@ impl StateSpace {
         if let AMM::StelaxisPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::TempestPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
         self.state.insert(amm.address(), Arc::new(amm));
         if is_curve_legacy {
@@ -3025,6 +3033,9 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::StelaxisPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
+            if let AMM::TempestPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
         }
@@ -3213,6 +3224,39 @@ impl StateSpace {
         // swap 已识别但本地无对应 pair 时返回空 targets（消费掉这条 log，不再
         // 落进通用的 topic[1] 解析分支）。
         Some(targets)
+    }
+
+    /// Tempest venue emitted `Swapped` / Paused / Upgraded logs. All of a
+    /// venue's virtual pools need the shared vault ledger update, so route the
+    /// recognized event to every Tempest pool of that venue.
+    fn resolve_tempest_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::tempest_prop::{
+            TEMPEST_OPEN_TAKER_ACCESS_EVENT, TEMPEST_PAUSED_EVENT, TEMPEST_SWAPPED_EVENT,
+            TEMPEST_UNPAUSED_EVENT, TEMPEST_UPGRADED_EVENT,
+        };
+
+        let topic0 = topics.first()?;
+        if *topic0 != TEMPEST_SWAPPED_EVENT
+            && *topic0 != TEMPEST_PAUSED_EVENT
+            && *topic0 != TEMPEST_UNPAUSED_EVENT
+            && *topic0 != TEMPEST_UPGRADED_EVENT
+            && *topic0 != TEMPEST_OPEN_TAKER_ACCESS_EVENT
+        {
+            return None;
+        }
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::TempestPropPool(pool) if pool.venue == log_address => Some(*pool_address),
+                _ => None,
+            })
+            .collect();
+        (!targets.is_empty()).then_some(targets)
     }
 
     /// Resolve MetaDEX03 Basic events emitted by non-pool contracts.
@@ -3536,6 +3580,10 @@ impl StateSpace {
             {
                 // venue 是 Paused/Unpaused 的 emitter；StateSpace key 是虚拟子池地址。
                 target_addresses.extend(stelaxis_targets);
+            } else if let Some(tempest_targets) =
+                self.resolve_tempest_targets(address, log.topics())
+            {
+                target_addresses.extend(tempest_targets);
             } else if let Some(metadex_basic_targets) =
                 self.resolve_metadex_basic_targets(address, log.topics())
             {

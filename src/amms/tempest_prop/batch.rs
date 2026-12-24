@@ -1,0 +1,179 @@
+//! Tempest init helpers.
+//!
+//! 一个 Tempest pair 初始化需要：`vault()` / `oracle()`、`laneFor`、registry
+//! 的 2 个 lane slot、两 token decimals、`paused()`、`openTakerAccess()`、
+//! vault 的两个 balance。链上初始 lane 不是 Titan next-block 报价，所以
+//! `lane_slot/lane_block` 保持 None，等第一份 Titan snapshot 后才能报价。
+
+use alloy::{
+    eips::BlockId,
+    network::Network,
+    primitives::{Address, U256},
+    providers::Provider,
+};
+
+use crate::amms::{
+    amm::{AutomatedMarketMaker, AMM},
+    error::AMMError,
+    evm_storage::storage_slots_at_chunked,
+    IERC20,
+};
+
+use super::types::{
+    decode_tempest_lane, tempest_lane_slot, ITempestToken, ITempestVenue,
+};
+use super::TempestPropPool;
+
+fn next_slot(slot: alloy::primitives::B256) -> alloy::primitives::B256 {
+    let mut out = [0u8; 32];
+    let v = U256::from_be_slice(slot.as_slice()) + U256::from(1u8);
+    out.copy_from_slice(&v.to_be_bytes::<32>());
+    alloy::primitives::B256::from(out)
+}
+
+pub async fn init_one<N, P>(
+    pool: &mut TempestPropPool,
+    block: BlockId,
+    provider: &P,
+) -> Result<(), AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let venue = ITempestVenue::new(pool.venue, provider.clone());
+    let vault = venue
+        .vault()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: vault() failed: {e}")))?;
+    let oracle = venue
+        .oracle()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: oracle() failed: {e}")))?;
+    pool.vault = vault;
+    pool.oracle = oracle;
+
+    let lane = venue
+        .laneFor(pool.token0, pool.token1)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: laneFor failed: {e}")))?;
+    pool.lane_index = lane;
+    let base = tempest_lane_slot(pool.venue, lane);
+    let words = storage_slots_at_chunked::<N, P>(
+        provider,
+        oracle,
+        &[base, next_slot(base)],
+        block,
+    )
+    .await?;
+    if words.len() != 2 {
+        return Err(AMMError::Msg(format!(
+            "tempest: expected 2 lane words, got {}",
+            words.len()
+        )));
+    }
+    // Some getPairs() entries have never been written (zero/partial lane).
+    // Keep such a pool in the set; its first Titan snapshot will initialize it.
+    if let Some(lane_state) = decode_tempest_lane(words[0], words[1]) {
+        pool.mid_scaled = lane_state.mid_scaled;
+        pool.num_bands = lane_state.num_bands;
+        pool.bands = lane_state.bands;
+        pool.lane_update_ts = lane_state.update_timestamp;
+    }
+    // Chain state is not a next-block Titan quotation.
+    pool.lane_slot = None;
+    pool.lane_block = None;
+
+    pool.decimals0 = IERC20::new(pool.token0, provider.clone())
+        .decimals()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: token0 decimals failed: {e}")))?;
+    pool.decimals1 = IERC20::new(pool.token1, provider.clone())
+        .decimals()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: token1 decimals failed: {e}")))?;
+
+    pool.paused = venue
+        .paused()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: paused() failed: {e}")))?;
+    pool.open_taker_access = venue
+        .openTakerAccess()
+        .block(block)
+        .call()
+        .await
+        .unwrap_or(false);
+
+    pool.vault_balance0 = ITempestToken::new(pool.token0, provider.clone())
+        .balanceOf(vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: vault balance0 failed: {e}")))?;
+    pool.vault_balance1 = ITempestToken::new(pool.token1, provider.clone())
+        .balanceOf(vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: vault balance1 failed: {e}")))?;
+    pool.refresh_virtual_address();
+    Ok(())
+}
+
+pub async fn init_batch<N, P>(
+    amms: Vec<AMM>,
+    block_number: BlockId,
+    provider: P,
+) -> Result<Vec<AMM>, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let block_num = match block_number.as_u64() {
+        Some(n) => n,
+        None => provider
+            .get_block_number()
+            .await
+            .map_err(|e| AMMError::Msg(format!("tempest: get_block_number failed: {e}")))?,
+    };
+    let mut out = Vec::with_capacity(amms.len());
+    for amm in amms {
+        let AMM::TempestPropPool(mut pool) = amm else {
+            continue;
+        };
+        init_one::<N, P>(&mut pool, block_number, &provider).await?;
+        pool.set_last_synced_block(block_num);
+        out.push(AMM::TempestPropPool(pool));
+    }
+    Ok(out)
+}
+
+/// Probe helper for tests.
+pub async fn fetch_vault_balance<N, P>(
+    token: Address,
+    vault: Address,
+    block: BlockId,
+    provider: &P,
+) -> Result<U256, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    ITempestToken::new(token, provider.clone())
+        .balanceOf(vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("tempest: balanceOf failed: {e}")))
+}

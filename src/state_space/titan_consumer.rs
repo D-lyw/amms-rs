@@ -26,6 +26,7 @@ use crate::amms::amm::AMM;
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
 use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
 use crate::amms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
+use crate::amms::tempest_prop::titan::apply_titan_snapshot as apply_tempest_titan_snapshot;
 use crate::amms::stelaxis_prop::types::{
     decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisVenue, STELAXIS_BEACON_GENESIS_TS,
     STELAXIS_SECS_PER_SLOT,
@@ -51,7 +52,7 @@ const STELAXIS_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
     matches!(
         amm,
-        AMM::FermiPropPool(_) | AMM::StelaxisPropPool(_)
+        AMM::FermiPropPool(_) | AMM::StelaxisPropPool(_) | AMM::TempestPropPool(_)
     )
 }
 
@@ -62,7 +63,7 @@ async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
         .state
         .iter()
         .filter_map(|(addr, amm)| match amm.as_ref() {
-            AMM::FermiPropPool(_) | AMM::StelaxisPropPool(_) => {
+            AMM::FermiPropPool(_) | AMM::StelaxisPropPool(_) | AMM::TempestPropPool(_) => {
                 Some(*addr)
             }
             _ => None,
@@ -88,6 +89,10 @@ async fn apply_snapshot_to_state(
     let mut stelaxis_lanes = 0usize;
     let mut stelaxis_sequence_drops = 0usize;
     let mut stelaxis_stale_rejected = 0usize;
+    let mut tempest_lanes = 0usize;
+    let mut tempest_sequence_drops = 0usize;
+    let mut tempest_stale_rejected = 0usize;
+    let mut tempest_malformed_rejected = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
@@ -110,6 +115,14 @@ async fn apply_snapshot_to_state(
                     stelaxis_stale_rejected += outcome.stale_rejected;
                     affected.extend(outcome.affected_pools);
                 }
+                AMM::TempestPropPool(pool) => {
+                    let outcome = apply_tempest_titan_snapshot(pool, snapshot);
+                    tempest_lanes += outcome.lanes_applied;
+                    tempest_sequence_drops += outcome.sequence_drops;
+                    tempest_stale_rejected += outcome.stale_rejected;
+                    tempest_malformed_rejected += outcome.malformed_rejected;
+                    affected.extend(outcome.affected_pools);
+                }
                 _ => {}
             }
         }
@@ -126,6 +139,10 @@ async fn apply_snapshot_to_state(
             stelaxis_lanes,
             stelaxis_sequence_drops,
             stelaxis_stale_rejected,
+            tempest_lanes,
+            tempest_sequence_drops,
+            tempest_stale_rejected,
+            tempest_malformed_rejected,
             affected = affected.len(),
             "titan overrides applied to propamm pools"
         );
