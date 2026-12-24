@@ -26,7 +26,9 @@ pub const KIPSELI_REGISTRY_ADDRESS: Address =
     address!("0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81");
 pub const KIPSELI_ROUTER_ADDRESS: Address = address!("0x4ddf368080cd7946db5b459ad591c350158175e1");
 pub const KIPSELI_USDC: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
-pub const KIPSELI_CREATION_BLOCK: u64 = 0;
+/// KipseliPropAMMWrapper deployment block (creation tx
+/// 0x398d749c4223…; Etherscan block 25237982).
+pub const KIPSELI_CREATION_BLOCK: u64 = 25_237_982;
 
 pub const KIPSELI_LANE_INDEX: u64 = 0;
 pub const KIPSELI_BEACON_GENESIS_TS: u64 = 1_606_824_023;
