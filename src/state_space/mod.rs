@@ -1995,6 +1995,12 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.router_address);
                     }
                 }
+                AMM::StelaxisPropPool(p) => {
+                    // Swapped 事件由 venue 本身 emit（不是虚拟子池地址）。
+                    if has_events {
+                        topic_addresses.insert(p.venue);
+                    }
+                }
                 _ => {
                     if has_events {
                         topic_addresses.insert(amm.address());
@@ -3002,6 +3008,9 @@ impl StateSpace {
         if let AMM::FermiPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::StelaxisPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
         self.state.insert(amm.address(), Arc::new(amm));
         if is_curve_legacy {
@@ -3013,6 +3022,9 @@ impl StateSpace {
     pub fn attach_fermi_processed_head(&mut self, head: Arc<AtomicU64>) {
         for amm in self.state.values_mut() {
             if let AMM::FermiPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
+            if let AMM::StelaxisPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
         }
@@ -3152,6 +3164,55 @@ impl StateSpace {
         // 命中已知 Router（即使本笔没有匹配的 pair）就终结分发链，
         // 避免落到通用分支把 `topics[1]` 当成 pool_id 做无意义查询。
         has_router_match.then_some(targets)
+    }
+
+    /// Resolve Stelaxis venue `Paused` / `Unpaused` events to all pairs sharing
+    /// that router (virtual-address StateSpace keys).
+    ///
+    /// venue 是直接 emitter，不是 StateSpace key（key 是 `StelaxisProp` 虚拟地址）；
+    /// 若不在这里显式路由，log 会从通用分发链静默丢失，链上已暂停而本地仍报价。
+    fn resolve_stelaxis_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::stelaxis_prop::{
+            STELAXIS_PAUSED_EVENT, STELAXIS_SWAPPED_EVENT, STELAXIS_UNPAUSED_EVENT,
+        };
+
+        let topic0 = topics.first()?;
+        let is_pause = *topic0 == STELAXIS_PAUSED_EVENT || *topic0 == STELAXIS_UNPAUSED_EVENT;
+        let is_swap = *topic0 == STELAXIS_SWAPPED_EVENT && topics.len() >= 4;
+        if !is_pause && !is_swap {
+            return None;
+        }
+        let has_venue = self.state.iter().any(|(_, amm)| {
+            matches!(amm.as_ref(), AMM::StelaxisPropPool(pool) if pool.venue == log_address)
+        });
+        if !has_venue {
+            return None;
+        }
+        let swap_tokens =
+            is_swap.then(|| (Address::from_word(topics[2]), Address::from_word(topics[3])));
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::StelaxisPropPool(pool) if pool.venue == log_address => {
+                    if let Some((token_in, token_out)) = swap_tokens {
+                        let matches_pair = (pool.token0 == token_in && pool.token1 == token_out)
+                            || (pool.token0 == token_out && pool.token1 == token_in);
+                        matches_pair.then_some(*pool_address)
+                    } else {
+                        Some(*pool_address)
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        // swap 已识别但本地无对应 pair 时返回空 targets（消费掉这条 log，不再
+        // 落进通用的 topic[1] 解析分支）。
+        Some(targets)
     }
 
     /// Resolve MetaDEX03 Basic events emitted by non-pool contracts.
@@ -3470,6 +3531,11 @@ impl StateSpace {
             let mut target_addresses: Vec<Address> = Vec::new();
             if direct_hit {
                 target_addresses.push(address);
+            } else if let Some(stelaxis_targets) =
+                self.resolve_stelaxis_targets(address, log.topics())
+            {
+                // venue 是 Paused/Unpaused 的 emitter；StateSpace key 是虚拟子池地址。
+                target_addresses.extend(stelaxis_targets);
             } else if let Some(metadex_basic_targets) =
                 self.resolve_metadex_basic_targets(address, log.topics())
             {
@@ -5103,4 +5169,122 @@ macro_rules! sync {
             .sync()
             .await?
     }};
+}
+
+#[cfg(test)]
+mod stelaxis_event_routing_tests {
+    use super::*;
+    use crate::amms::amm::AMM;
+    use crate::amms::stelaxis_prop::{
+        StelaxisPropPool, STELAXIS_PAUSED_EVENT, STELAXIS_SWAPPED_EVENT, STELAXIS_UNPAUSED_EVENT,
+        STELAXIS_VENUE_ADDRESS,
+    };
+    use alloy::primitives::{address, Bytes, LogData};
+    use alloy::rpc::types::eth::Log;
+
+    fn paused_log(topic: B256) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address: STELAXIS_VENUE_ADDRESS,
+                data: LogData::new_unchecked(vec![topic], Default::default()),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pause_event_routes_from_venue_to_all_stelaxis_pools() {
+        let mut state = StateSpace::default();
+        let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let wbtc = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+        let usdt = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+        let p1 = StelaxisPropPool::new(STELAXIS_VENUE_ADDRESS, weth, usdc);
+        let p2 = StelaxisPropPool::new(STELAXIS_VENUE_ADDRESS, wbtc, usdt);
+        let a1 = p1.address();
+        let a2 = p2.address();
+        state.insert_amm(AMM::StelaxisPropPool(p1));
+        state.insert_amm(AMM::StelaxisPropPool(p2));
+
+        let targets = state
+            .resolve_stelaxis_targets(STELAXIS_VENUE_ADDRESS, &[STELAXIS_PAUSED_EVENT])
+            .expect("pause event must resolve");
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&a1) && targets.contains(&a2));
+        assert!(state
+            .resolve_stelaxis_targets(STELAXIS_VENUE_ADDRESS, &[STELAXIS_UNPAUSED_EVENT])
+            .is_some());
+        assert!(state
+            .resolve_stelaxis_targets(STELAXIS_VENUE_ADDRESS, &[B256::ZERO])
+            .is_none());
+        assert!(state
+            .resolve_stelaxis_targets(Address::ZERO, &[STELAXIS_PAUSED_EVENT])
+            .is_none());
+    }
+
+    #[test]
+    fn paused_event_sync_flips_pool_state() {
+        let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let mut pool = StelaxisPropPool::new(STELAXIS_VENUE_ADDRESS, weth, usdc);
+        pool.sync(&paused_log(STELAXIS_PAUSED_EVENT)).unwrap();
+        assert!(pool.paused);
+        pool.sync(&paused_log(STELAXIS_UNPAUSED_EVENT)).unwrap();
+        assert!(!pool.paused);
+    }
+
+    fn address_topic(a: Address) -> B256 {
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(a.as_slice());
+        B256::from(w)
+    }
+
+    #[test]
+    fn swapped_event_routes_to_matching_pair_and_updates_same_block_used() {
+        let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let wbtc = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+        let usdt = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+        let mut state = StateSpace::default();
+        let p1 = StelaxisPropPool::new(STELAXIS_VENUE_ADDRESS, weth, usdc);
+        let p2 = StelaxisPropPool::new(STELAXIS_VENUE_ADDRESS, wbtc, usdt);
+        let a1 = p1.address();
+        let a2 = p2.address();
+        state.insert_amm(AMM::StelaxisPropPool(p1));
+        state.insert_amm(AMM::StelaxisPropPool(p2));
+
+        let mut data = Vec::with_capacity(96);
+        data.extend_from_slice(&U256::from(123u32).to_be_bytes::<32>());
+        data.extend_from_slice(&U256::from(456u32).to_be_bytes::<32>());
+        data.extend_from_slice(&[0u8; 32]);
+        let topics = vec![
+            STELAXIS_SWAPPED_EVENT,
+            address_topic(Address::ZERO),
+            address_topic(weth),
+            address_topic(usdc),
+        ];
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: STELAXIS_VENUE_ADDRESS,
+                data: LogData::new_unchecked(topics, Bytes::from(data)),
+            },
+            block_number: Some(26_693_139),
+            ..Default::default()
+        };
+        let first = state
+            .resolve_stelaxis_targets(STELAXIS_VENUE_ADDRESS, log.topics())
+            .expect("swap event must resolve");
+        assert_eq!(first, vec![a1]);
+        let (affected, _, _) = state.sync(&[log]).unwrap();
+        assert_eq!(affected, vec![a1]);
+        let AMM::StelaxisPropPool(pool) = state.get(&a1).unwrap() else {
+            panic!("not Stelaxis");
+        };
+        assert_eq!(pool.same_block_used_block, 26_693_139);
+        assert_eq!(pool.same_block_sell_used, U256::from(123u32));
+        let AMM::StelaxisPropPool(other) = state.get(&a2).unwrap() else {
+            panic!("not Stelaxis");
+        };
+        assert_eq!(other.same_block_sell_used, U256::ZERO);
+    }
 }

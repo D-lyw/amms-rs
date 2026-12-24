@@ -39,6 +39,7 @@ pub mod fot;
 pub mod liquidity_gate;
 pub mod metadex_basic;
 pub mod metadex_slipstream_v3;
+pub mod stelaxis_prop;
 pub mod pancake_infinity;
 pub mod pancake_v2;
 pub mod pancake_v3;
