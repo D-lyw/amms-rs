@@ -16,7 +16,7 @@ propAMM 不是一类东西。至少要分成：
 
 | 维度 | 传统事件驱动 AMM | 事件/快照型 propAMM | oracle 流型 propAMM |
 |---|---|---|---|
-| 例子 | UniswapV3 | Caliber、BinaryFi、Elfomo | Fermi、Stelaxis |
+| 例子 | UniswapV3 | Caliber、BinaryFi、Elfomo | Fermi、Stelaxis、Tempest |
 | 身份 key | 真实 pool address | 多为虚拟子池地址（pairId/合约派生） | 多为虚拟子池地址 |
 | 主状态源 | 合约 events | XLayer flashblocks raw-tx / events / 周期快照 | Titan v2 `stateOverride`（lane / oracle feed） |
 | 价格/流动性 | 事件完备 | 部分在 tx calldata、部分只在储备快照 | 链上看不到，只能由 Titan 流给出 |
@@ -29,14 +29,29 @@ propAMM 不是一类东西。至少要分成：
 
 ## 1. 核心关系矩阵
 
-| 协议 | 状态来源（主） | 本地主要状态 | 无事件 / 异步兜底 | 失效判断 | 详细文档 |
-|---|---|---|---|---|---|
-| **UniswapV3** | 事件：Swap/Mint/Burn 等；初始 RPC | slot0(sqrtPrice,tick,liquidity)、ticks、bitmap、fee growth | 动态 fee 等非事件项由周期刷新；低频 drift probe / maintenance 兜底 | 池存在/活跃即可报；按链上 tick 范围 | 本仓库 `uniswap_v3` 及通用维护逻辑 |
-| **Caliber** (XLayer) | flashblocks raw-tx `batchUpdateParameters`（无状态事件）；Swap consumption；周期快照 | ladder、field0/field1、deadline、reserveX/Y、pos block、swap ledger | 周期对账（builder 默认 30s，可配）；快照批量 RPC；accumulated 用 ledger rebase | 每对 `deadline`、pos 块、pair 暂停位、储备等 | `caliber_prop_internal.md`、`caliber_prop_realtime_sync_design.md` |
-| **BinaryFi** (XLayer) | flashblocks raw-tx update calldata；Swap 事件（共享金库 ledger）；无 raw bytes 的 update → AsyncUpdate | price/offset/ladders、reserves、rates、buy_ladder_remaining、maxIn/Out、fee_account/blacklist | 周期快照（`with_binaryfi_sync_interval` / non-event 间隔，文档实测 ~15s）；`ReservesDeltaLedger` rebase-merge | maxIn/maxOut、reserve 门控、费用/黑名单、阶梯退化、时效 | `binaryfi_prop_internal.md` |
-| **Elfomo** (XLayer) | flashblocks raw-tx `updatePrices`/profile；Router `ElfomoTrade` 金库 ledger；种子覆盖率自证 | price seed、ladder profile、vault 余额（orderbook 读时按余额重算） | 周期快照 45s；`merge_snapshot` 对 current 合并；`observe_block` 覆盖告警（不逐块 RPC） | 余额容量、seed 覆盖、时效等 | `2026-09-01_elfomo_prop_xlayer_research.md` |
-| **Fermi** (Ethereum) | Titan v2 stateOverride（lane price/meta）；Router `Swapped`（last-trade）；oracle PairActiveSet；ERC20 Transfer（vault） | lane(fairPrice,b,a,update_block)、pair_params、vault_balances、maxOutput、last_trade_word、active | `titan_consumer::reconcile_lanes`（默认 300s，可配）读 oracle lane；vault 账本由 Transfer 维护 | `lane_is_fresh`（update_block > processed_head）、PB price bounds、active、vault/容量 | `fermi_prop/design.md`、`fermi_prop/internal.md` |
-| **Stelaxis** (Ethereum) | Titan v2 stateOverride（registry lane 两 slot）；venue `Paused/Unpaused` 事件；`Swapped` 事件维护同块 used | anchor/blockTag/update_ts、两方向各 5×(discount,size)、quote_slot、paused、outflow caps、pair_sequence、same_block_sell/buy_used + used_block | Titan consumer 独立 5 分钟 reconcile（读 registry 2 slot + paused + 2×outflow）；next-block 报价不做周期快照 | blockTag == processed_head+1、blockTag 低位=block、timestamp=slot time、slot deadline；paused；anchor>0；outflow cap；same-block used 仅 `quote_target==used_block` 生效 | `stelaxis_prop/design.md`、`stelaxis_prop/internal.md` |
+| 协议 | 定价模型 | 状态来源（主） | 本地主要状态 | 无事件 / 异步兜底 | 失效判断 | 详细文档 |
+|---|---|---|---|---|---|---|
+| **UniswapV3** | 集中流动性恒定乘积曲线（x*y=k，按 tick/流动性分片） | 事件：Swap/Mint/Burn 等；初始 RPC | slot0(sqrtPrice,tick,liquidity)、ticks、bitmap、fee growth | 动态 fee 等非事件项由周期刷新；低频 drift probe / maintenance 兜底 | 池存在/活跃即可报；按链上 tick 范围 | 本仓库 `uniswap_v3` 及通用维护逻辑 |
+| **Caliber** (XLayer) | 离散 ladder 分段报价：`(x_i,y_i)` 段点逐段拼接，带 fee/window（非 x*y=k） | flashblocks raw-tx `batchUpdateParameters`（无状态事件）；Swap consumption；周期快照 | ladder、field0/field1、deadline、reserveX/Y、pos block、swap ledger | 周期对账（builder 默认 30s，可配）；快照批量 RPC；accumulated 用 ledger rebase | 每对 `deadline`、pos 块、pair 暂停位、储备等 | `caliber_prop_internal.md`、`caliber_prop_realtime_sync_design.md` |
+| **BinaryFi** (XLayer) | 离散多档阶梯（sell ladder）；buy 单档线性 + 阶梯容量/金库封顶 | flashblocks raw-tx update calldata；Swap 事件（共享金库 ledger）；无 raw bytes 的 update → AsyncUpdate | price/offset/ladders、reserves、rates、buy_ladder_remaining、maxIn/Out、fee_account/blacklist | 周期快照（`with_binaryfi_sync_interval` / non-event 间隔，文档实测 ~15s）；`ReservesDeltaLedger` rebase-merge | maxIn/maxOut、reserve 门控、费用/黑名单、阶梯退化、时效 | `binaryfi_prop_internal.md` |
+| **Elfomo** (XLayer) | 离散 orderbook 分段线性阶梯（per-asset ladder，宽度/偏离现算，vault 相关加宽） | flashblocks raw-tx `updatePrices`/profile；Router `ElfomoTrade` 金库 ledger；种子覆盖率自证 | price seed、ladder profile、vault 余额（orderbook 读时按余额重算） | 周期快照 45s；`merge_snapshot` 对 current 合并；`observe_block` 覆盖告警（不逐块 RPC） | 余额容量、seed 覆盖、时效等 | `2026-09-01_elfomo_prop_xlayer_research.md` |
+| **Fermi** (Ethereum) | 状态驱动分段线性曲线：lane 中间价 + 金库失衡度 + c1/c2 分段插值（含 last-trade 同块校正） | Titan v2 stateOverride（lane price/meta）；Router `Swapped`（last-trade）；oracle PairActiveSet；ERC20 Transfer（vault） | lane(fairPrice,b,a,update_block)、pair_params、vault_balances、maxOutput、last_trade_word、active | `titan_consumer::reconcile_lanes`（默认 300s，可配）读 oracle lane；vault 账本由 Transfer 维护 | `lane_is_fresh`（update_block > processed_head）、PB price bounds、active、vault/容量 | `fermi_prop/design.md`、`fermi_prop/internal.md` |
+| **Stelaxis** (Ethereum) | 离散 5-level piecewise-linear book（两方向各 5 档 discount/size） | Titan v2 stateOverride（registry lane 两 slot）；venue `Paused/Unpaused` 事件；`Swapped` 事件维护同块 used | anchor/blockTag/update_ts、两方向各 5×(discount,size)、quote_slot、paused、outflow caps、pair_sequence、same_block_sell/buy_used + used_block | Titan consumer 独立 5 分钟 reconcile（读 registry 2 slot + paused + 2×outflow）；next-block 报价不做周期快照 | blockTag == processed_head+1、blockTag 低位=block、timestamp=slot time、slot deadline；paused；anchor>0；outflow cap；same-block used 仅 `quote_target==used_block` 生效 | `stelaxis_prop/design.md`、`stelaxis_prop/internal.md` |
+| **Tempest** (Ethereum) | 离散累计 spread 阶梯：`num_bands`=1..8 个 band（live 实测 7/8），每档固定价 `mid*(1±spread)`、band 用累计 token0 size 边界；**不是 x*y=k 曲线**。有 ladder 上限 + vault 库存硬容量，超限 revert，无 partial fill | Titan v2 stateOverride（venue-target 的 PrioUpdateRegistry lane 2 slot）；venue `Swapped`；`OpenTakerAccessSet(bool)`；`Paused/Unpaused`；`Upgraded`；同块 laneFill | `mid_scaled`、`num_bands`+bands[size_limit,spread]、lane_update_ts、lane_slot/block、pair_sequence、paused、open_taker_access、taker_is_allowed/blocked、vault balances、lane_fill0/1 + lane_fill_block | `init_batch` 读 laneFor + registry storage 仅做静态初始化；实时只靠 Titan 状态流；**尚未实现周期 reconcile 兜底** | lane 窗口 T−3..T+12、lane_block 对 processed_head、paused；taker gate（blocked / !open && !allowed）；ladder 上限与 vault 余额；allowedTaker 价格档位（0.999） | `tempest_prop/protocol.md`、`implementation.md`、`internal.md` |
+
+
+### 0.1 定价模型分类（补充，不能省略）
+
+状态来源说明“价格怎么更新”，**不代表价格本身是什么数学形状**。至少区分：
+
+- **连续曲线/CFMM**：UniswapV3 的集中流动性 `x*y=k`，价格随 tick 连续变化，可做连续曲线优化。
+- **状态驱动分段线性曲线**：Fermi 的 lane 中间价经金库失衡度、c1/c2 分段插值得到有效价格；不是离散挂单阶梯。
+- **离散阶梯 / 分段 ladder**：Caliber、BinaryFi、Elfomo、Stelaxis、Tempest。这些协议的内部是有限档位/段点；随金额增加会跨档，档内可用固定/线性报价。**不能当 Uniswap 曲线做连续优化**。
+  Tempest 尤其如此：整数 token0 的 band 边界 + spread 均离散，容量耗尽或超出 vault 时
+  链上会 revert（`InsufficientLiquidity` / `InsufficientVaultLiquidity`），不是曲线上的无穷小点。
+- 评价本地 Aggregator / golden-section 等优化器时，必须按**实际离散函数 + 定义域/容量边界**
+  建模；连续单调假设在容量边界和 `quoteExactOut` 上会给出错误结果。
+
 
 ## 2. 两类 propAMM 的核心差异（实现时的检查点）
 
@@ -66,6 +81,11 @@ propAMM 不是一类东西。至少要分成：
   “状态不一致”。Stelaxis 的 5 条 lane × (2 slot + paused + 2 outflow) 读取量大，
   故用 5 分钟独立 interval；Fermi 仍用 `TitanPammStreamConfig.reconcile_interval`
   默认 30s（每 pair 只读 2 slot）。
+- Tempest 也属于 oracle 流型：lane 新鲜度窗口 `update_ts ∈ [T−3,T+12]`，报价按
+  `allowedTaker(msg.sender)` 分档（true=out0，false=floor(out0*999/1000)）；价格准入是
+  blockedTaker→(openTakerAccess || allowedTaker)，但 open 开关只 gate，不改价格。
+  同块 `laneFill` 是累计 token0 消耗的偏移（24-bit×10^exp），`simulate_swap_mut`
+  必须推进它；换块/Titan snapshot 重置。容量不足必须返回 None/Err，不能截断。
 - propAMM 的失效条件通常不止 `paused`：`isActive`、blockTag/timestamp 过期、
   anchor 为零、outflow cap 为零/超额、容量耗尽等，都要在 `simulate_swap*` 和
   `has_sufficient_liquidity` 一起 gate。
@@ -106,3 +126,8 @@ propAMM 不是一类东西。至少要分成：
   reconcile；13 个单测、固定块 56 组对拍、真实 swap 返回、pause mainnet trace /
   anvil fork、5min WS 通过（见 `stelaxis_prop/internal.md` §13）。
   不能把它当作已经具备 Stelaxis/Fermi 同级的兜底。
+- **Tempest**（v1.28.0）：Titan v2 registry lane + Swapped vault 账本 +
+  `OpenTakerAccessSet/Paused/Upgraded` 事件路由；simulate 包括 allowedTaker 档位、
+  laneFill 同块偏移、taker gate、ladder/vault 硬容量（超限 None/Err，无 partial fill）；
+  13 个单测、block26698264 四笔真实 swap fork 逐位一致、5min live Titan WS
+  （62 snapshots / 108 quotes / 0 mismatch）。**无周期性 reconcile 兜底**。
