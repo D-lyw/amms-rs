@@ -1,0 +1,769 @@
+//! # Kipseli propAMM（Ethereum 主网）
+//!
+//! 一个 wrapper 服务四个 USDC 对；定价状态是共享 PUR 的一个 lane（两个
+//! storage word），由 Titan v2 `stateOverride` 更新。本地报价由
+//! 1) `quoteEngine` 的分段线性 tier-discount 积分，2) `adjustToBalance`
+//! 的库存偏斜（沿成交前后余额路径积分），3) vault 余额 min cap 组成。
+//!
+//! 机制、整数取整与逆向证据见 `docs/kipseli_prop/`。
+
+use alloy::{
+    eips::BlockId,
+    network::Network,
+    primitives::{Address, B256, U256},
+    providers::Provider,
+    rpc::types::eth::Log,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+use crate::amms::{
+    amm::{AutomatedMarketMaker, SyncAction},
+    error::AMMError,
+};
+
+pub mod batch;
+pub mod factory;
+pub mod math;
+pub mod titan;
+pub mod types;
+
+pub use types::{
+    decode_kipseli_lane, decode_kipseli_tier_config, kipseli_block_time, kipseli_lane_slot,
+    kipseli_virtual_address, IKipseliAdjuster, IKipseliQuoteEngine, IKipseliToken, IKipseliWrapper,
+    KipseliChunk, KipseliLaneState, KipseliTierConfig, KIPSELI_ADJUSTER_ADDRESS,
+    KIPSELI_BEACON_GENESIS_TS, KIPSELI_CHAIN_ID, KIPSELI_CHUNK_COUNT, KIPSELI_CREATION_BLOCK,
+    KIPSELI_KNOWN_BASES, KIPSELI_LANE_INDEX, KIPSELI_PROP_AMM_ADDRESS,
+    KIPSELI_QUOTE_ENGINE_ADDRESS, KIPSELI_QUOTE_WRAPPER_ADDRESS, KIPSELI_REGISTRY_ADDRESS,
+    KIPSELI_ROUTER_ADDRESS, KIPSELI_SECS_PER_SLOT, KIPSELI_SWAPPED_EVENT, KIPSELI_TIER_COUNT,
+    KIPSELI_USDC, KIPSELI_VAULT_ADDRESS, KIPSELI_VENUE_ADDRESS,
+};
+
+/// Current Unix seconds (wall-clock guard for stale quotes).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Kipseli per-pair pool (wrapper-level venue shared by all pairs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KipseliPropPool {
+    /// KipseliPropAMMWrapper（Swapped emitter and quote entrypoint）.
+    pub venue: Address,
+    /// Actual propAMM implementation (informational).
+    pub prop_amm: Address,
+    /// quoteWrapper (preSwapQuote).
+    pub quote_wrapper: Address,
+    /// quoteEngine: PUR lane target and Titan quoteAddress.
+    pub quote_engine: Address,
+    /// adjustToBalance contract.
+    pub adjuster: Address,
+    /// Shared settlement vault whose token balances bound the quote.
+    pub vault: Address,
+    /// Shared PrioUpdateRegistry.
+    pub oracle: Address,
+    /// Sorted token pair addresses (same convention as other AMM pools).
+    pub token0: Address,
+    pub token1: Address,
+    pub decimals0: u8,
+    pub decimals1: u8,
+    /// Index in quoteEngine.getListedTokens(), which is also the slot1 chunk index.
+    #[serde(default)]
+    pub chunk_index: u8,
+    /// 50-bit Q25 price numerator from the current chunk; P = q / 2^25.
+    pub price_q25: U256,
+    pub spread: u16,
+    /// Lane updateTimestamp from slot0 high 32 bits.
+    pub lane_update_ts: u64,
+    /// Beacon slot from the Titan snapshot that produced this lane.
+    #[serde(default)]
+    pub lane_slot: Option<u64>,
+    /// Execution block covered by the Titan snapshot.
+    #[serde(default)]
+    pub lane_block: Option<u64>,
+    /// Titan v2 per-pair pairSequences.
+    pub pair_sequence: U256,
+    /// Engine A/B: USDC -> base tier thresholds / params.
+    #[serde(default)]
+    pub tier_buy_amounts: [U256; KIPSELI_TIER_COUNT],
+    #[serde(default)]
+    pub tier_buy_params: [U256; KIPSELI_TIER_COUNT],
+    /// Engine C/D: base -> USDC tier thresholds / params.
+    #[serde(default)]
+    pub tier_sell_amounts: [U256; KIPSELI_TIER_COUNT],
+    #[serde(default)]
+    pub tier_sell_params: [U256; KIPSELI_TIER_COUNT],
+    /// adjuster.slippageCurve(base).A / .B (current mainnet B == 0).
+    pub slippage_a: U256,
+    #[serde(default)]
+    pub slippage_b: U256,
+    /// adjuster.tokenTargetBalance(base) and caps(base).
+    pub target_balance: U256,
+    pub cap_balance: U256,
+    /// adjuster.CURVE_RESOLUTION() (1e18 currently).
+    pub curve_resolution: U256,
+    /// adjuster.badPenaltyIn1M() (1_200_000 currently).
+    pub bad_penalty_in_1m: U256,
+    /// Vault balances, keyed by token0/token1.
+    pub vault_balance0: U256,
+    pub vault_balance1: U256,
+    /// StateSpace key, aligned with dex-arbitrage pools_index.
+    pub virtual_address: Address,
+    pub chain_id: u64,
+    pub created_block: u64,
+    pub last_synced_block: u64,
+    #[serde(skip)]
+    pub processed_head: Option<Arc<AtomicU64>>,
+    #[serde(skip)]
+    pub target_block: Arc<AtomicU64>,
+}
+
+impl KipseliPropPool {
+    /// Production loader: only the wrapper and pair tokens are fixed here.
+    pub fn new(venue: Address, token_a: Address, token_b: Address) -> Self {
+        let (token0, token1) = if token_a < token_b {
+            (token_a, token_b)
+        } else {
+            (token_b, token_a)
+        };
+        Self {
+            venue,
+            prop_amm: KIPSELI_PROP_AMM_ADDRESS,
+            quote_wrapper: KIPSELI_QUOTE_WRAPPER_ADDRESS,
+            quote_engine: KIPSELI_QUOTE_ENGINE_ADDRESS,
+            adjuster: KIPSELI_ADJUSTER_ADDRESS,
+            vault: KIPSELI_VAULT_ADDRESS,
+            oracle: KIPSELI_REGISTRY_ADDRESS,
+            token0,
+            token1,
+            decimals0: 0,
+            decimals1: 0,
+            chunk_index: 0,
+            price_q25: U256::ZERO,
+            spread: 0,
+            lane_update_ts: 0,
+            lane_slot: None,
+            lane_block: None,
+            pair_sequence: U256::ZERO,
+            tier_buy_amounts: [U256::ZERO; KIPSELI_TIER_COUNT],
+            tier_buy_params: [U256::ZERO; KIPSELI_TIER_COUNT],
+            tier_sell_amounts: [U256::ZERO; KIPSELI_TIER_COUNT],
+            tier_sell_params: [U256::ZERO; KIPSELI_TIER_COUNT],
+            slippage_a: U256::ZERO,
+            slippage_b: U256::ZERO,
+            target_balance: U256::ZERO,
+            cap_balance: U256::ZERO,
+            curve_resolution: U256::from(10u128).pow(U256::from(18u8)),
+            bad_penalty_in_1m: U256::from(1_200_000u64),
+            vault_balance0: U256::ZERO,
+            vault_balance1: U256::ZERO,
+            virtual_address: kipseli_virtual_address(KIPSELI_QUOTE_ENGINE_ADDRESS, token0, token1),
+            chain_id: KIPSELI_CHAIN_ID,
+            created_block: 0,
+            last_synced_block: 0,
+            processed_head: None,
+            target_block: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn refresh_virtual_address(&mut self) {
+        self.virtual_address = kipseli_virtual_address(self.quote_engine, self.token0, self.token1);
+    }
+
+    pub fn attach_processed_head(&mut self, head: Arc<AtomicU64>) {
+        self.processed_head = Some(head);
+    }
+
+    pub fn observe_target_block(&self, target: u64) {
+        self.target_block.store(target, Ordering::Relaxed);
+    }
+
+    pub fn quote_target_block(&self) -> Option<u64> {
+        if let Some(head) = &self.processed_head {
+            let processed = head.load(Ordering::Relaxed);
+            (processed != 0).then(|| processed.saturating_add(1))
+        } else {
+            let target = self.target_block.load(Ordering::Relaxed);
+            (target != 0).then_some(target)
+        }
+    }
+
+    pub fn base_token(&self) -> Address {
+        if self.token0 == KIPSELI_USDC {
+            self.token1
+        } else if self.token1 == KIPSELI_USDC {
+            self.token0
+        } else {
+            Address::ZERO
+        }
+    }
+
+    pub fn is_token(&self, token: Address) -> bool {
+        token == self.token0 || token == self.token1
+    }
+
+    pub fn token_decimals(&self, token: Address) -> u8 {
+        if token == self.token0 {
+            self.decimals0
+        } else if token == self.token1 {
+            self.decimals1
+        } else {
+            0
+        }
+    }
+
+    pub fn base_decimals(&self) -> u8 {
+        self.token_decimals(self.base_token())
+    }
+
+    pub fn vault_balance(&self, token: Address) -> U256 {
+        if token == self.token0 {
+            self.vault_balance0
+        } else if token == self.token1 {
+            self.vault_balance1
+        } else {
+            U256::ZERO
+        }
+    }
+
+    fn base_vault_balance(&self) -> U256 {
+        self.vault_balance(self.base_token())
+    }
+
+    /// `10^(decBase-6)` as U256; None for unsupported decimals.
+    fn base_decimal_scale(&self) -> Option<U256> {
+        let dec = self.base_decimals();
+        if dec < 6 {
+            return None;
+        }
+        Some(U256::from(10u8).pow(U256::from(dec - 6)))
+    }
+
+    /// Kipseli requires the lane timestamp to be exactly the target slot time.
+    pub fn lane_is_fresh_at(&self, now_secs: u64) -> bool {
+        let Some(slot) = self.lane_slot else {
+            return false;
+        };
+        let Some(lane_block) = self.lane_block else {
+            return false;
+        };
+        let Some(target) = self.quote_target_block() else {
+            return false;
+        };
+        if lane_block != target {
+            return false;
+        }
+        let target_time = kipseli_block_time(slot);
+        if self.lane_update_ts != target_time {
+            return false;
+        }
+        // No tolerance: a state update is only usable for its exact second.
+        if now_secs > target_time {
+            return false;
+        }
+        self.price_q25 != U256::ZERO && self.spread < 0x4000
+    }
+
+    pub fn lane_is_fresh(&self) -> bool {
+        self.lane_is_fresh_at(unix_now())
+    }
+
+    pub fn is_active_at(&self, now_secs: u64) -> bool {
+        self.lane_is_fresh_at(now_secs)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.is_active_at(unix_now())
+    }
+
+    /// Pure (ungated) stage-1 output for this pool. Returned in tokenOut units.
+    fn stage1_out(&self, token_in: Address, amount_in: U256) -> Option<U256> {
+        if amount_in.is_zero() || self.price_q25.is_zero() {
+            return None;
+        }
+        let base = self.base_token();
+        let q = self.price_q25;
+        let fee_scale = U256::from(100_000u32);
+        let pow25 = U256::from(1u8) << 25usize;
+
+        let (raw0, discount) = if token_in == base {
+            let scale = self.base_decimal_scale()?;
+            let raw0 = amount_in
+                .checked_mul(q)?
+                .checked_div(pow25.checked_mul(scale)?)?;
+            let k =
+                math::tier_discount(amount_in, &self.tier_sell_amounts, &self.tier_sell_params)?;
+            (raw0, k)
+        } else if token_in == KIPSELI_USDC {
+            let scale = self.base_decimal_scale()?;
+            let raw0 = amount_in
+                .checked_mul(pow25)?
+                .checked_mul(scale)?
+                .checked_div(q)?;
+            let k = math::tier_discount(amount_in, &self.tier_buy_amounts, &self.tier_buy_params)?;
+            (raw0, k.checked_add(U256::from(self.spread))?)
+        } else {
+            return None;
+        };
+        if discount >= fee_scale {
+            return Some(U256::ZERO);
+        }
+        raw0.checked_mul(fee_scale.checked_sub(discount)?)?
+            .checked_div(fee_scale)
+    }
+
+    /// Pure exact-in math using the current lane and vault balances. No
+    /// freshness gate and no vault-balance min cap unless noted: callers use
+    /// `quote_exact_in` for the full on-chain quote shape.
+    pub fn quote_exact_in_pre_cap(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Option<U256> {
+        if !self.is_token(token_in) || !self.is_token(token_out) || token_in == token_out {
+            return None;
+        }
+        let base = self.base_token();
+        if base == Address::ZERO {
+            return None;
+        }
+        let amount_in_is_base = token_in == base;
+        if amount_in_is_base != (token_out == KIPSELI_USDC) {
+            return None;
+        }
+        let stage1 = self.stage1_out(token_in, amount_in)?;
+        math::adjust_to_balance(
+            stage1,
+            amount_in,
+            self.base_vault_balance(),
+            amount_in_is_base,
+            self.slippage_a,
+            self.slippage_b,
+            self.target_balance,
+            self.cap_balance,
+            self.curve_resolution,
+            self.bad_penalty_in_1m,
+        )
+    }
+
+    /// On-chain wrapper `quote` shape: engine stage-1, adjuster, vault balance
+    /// min. Returns Some(0) when the venue returns zero (e.g. cap gate).
+    pub fn quote_exact_in(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Option<U256> {
+        let adjusted = self.quote_exact_in_pre_cap(token_in, token_out, amount_in)?;
+        let cap = self.vault_balance(token_out);
+        Some(adjusted.min(cap))
+    }
+
+    /// Minimum exact-in whose wrapper `quote` reaches `amount_out`.
+    ///
+    /// Kipseli exposes no exact-out entrypoint; this is the same definition as
+    /// a minimal monotone inverse and keeps the discrete tier/adjuster/cap
+    /// semantics of `quote_exact_in`.
+    pub fn quote_exact_out(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: U256,
+    ) -> Option<U256> {
+        if amount_out.is_zero() {
+            return Some(U256::ZERO);
+        }
+        if !self.is_token(token_in) || !self.is_token(token_out) || token_in == token_out {
+            return None;
+        }
+        if amount_out > self.vault_balance(token_out) {
+            return None;
+        }
+        let base = self.base_token();
+        let is_sell = token_in == base;
+        if is_sell != (token_out == KIPSELI_USDC) {
+            return None;
+        }
+
+        let mut hi = if is_sell {
+            // adjustToBalance returns 0 when balance + amount >= caps.
+            let balance = self.base_vault_balance();
+            if balance >= self.cap_balance {
+                return None;
+            }
+            self.cap_balance
+                .checked_sub(balance)?
+                .checked_sub(U256::from(1u8))?
+        } else {
+            // Buy has no explicit amount cap. Double until quote reaches the
+            // target; if it never does before overflow there is no such input.
+            let mut hi = U256::from(1u8);
+            loop {
+                if self.quote_exact_in(token_in, token_out, hi)? >= amount_out {
+                    break hi;
+                }
+                let next = hi.checked_mul(U256::from(2u8))?;
+                if next == hi {
+                    return None;
+                }
+                hi = next;
+            }
+        };
+        if self.quote_exact_in(token_in, token_out, hi)? < amount_out {
+            return None;
+        }
+        let mut lo = U256::from(1u8);
+        while lo < hi {
+            let mid = (lo + hi) / U256::from(2u8);
+            match self.quote_exact_in(token_in, token_out, mid) {
+                Some(out) if out >= amount_out => hi = mid,
+                _ => lo = mid + U256::from(1u8),
+            }
+        }
+        Some(lo)
+    }
+
+    /// f64 human price: `P = q/2^25` USDC per base token.
+    pub fn calculate_price_at(
+        &self,
+        base_token: Address,
+        quote_token: Address,
+        now_secs: u64,
+    ) -> Result<f64, AMMError> {
+        if !self.is_token(base_token) || !self.is_token(quote_token) {
+            return Err(AMMError::TokenNotFound(base_token));
+        }
+        if base_token == quote_token {
+            return Ok(1.0);
+        }
+        if !self.is_active_at(now_secs) {
+            return Err(AMMError::Msg("kipseli: stale lane".to_string()));
+        }
+        let p = self.price_q25.to::<u64>() as f64 / (1u64 << 25) as f64;
+        if !p.is_finite() || p <= 0.0 {
+            return Ok(0.0);
+        }
+        let out = if base_token == self.base_token() {
+            p
+        } else if base_token == KIPSELI_USDC {
+            1.0 / p
+        } else {
+            return Ok(0.0);
+        };
+        Ok(if out.is_finite() { out } else { 0.0 })
+    }
+
+    /// Update the shared-vault balance cache from a `Swapped` log. The event
+    /// is emitted by the wrapper, and the resolver routes it to the pair pool.
+    fn apply_swapped_log(&mut self, log: &Log) {
+        let topics = log.topics();
+        if topics.len() < 4 {
+            return;
+        }
+        let data = log.data().data.as_ref();
+        if data.len() < 64 {
+            return;
+        }
+        let token_in = Address::from_word(topics[2]);
+        let token_out = Address::from_word(topics[3]);
+        if token_in == token_out {
+            return;
+        }
+        let amount_in = U256::from_be_slice(&data[..32]);
+        let amount_out = U256::from_be_slice(&data[32..64]);
+        if token_in == self.token0 {
+            self.vault_balance0 = self.vault_balance0.saturating_add(amount_in);
+        } else if token_in == self.token1 {
+            self.vault_balance1 = self.vault_balance1.saturating_add(amount_in);
+        }
+        if token_out == self.token0 {
+            self.vault_balance0 = self.vault_balance0.saturating_sub(amount_out);
+        } else if token_out == self.token1 {
+            self.vault_balance1 = self.vault_balance1.saturating_sub(amount_out);
+        }
+    }
+}
+
+impl Default for KipseliPropPool {
+    fn default() -> Self {
+        Self::new(KIPSELI_VENUE_ADDRESS, Address::ZERO, Address::ZERO)
+    }
+}
+
+impl AutomatedMarketMaker for KipseliPropPool {
+    fn address(&self) -> Address {
+        self.virtual_address
+    }
+
+    fn supported_chains(&self) -> Option<Vec<u64>> {
+        Some(vec![KIPSELI_CHAIN_ID])
+    }
+
+    fn last_synced_block(&self) -> u64 {
+        self.last_synced_block
+    }
+
+    fn set_last_synced_block(&mut self, block_number: u64) {
+        self.last_synced_block = self.last_synced_block.max(block_number);
+    }
+
+    fn sync_events(&self) -> Vec<B256> {
+        vec![KIPSELI_SWAPPED_EVENT]
+    }
+
+    fn sync(&mut self, log: &Log) -> Result<SyncAction, AMMError> {
+        if log.address() != self.venue {
+            return Ok(SyncAction::None);
+        }
+        if log.topics().first() == Some(&KIPSELI_SWAPPED_EVENT) {
+            self.apply_swapped_log(log);
+        }
+        Ok(SyncAction::None)
+    }
+
+    fn tokens(&self) -> Vec<Address> {
+        vec![self.token0, self.token1]
+    }
+
+    fn decimals(&self, token: Address) -> u8 {
+        self.token_decimals(token)
+    }
+
+    fn calculate_price(&self, base_token: Address, quote_token: Address) -> Result<f64, AMMError> {
+        self.calculate_price_at(base_token, quote_token, unix_now())
+    }
+
+    fn spot_price(&self, base_token: Address, quote_token: Address) -> Result<f64, AMMError> {
+        self.calculate_price(base_token, quote_token)
+    }
+
+    fn has_sufficient_liquidity(&self) -> bool {
+        self.is_active()
+            && self.price_q25 != U256::ZERO
+            && self.vault_balance0 != U256::ZERO
+            && self.vault_balance1 != U256::ZERO
+    }
+
+    fn simulate_swap(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Result<U256, AMMError> {
+        if !self.lane_is_fresh() {
+            return Err(AMMError::Msg("kipseli: stale lane".to_string()));
+        }
+        self.quote_exact_in(token_in, token_out, amount_in)
+            .ok_or_else(|| AMMError::Msg("kipseli: no quote for pair".to_string()))
+    }
+
+    fn simulate_swap_mut(
+        &mut self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Result<U256, AMMError> {
+        let out = self.simulate_swap(token_in, token_out, amount_in)?;
+        if out.is_zero() {
+            return Ok(out);
+        }
+        if token_in == self.token0 {
+            self.vault_balance0 = self.vault_balance0.saturating_add(amount_in);
+        } else if token_in == self.token1 {
+            self.vault_balance1 = self.vault_balance1.saturating_add(amount_in);
+        }
+        if token_out == self.token0 {
+            self.vault_balance0 = self.vault_balance0.saturating_sub(out);
+        } else if token_out == self.token1 {
+            self.vault_balance1 = self.vault_balance1.saturating_sub(out);
+        }
+        Ok(out)
+    }
+
+    fn simulate_swap_exact_out(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: U256,
+    ) -> Result<U256, AMMError> {
+        if !self.lane_is_fresh() {
+            return Err(AMMError::Msg("kipseli: stale lane".to_string()));
+        }
+        self.quote_exact_out(token_in, token_out, amount_out)
+            .ok_or_else(|| AMMError::Msg("kipseli: no quote for exact out".to_string()))
+    }
+
+    async fn init<N, P>(self, block_number: BlockId, provider: P) -> Result<Self, AMMError>
+    where
+        N: Network,
+        P: Provider<N> + Clone,
+    {
+        let mut amms = batch::init_batch::<N, P>(
+            vec![crate::amms::amm::AMM::KipseliPropPool(self)],
+            block_number,
+            provider,
+        )
+        .await?;
+        match amms.pop() {
+            Some(crate::amms::amm::AMM::KipseliPropPool(p)) => Ok(p),
+            _ => Err(AMMError::Msg("kipseli: init produced no pool".to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{address, LogData};
+    use std::str::FromStr;
+
+    const WETH: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+    const USDC: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+
+    fn fixture() -> KipseliPropPool {
+        let mut p = KipseliPropPool::new(KIPSELI_VENUE_ADDRESS, WETH, USDC);
+        // token0 is sorted by address: USDC (0xA0b...) < WETH (0xC02...).
+        p.decimals0 = 6;
+        p.decimals1 = 18;
+        p.chunk_index = 0;
+        p.price_q25 = U256::from_str("0x0c34e6b640").unwrap();
+        p.spread = 7;
+        p.lane_update_ts = 1_798_114_115;
+        p.lane_slot = Some(15_940_841);
+        p.lane_block = Some(26_700_137);
+        p.target_block.store(26_700_137, Ordering::Relaxed);
+        p.vault_balance0 = U256::from(763_376_571_841u64);
+        p.vault_balance1 = U256::from_str("98815459451909087832").unwrap();
+        p.tier_buy_amounts = [
+            20_000_000_000u64,
+            200_000_000_000,
+            400_000_000_000,
+            600_000_000_000,
+            1_000_000_000_000,
+        ]
+        .map(U256::from);
+        p.tier_buy_params = [1u64, 2, 9, 17, 30].map(U256::from);
+        p.tier_sell_amounts = [
+            U256::from_str("9708737864077669902").unwrap(),
+            U256::from_str("97087378640776699029").unwrap(),
+            U256::from_str("194174757281553398058").unwrap(),
+            U256::from_str("291262135922330097087").unwrap(),
+            U256::from_str("485436893203883495145").unwrap(),
+        ];
+        p.tier_sell_params = [1u64, 2, 9, 17, 30].map(U256::from);
+        p.slippage_a = U256::from(15u128) * U256::from(10u128).pow(U256::from(17u8));
+        p.target_balance = U256::from(120u128) * U256::from(10u128).pow(U256::from(18u8));
+        p.cap_balance = U256::from(250u128) * U256::from(10u128).pow(U256::from(18u8));
+        p
+    }
+
+    #[test]
+    fn fresh_requires_exact_slot_timestamp_and_target_block() {
+        let mut p = fixture();
+        assert!(p.lane_is_fresh_at(p.lane_update_ts));
+        let mut q = p.clone();
+        q.lane_update_ts += 1;
+        assert!(!q.lane_is_fresh_at(p.lane_update_ts));
+        let mut q = p.clone();
+        q.lane_block = Some(26_700_138);
+        assert!(!q.lane_is_fresh_at(p.lane_update_ts));
+        p.lane_slot = None;
+        assert!(!p.lane_is_fresh_at(p.lane_update_ts));
+    }
+
+    #[test]
+    fn zero_output_is_returned_when_no_lane() {
+        let p = KipseliPropPool::new(KIPSELI_VENUE_ADDRESS, WETH, USDC);
+        assert!(p.quote_exact_in(WETH, USDC, U256::from(1u64)).is_none());
+        assert!(p.simulate_swap(WETH, USDC, U256::from(1u64)).is_err());
+    }
+
+    #[test]
+    fn quote_matches_snapshot_wrapper_quotes() {
+        let p = fixture();
+        // Pairs captured from block 26700137 (WETH/USDC chunk 0, q=0x0c34e6b640).
+        for (token_in, token_out, amount, expected) in [
+            (WETH, USDC, 10u128.pow(17), "156249187"),
+            (WETH, USDC, 10u128.pow(18), "1562491007"),
+            (WETH, USDC, 10u128.pow(19), "15624040943"),
+            (WETH, USDC, 10u128.pow(20), "156210281279"),
+            (USDC, WETH, 1_000_000_000u128, "639937583209104053"),
+            (USDC, WETH, 10_000_000_000u128, "6399197153774218958"),
+            (USDC, WETH, 100_000_000_000u128, "63981784363025622481"),
+            (USDC, WETH, 500_000_000_000u128, "98815459451909087832"),
+        ] {
+            assert_eq!(
+                p.quote_exact_in(token_in, token_out, U256::from(amount)),
+                Some(U256::from_str(expected).unwrap()),
+                "amount={amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_out_is_minimal_inverse_of_exact_in() {
+        let p = fixture();
+        for target in [100_000u64, 1_000_000, 50_000_000].map(U256::from) {
+            let amount_in = p.quote_exact_out(USDC, WETH, target).unwrap();
+            assert!(p.quote_exact_in(USDC, WETH, amount_in).unwrap() >= target);
+            if amount_in > U256::from(1u8) {
+                assert!(
+                    p.quote_exact_in(USDC, WETH, amount_in - U256::from(1u8))
+                        .unwrap()
+                        < target
+                );
+            }
+        }
+        let amount_in = p
+            .quote_exact_out(WETH, USDC, U256::from(100_000_000u64))
+            .unwrap();
+        assert!(p.quote_exact_in(WETH, USDC, amount_in).unwrap() >= U256::from(100_000_000u64));
+        assert!(
+            p.quote_exact_in(WETH, USDC, amount_in - U256::from(1u8))
+                .unwrap()
+                < U256::from(100_000_000u64)
+        );
+    }
+
+    fn address_topic(a: Address) -> B256 {
+        let mut b = [0u8; 32];
+        b[12..].copy_from_slice(a.as_slice());
+        B256::from(b)
+    }
+
+    #[test]
+    fn swapped_updates_vault_balances() {
+        let mut p = fixture();
+        let before0 = p.vault_balance0;
+        let before1 = p.vault_balance1;
+        let topics = vec![
+            KIPSELI_SWAPPED_EVENT,
+            address_topic(Address::from([1u8; 20])),
+            address_topic(WETH),
+            address_topic(USDC),
+        ];
+        let mut data = Vec::new();
+        data.extend_from_slice(&U256::from(10u8).to_be_bytes::<32>());
+        data.extend_from_slice(&U256::from(20u8).to_be_bytes::<32>());
+        data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: KIPSELI_VENUE_ADDRESS,
+                data: LogData::new_unchecked(topics, data.into()),
+            },
+            block_number: Some(26_700_137),
+            ..Default::default()
+        };
+        p.sync(&log).unwrap();
+        // token0=USDC, token1=WETH. tokenIn WETH adds to token1; tokenOut USDC
+        // subtracts from token0.
+        assert_eq!(p.vault_balance0, before0 - U256::from(20u8));
+        assert_eq!(p.vault_balance1, before1 + U256::from(10u8));
+    }
+}

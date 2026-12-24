@@ -2006,6 +2006,12 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.venue);
                     }
                 }
+                AMM::KipseliPropPool(p) => {
+                    // Swapped is emitted by KipseliPropAMMWrapper, not the virtual key.
+                    if has_events {
+                        topic_addresses.insert(p.venue);
+                    }
+                }
                 _ => {
                     if has_events {
                         topic_addresses.insert(amm.address());
@@ -3019,6 +3025,9 @@ impl StateSpace {
         if let AMM::TempestPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::KipseliPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
         self.state.insert(amm.address(), Arc::new(amm));
         if is_curve_legacy {
@@ -3036,6 +3045,9 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::TempestPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
+            if let AMM::KipseliPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
         }
@@ -3257,6 +3269,37 @@ impl StateSpace {
             })
             .collect();
         (!targets.is_empty()).then_some(targets)
+    }
+
+    /// Kipseli wrapper emits `Swapped` for every USDC pair, while all pools
+    /// share one vault. Route it to all Kipseli pools of that venue: each pool
+    /// updates whichever of its two token balances the event touches (USDC is
+    /// common, so a WETH/USDC swap must also refresh USDT/USDC's USDC cache).
+    fn resolve_kipseli_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::kipseli_prop::KIPSELI_SWAPPED_EVENT;
+
+        if topics.first() != Some(&KIPSELI_SWAPPED_EVENT) || topics.len() < 4 {
+            return None;
+        }
+        let has_venue = self.state.iter().any(|(_, amm)| {
+            matches!(amm.as_ref(), AMM::KipseliPropPool(pool) if pool.venue == log_address)
+        });
+        if !has_venue {
+            return None;
+        }
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::KipseliPropPool(pool) if pool.venue == log_address => Some(*pool_address),
+                _ => None,
+            })
+            .collect();
+        Some(targets)
     }
 
     /// Resolve MetaDEX03 Basic events emitted by non-pool contracts.
@@ -3584,6 +3627,10 @@ impl StateSpace {
                 self.resolve_tempest_targets(address, log.topics())
             {
                 target_addresses.extend(tempest_targets);
+            } else if let Some(kipseli_targets) =
+                self.resolve_kipseli_targets(address, log.topics())
+            {
+                target_addresses.extend(kipseli_targets);
             } else if let Some(metadex_basic_targets) =
                 self.resolve_metadex_basic_targets(address, log.topics())
             {
