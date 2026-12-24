@@ -504,7 +504,7 @@ impl Default for TitanPammStreamConfig {
             rpc_url: DEFAULT_OVERRIDES_RPC_URL.to_string(),
             idle_timeout: TITAN_STREAM_IDLE_TIMEOUT,
             reconnect_delay: TITAN_STREAM_RECONNECT_DELAY,
-            reconcile_interval: Duration::from_secs(30),
+            reconcile_interval: Duration::from_secs(300),
         }
     }
 }

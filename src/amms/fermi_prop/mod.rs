@@ -1,6 +1,6 @@
 //! # Fermi propAMM（Ethereum 主网）
 //!
-//! 架构、数据流、同步与模拟逻辑详见 `docs/fermi_prop_internal.md`（长期维护必读）。
+//! 架构、数据流、同步与模拟逻辑详见 `docs/fermi_prop/internal.md`（长期维护必读）。
 //!
 //! Fermi 是 Ethereum 主网 PropAMM 中交易量最大的 venue：链下做市引擎经 Titan
 //! 私有流高频更新 registry lane 报价（链上看不到），链上只保留"有吃单时才落块"
@@ -293,7 +293,7 @@ impl FermiPropPool {
 
     /// 应用 vault 余额 override（防御性；M4 实测 Titan 快照不含 ERC20 余额，
     /// `stateOverride.balance` 为原生 ETH 余额。权威 ERC20 账本 = init balanceOf
-    /// + 链上事件对账 + reconcile `eth_getStorageAt` 校准，见 `docs/fermi_prop_internal.md` §6.4）。
+    /// + 链上事件对账 + reconcile `eth_getStorageAt` 校准，见 `docs/fermi_prop/internal.md` §6.4）。
     pub fn apply_vault_balances(&mut self, balances: &HashMap<Address, U256>) {
         for (token, balance) in balances {
             if self.is_token(*token) || balance.is_zero() {

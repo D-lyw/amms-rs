@@ -4,7 +4,7 @@
 //! StateSpace 中的 Fermi pools，并触发下游变化检测；同时周期性用链上
 //! `eth_getStorageAt` 校准 registry lane（断流/漏消息兜底）。
 //!
-//! 语义（详见 `docs/fermi_prop_internal.md` §6.4）：
+//! 语义（详见 `docs/fermi_prop/internal.md` §6.4）：
 //! - lane 报价：以 Titan v2 流为准（链上 latest 过时），slot 单调守卫在上游，
 //!   per-pair `pairSequences` + `update_block` 守卫在应用层兜底；
 //! - vault ERC20 余额：不来自 Titan 流（快照 balance 为原生 ETH），
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use alloy::eips::BlockId;
 use alloy::network::Network;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use futures::StreamExt;
 use tokio::sync::RwLock;
@@ -24,8 +24,11 @@ use tracing::{debug, info, warn};
 
 use crate::amms::amm::AMM;
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
-use crate::amms::fermi_prop::{
-    fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane,
+use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
+use crate::amms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
+use crate::amms::stelaxis_prop::types::{
+    decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisVenue, STELAXIS_BEACON_GENESIS_TS,
+    STELAXIS_SECS_PER_SLOT,
 };
 
 use super::hooks::HookRegistry;
@@ -35,22 +38,33 @@ use super::titan_stream::{
 };
 use super::StateSpace;
 
+/// Stelaxis 链上兜底独立于 Fermi 的 30s reconcile：其报价状态以 Titan
+/// 流为主，缺失时 freshness gate 已拒绝旧 quote；链上 lane 通常也是旧块
+/// 状态，只能做一致性兜底（不能恢复下一块）。且 5 条 lane 的 paused/cap/
+/// 2×slot 读取代价不低，因此改为 5 分钟一次（与常见非事件同步同量级）。
+const STELAXIS_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+
 /// 该 AMM 变体是否需要 Titan 实时流（链上看不到的高频报价）。
 ///
 /// 目前：Fermi（Ethereum 主网 PropAMM）。未来接入 Kipseli/bopAMM 等
 /// Titan PropAMM venue 时在此扩展。
 pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
-    matches!(amm, AMM::FermiPropPool(_))
+    matches!(
+        amm,
+        AMM::FermiPropPool(_) | AMM::StelaxisPropPool(_)
+    )
 }
 
-/// 收集 StateSpace 中全部 Fermi pool 的 virtual_address。
-async fn fermi_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
+/// 收集 StateSpace 中全部需要 Titan 流的 pool 地址（Fermi + Stelaxis）。
+async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
     let guard = state.read().await;
     guard
         .state
         .iter()
         .filter_map(|(addr, amm)| match amm.as_ref() {
-            AMM::FermiPropPool(_) => Some(*addr),
+            AMM::FermiPropPool(_) | AMM::StelaxisPropPool(_) => {
+                Some(*addr)
+            }
             _ => None,
         })
         .collect()
@@ -61,7 +75,7 @@ async fn apply_snapshot_to_state(
     state: &Arc<RwLock<StateSpace>>,
     snapshot: &Arc<TitanOverridesSnapshot>,
 ) -> Vec<Address> {
-    let addresses = fermi_pool_addresses(state).await;
+    let addresses = titan_pool_addresses(state).await;
     if addresses.is_empty() {
         return Vec::new();
     }
@@ -71,18 +85,33 @@ async fn apply_snapshot_to_state(
     let mut sequence_drops = 0usize;
     let mut stale_rejected = 0usize;
     let mut fermi_venues = 0usize;
+    let mut stelaxis_lanes = 0usize;
+    let mut stelaxis_sequence_drops = 0usize;
+    let mut stelaxis_stale_rejected = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
-            let Some(AMM::FermiPropPool(pool)) = guard.get_mut_cow(&addr) else {
+            let Some(amm) = guard.get_mut_cow(&addr) else {
                 continue;
             };
-            let outcome = apply_titan_snapshot(pool, snapshot);
-            lanes += outcome.lanes_applied;
-            sequence_drops += outcome.sequence_drops;
-            stale_rejected += outcome.stale_rejected;
-            fermi_venues += outcome.fermi_venue_updates;
-            affected.extend(outcome.affected_pools);
+            match amm {
+                AMM::FermiPropPool(pool) => {
+                    let outcome = apply_titan_snapshot(pool, snapshot);
+                    lanes += outcome.lanes_applied;
+                    sequence_drops += outcome.sequence_drops;
+                    stale_rejected += outcome.stale_rejected;
+                    fermi_venues += outcome.fermi_venue_updates;
+                    affected.extend(outcome.affected_pools);
+                }
+                AMM::StelaxisPropPool(pool) => {
+                    let outcome = apply_stelaxis_titan_snapshot(pool, snapshot);
+                    stelaxis_lanes += outcome.lanes_applied;
+                    stelaxis_sequence_drops += outcome.sequence_drops;
+                    stelaxis_stale_rejected += outcome.stale_rejected;
+                    affected.extend(outcome.affected_pools);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -94,8 +123,11 @@ async fn apply_snapshot_to_state(
             fermi_venues,
             sequence_drops,
             stale_rejected,
+            stelaxis_lanes,
+            stelaxis_sequence_drops,
+            stelaxis_stale_rejected,
             affected = affected.len(),
-            "titan overrides applied to fermi pools"
+            "titan overrides applied to propamm pools"
         );
     }
     affected
@@ -114,12 +146,7 @@ where
             .state
             .iter()
             .filter_map(|(addr, amm)| match amm.as_ref() {
-                AMM::FermiPropPool(p) => Some((
-                    *addr,
-                    p.oracle_address,
-                    p.token_a,
-                    p.token_b,
-                )),
+                AMM::FermiPropPool(p) => Some((*addr, p.oracle_address, p.token_a, p.token_b)),
                 _ => None,
             })
             .collect()
@@ -184,6 +211,158 @@ where
     }
 }
 
+fn stelaxis_slot_from_timestamp(ts: u64) -> Option<u64> {
+    if ts < STELAXIS_BEACON_GENESIS_TS {
+        return None;
+    }
+    let delta = ts - STELAXIS_BEACON_GENESIS_TS;
+    (delta % STELAXIS_SECS_PER_SLOT == 0).then_some(delta / STELAXIS_SECS_PER_SLOT)
+}
+
+/// Stelaxis 的兜底链上校准。
+///
+/// Titan 流是 Stelaxis 报价状态的唯一实时来源；registry `updateState` 没有
+/// 事件，venue 的 Swapped/pause 事件也不携带新 book。流断/漏消息时本地 quote
+/// 会被 freshness gate 拒绝，但不会被修复。这里周期性读 registry 的两 slot
+/// （以及 venue 的 paused / outflow cap），在链上状态比本地新（或同块字段
+/// 不同）时仅在短写锁内合并进 pool；**不整只覆盖**（pairSequences 也不动，
+/// 下一份 Titan 快照仍按 sequence 正常更新）。
+async fn reconcile_stelaxis_lanes<N, P>(state: &Arc<RwLock<StateSpace>>, provider: &P)
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let pools: Vec<(Address, Address, Address, Address, u16, Address, Address)> = {
+        let guard = state.read().await;
+        guard
+            .state
+            .iter()
+            .filter_map(|(addr, amm)| match amm.as_ref() {
+                AMM::StelaxisPropPool(p) => Some((
+                    *addr,
+                    p.venue,
+                    p.oracle,
+                    p.registry,
+                    p.lane_index,
+                    p.token0,
+                    p.token1,
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    if pools.is_empty() {
+        return;
+    }
+    let block_number = match provider.get_block_number().await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(target: "state_space::titan_consumer", error = %e, "stelaxis reconcile: get_block_number failed");
+            return;
+        }
+    };
+    let block_id = BlockId::from(block_number);
+
+    for (addr, venue_addr, oracle, registry, lane_index, token0, token1) in pools {
+        let base = stelaxis_lane_slot(oracle, lane_index as u64);
+        let slot1 = B256::from(U256::from_be_slice(base.as_slice()) + U256::from(1u8));
+        let word0 = match provider
+            .get_storage_at(registry, U256::from_be_bytes(base.0))
+            .block_id(block_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                warn!(target: "state_space::titan_consumer", pool = %addr, error = %e, "stelaxis reconcile: lane slot0 read failed");
+                continue;
+            }
+        };
+        let word1 = match provider
+            .get_storage_at(registry, U256::from_be_bytes(slot1.0))
+            .block_id(block_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                warn!(target: "state_space::titan_consumer", pool = %addr, error = %e, "stelaxis reconcile: lane slot1 read failed");
+                continue;
+            }
+        };
+        let Some(lane) = decode_stelaxis_lane(word0, word1) else {
+            continue;
+        };
+
+        // paused / outflow cap 不属于 lane，但 swap 执行同样依赖它们，一起刷新。
+        let venue = IStelaxisVenue::new(venue_addr, provider.clone());
+        let paused = match venue.paused().block(block_id).call().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(target: "state_space::titan_consumer", pool = %addr, error = %e, "stelaxis reconcile: paused() failed");
+                continue;
+            }
+        };
+        let mut caps = [U256::ZERO; 2];
+        let mut cap_ok = true;
+        for (i, token) in [token0, token1].into_iter().enumerate() {
+            match venue.outflow(token).block(block_id).call().await {
+                Ok(out) => caps[i] = out.cap,
+                Err(e) => {
+                    warn!(target: "state_space::titan_consumer", pool = %addr, error = %e, "stelaxis reconcile: outflow() failed");
+                    cap_ok = false;
+                    break;
+                }
+            }
+        }
+        if !cap_ok {
+            continue;
+        }
+
+        let slot = stelaxis_slot_from_timestamp(lane.update_timestamp);
+        let mut guard = state.write().await;
+        let Some(amm) = guard.get_mut_cow(&addr) else {
+            continue;
+        };
+        let AMM::StelaxisPropPool(pool) = amm else {
+            continue;
+        };
+        let local_block = pool.block_tag & 0xffff_ffff;
+        let chain_block = lane.block_tag & 0xffff_ffff;
+        let same_lane = pool.anchor == lane.anchor
+            && pool.block_tag == lane.block_tag
+            && pool.update_timestamp == lane.update_timestamp
+            && pool.sell_levels == lane.sell_levels
+            && pool.buy_levels == lane.buy_levels;
+        if chain_block > local_block
+            || (chain_block == local_block && (!same_lane || pool.quote_slot != slot))
+        {
+            let drift = chain_block == local_block && !same_lane;
+            pool.anchor = lane.anchor;
+            pool.block_tag = lane.block_tag;
+            pool.update_timestamp = lane.update_timestamp;
+            pool.sell_levels = lane.sell_levels;
+            pool.buy_levels = lane.buy_levels;
+            pool.quote_slot = slot;
+            if drift {
+                warn!(
+                    target: "state_space::titan_consumer",
+                    pool = %addr,
+                    block = chain_block,
+                    "stelaxis reconcile: same-block lane drifted from local; applied chain state"
+                );
+            }
+        }
+        if pool.paused != paused {
+            pool.paused = paused;
+            info!(target: "state_space::titan_consumer", pool = %addr, paused, "stelaxis reconcile: paused updated");
+        }
+        if pool.outflow_cap_token0 != caps[0] || pool.outflow_cap_token1 != caps[1] {
+            pool.outflow_cap_token0 = caps[0];
+            pool.outflow_cap_token1 = caps[1];
+            info!(target: "state_space::titan_consumer", pool = %addr, "stelaxis reconcile: outflow caps updated");
+        }
+    }
+}
+
 /// Titan pAMM 流消费者主循环（挂载于 `ensure_background_tasks`）。
 ///
 /// `tokio::select!` 双路：
@@ -209,6 +388,8 @@ pub async fn run_titan_pamm_stream_task<N, P>(
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 首个 tick 立即触发一次校准（冷启动对齐）。
     reconcile.tick().await;
+    let mut stelaxis_reconcile = tokio::time::interval(STELAXIS_RECONCILE_INTERVAL);
+    stelaxis_reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -231,6 +412,9 @@ pub async fn run_titan_pamm_stream_task<N, P>(
             }
             _ = reconcile.tick() => {
                 reconcile_lanes::<N, P>(&state, &provider).await;
+            }
+            _ = stelaxis_reconcile.tick() => {
+                reconcile_stelaxis_lanes::<N, P>(&state, &provider).await;
             }
         }
     }
@@ -278,7 +462,11 @@ mod tests {
         }))
     }
 
-    fn real_snapshot(price_e8: u64, update_block: u64, sequence: u64) -> Arc<TitanOverridesSnapshot> {
+    fn real_snapshot(
+        price_e8: u64,
+        update_block: u64,
+        sequence: u64,
+    ) -> Arc<TitanOverridesSnapshot> {
         let price_slot = crate::amms::fermi_prop::fermi_oracle_price_slot(weth(), usdc());
         let meta_slot = crate::amms::fermi_prop::fermi_oracle_meta_slot(weth(), usdc());
         let meta = (U256::from(5000u64) << U256::from(192)) | U256::from(update_block);

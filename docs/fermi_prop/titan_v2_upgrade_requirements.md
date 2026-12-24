@@ -209,7 +209,7 @@
 
 位置：`src/amms/fermi_prop/mod.rs` 测试夹具约第 983 行。
 
-当前夹具写死 `pair_params.a = 5e17`，但链上旧 engine 的 `getPairParams(WETH, USDC)` 实际为 `2e17`，`docs/fermi_prop_internal.md` 的 M4.6 也记录为 `2e17`；`types.rs` 注释仍写 `5e17`。这导致当前 `cargo test --lib fermi_prop::` 出现 4 个失败：
+当前夹具写死 `pair_params.a = 5e17`，但链上旧 engine 的 `getPairParams(WETH, USDC)` 实际为 `2e17`，`docs/fermi_prop/internal.md` 的 M4.6 也记录为 `2e17`；`types.rs` 注释仍写 `5e17`。这导致当前 `cargo test --lib fermi_prop::` 出现 4 个失败：
 
 - `engine_quote_forward_matches_chain`
 - `engine_quote_reverse_matches_chain`
@@ -297,7 +297,7 @@
 4. `init_batch` 修复；
 5. 测试夹具修正，4 个失败单测全部通过；
 6. 新部署 + v2 的主网 fork 对拍测试、实时 WS 长跑测试（至少提供手动运行命令）；
-7. 更新 `docs/fermi_prop_internal.md`，移除“旧部署 100% 对齐”的过期描述，记录当前部署地址、v2 流结构、槽位推导与新验收结果；
+7. 更新 `docs/fermi_prop/internal.md`，移除“旧部署 100% 对齐”的过期描述，记录当前部署地址、v2 流结构、槽位推导与新验收结果；
 8. 不修改 poolindex / aave-liquidation / 执行合约。
 
 ---
@@ -308,4 +308,4 @@
 - [Titan Takers / pAMM state stream v2](https://docs.titanbuilder.xyz/propamms/takers)
 - [LambdaClass propamm-router-contracts](https://github.com/lambdaclass/propamm-router-contracts)
 - LambdaClass changelog：2026-10-16 记录 Titan v2 pAMM feeds 默认切换与 v1 废弃
-- `amms-rs/docs/fermi_prop_internal.md`
+- `amms-rs/docs/fermi_prop/internal.md`

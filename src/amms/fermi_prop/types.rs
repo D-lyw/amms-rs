@@ -1,6 +1,6 @@
 //! Fermi propAMM 类型定义：部署地址、合约 ABI、PairParams/lane 结构、事件签名。
 //!
-//! 链上事实与数据结构说明见 `docs/fermi_prop_internal.md`（长期维护必读）。
+//! 链上事实与数据结构说明见 `docs/fermi_prop/internal.md`（长期维护必读）。
 
 use alloy::{
     primitives::{address, b256, keccak256, Address, B256, U256},

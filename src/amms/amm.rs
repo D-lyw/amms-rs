@@ -19,6 +19,7 @@ use crate::amms::pancake_v3::PancakeV3Pool;
 use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
 use crate::amms::sky::SkyConverter;
+use crate::amms::stelaxis_prop::StelaxisPropPool;
 use crate::amms::sushi_v2::SushiV2Pool;
 use crate::amms::uniswap_v4::UniswapV4Pool;
 
@@ -347,4 +348,5 @@ amm!(
     ElfomoFiPropPool,
     MetadexBasicPool,
     MetadexSlipstreamV3Pool,
+    StelaxisPropPool,
 );

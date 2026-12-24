@@ -22,6 +22,7 @@ use crate::amms::pancake_v3::PancakeV3Factory;
 use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
 use crate::amms::sky::SkyConverter;
+use crate::amms::stelaxis_prop::factory::StelaxisPropFactory;
 use crate::amms::sushi_v2::SushiV2Factory;
 use crate::amms::uniswap_v4::UniswapV4Factory;
 use crate::amms::{balancer_v2::BalancerV2Factory, balancer_v3::BalancerV3Factory};
@@ -172,6 +173,12 @@ impl Variant {
             Variant::FermiPropPool => {
                 FermiPropPool::init_batch::<N, _>(amms, to_block, provider).await
             }
+            Variant::StelaxisPropPool => {
+                crate::amms::stelaxis_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
             Variant::MetadexBasicPool => {
                 MetadexBasicPool::init_batch::<N, _>(amms, to_block, provider).await
             }
@@ -267,6 +274,12 @@ impl Variant {
             }
             Variant::FermiPropPool => {
                 FermiPropPool::init_batch::<N, _>(amms, to_block, provider).await
+            }
+            Variant::StelaxisPropPool => {
+                crate::amms::stelaxis_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
             }
             Variant::MetadexBasicPool => {
                 MetadexBasicPool::sync_all_pools::<N, _>(amms, to_block, provider).await
@@ -386,7 +399,8 @@ factory!(
     CaliberPropFactory,
     BinaryFiPropFactory,
     FermiPropFactory,
-    ElfomoFiPropFactory
+    ElfomoFiPropFactory,
+    StelaxisPropFactory
 );
 
 #[derive(Default)]

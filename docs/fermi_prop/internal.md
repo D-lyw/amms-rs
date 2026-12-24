@@ -892,7 +892,7 @@ src/amms/fermi_prop/
 ├── titan.rs                       # M4:快照应用器(venue 过滤 + 槽位查找 + lane 应用)
 ├── types.rs                       # ABI、lane/pair params 结构、槽位公式
 └── factory.rs                     # discover/getPairs/isActive + init_batch + 周期同步
-docs/fermi_prop_internal.md        # 本文档
+docs/fermi_prop/internal.md        # 本文档
 ```
 
 ## 9. 里程碑与开发节奏
