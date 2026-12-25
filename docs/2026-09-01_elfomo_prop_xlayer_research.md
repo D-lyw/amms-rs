@@ -10,6 +10,16 @@
 > 无法做到逐位一致，仅适合做市商路由场景。
 >
 > 调研日期：2026-09-01。验证锚点块：`0x423c2b8` = 69452472（XLayer）。
+>
+> **合约版本指纹（2026-12-25 补录）**：XLayer chain 196，以下 runtime codehash
+> 在锚点 block 69452472 与复核 block 79411118 一致：Router
+> `0x77e8a37f1ac5d18f18180099db4f625971512f38fdabe54eda56e70a9d05c802`
+> (4338B)；Factory impl
+> `0x1bbef0ded71f25302d1fe5d72ee17fb5498ccf6470e611286c4388ee7aee5b2f`
+> (5389B)；Vault clone
+> `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c`
+> (171B)。任一 hash 变化要重跑 Elfomo 对拍；完整索引见
+> [`propamm_versions.md`](propamm_versions.md) §2。
 
 ## 1. 合约架构与地址（XLayer，已链上实测）
 
