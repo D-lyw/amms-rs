@@ -15,8 +15,9 @@
 //!   必须走 [`GoliathVaultLedger`] 的 checkpoint + redo rebase，不能直接覆盖。
 //! - price/fee/expiry 用字段水位 `last_price_block` 保鲜；`last_synced_block`
 //!   只是块级水位，不能当价格新鲜度。
-//! - 周期 3s 的 `start_goliath_prop_sync_task` 负责轮询 slot0/vault slot1/
-//!   balances（RPC 在写锁外），维护周期 reinit 负责全量重锚。
+//! - `start_goliath_prop_sync_task` 的快 tick（默认 12s）只读 slot0（没有事件）；
+//!   每 5 轮（默认 60s）才全量读 vault slot1/balances 做 ledger rebase。余额主
+//!   通道是 `Swapped` 事件；RPC 在写锁外，维护周期 reinit 再做全量重锚。
 
 use alloy::{
     eips::BlockId,
@@ -224,19 +225,7 @@ impl GoliathPropPool {
         let apply_price =
             vault_changed || self.last_price_block == 0 || snap.block >= self.last_price_block;
         let new_cfg = if apply_price {
-            let cfg = goliath_engine_config(snap.price_engine_address).ok_or_else(|| {
-                AMMError::Msg(format!(
-                    "goliath: unknown price engine {} (update goliath_engine_config)",
-                    snap.price_engine_address
-                ))
-            })?;
-            if cfg.base_token != self.base_token || cfg.quote_token != self.quote_token {
-                return Err(AMMError::Msg(format!(
-                    "goliath: engine {} is not for configured base/quote {} / {}",
-                    snap.price_engine_address, self.base_token, self.quote_token
-                )));
-            }
-            Some(cfg)
+            Some(self.engine_config_checked(snap.price_engine_address)?)
         } else {
             None
         };
@@ -270,6 +259,55 @@ impl GoliathPropPool {
         self.pair_listed = true;
         self.last_synced_block = self.last_synced_block.max(snap.block);
         Ok(())
+    }
+
+    /// 校验 engine 的 base/quote 与当前池一致；未知 engine 拒绝（表需维护）。
+    fn engine_config_checked(
+        &self,
+        price_engine_address: Address,
+    ) -> Result<GoliathEngineConfig, AMMError> {
+        let cfg = goliath_engine_config(price_engine_address).ok_or_else(|| {
+            AMMError::Msg(format!(
+                "goliath: unknown price engine {} (update goliath_engine_config)",
+                price_engine_address
+            ))
+        })?;
+        if cfg.base_token != self.base_token || cfg.quote_token != self.quote_token {
+            return Err(AMMError::Msg(format!(
+                "goliath: engine {} is not for configured base/quote {} / {}",
+                price_engine_address, self.base_token, self.quote_token
+            )));
+        }
+        Ok(cfg)
+    }
+
+    /// 只合并 PriceEngine slot0 的快速路径（不动 vault / ledger）。
+    ///
+    /// `updatePrice` 没有事件；12s 的 slot0 轮询走这里，只读一个 storage word。
+    /// 余额由 `Swapped` 事件即时更新、由每 5 轮（默认 60s）的全量快照修正。
+    /// `price_engine_address` 必须仍是池记录的那个，block 不得早于字段水位；
+    /// 否则返回 `Ok(false)` 由调用方等下一轮。
+    pub fn apply_slot0(
+        &mut self,
+        block: u64,
+        price_engine_address: Address,
+        slot0: &GoliathSlot0,
+    ) -> Result<bool, AMMError> {
+        if price_engine_address != self.price_engine_address {
+            return Ok(false);
+        }
+        if self.last_price_block != 0 && block < self.last_price_block {
+            return Ok(false);
+        }
+        let cfg = self.engine_config_checked(price_engine_address)?;
+        self.price = slot0.price;
+        self.fee = slot0.fee;
+        self.expiry = slot0.expiry;
+        self.cap = cfg.cap;
+        self.price_min = cfg.price_min;
+        self.price_max = cfg.price_max;
+        self.last_price_block = block;
+        Ok(true)
     }
 
     /// 把一笔 `Swapped` 的库存净变化记入账本（已由解析层确认 token 方向）。
@@ -826,6 +864,36 @@ mod tests {
         assert_eq!(p.price, 1_505_660_020);
         assert_eq!(p.last_price_block, 26_693_493);
         assert_eq!(p.balance_ledger.anchor_block(), 26_693_493);
+    }
+
+    #[test]
+    fn slot0_fast_tick_updates_only_price_fields() {
+        let mut p = snapshot_pool();
+        let balances = p.balance_ledger.current_signed();
+        let last_synced = p.last_synced_block;
+        let slot0 = GoliathSlot0 {
+            price: 1_505_660_020,
+            fee: p.fee,
+            expiry: 1_798_033_777,
+        };
+        assert!(p
+            .apply_slot0(26_693_493, p.price_engine_address, &slot0)
+            .unwrap());
+        assert_eq!(p.price, 1_505_660_020);
+        assert_eq!(p.expiry, 1_798_033_777);
+        assert_eq!(p.last_price_block, 26_693_493);
+        // 快 tick 不动库存/ledger，也不推进 maintenance 用的块级水位。
+        assert_eq!(p.balance_ledger.current_signed(), balances);
+        assert_eq!(p.last_synced_block, last_synced);
+
+        // 旧块/非当前 engine 的快速结果不应用。
+        assert!(!p
+            .apply_slot0(26_693_492, p.price_engine_address, &slot0)
+            .unwrap());
+        assert!(!p
+            .apply_slot0(26_693_494, GOLIATH_ENGINE_WETH_USDT, &slot0)
+            .unwrap());
+        assert_eq!(p.price, 1_505_660_020);
     }
 
     #[test]

@@ -176,31 +176,61 @@ tokenIn=quote,tokenOut=base -> d_quote=+amountIn, d_base=-amountOut
   `build_query_chunks` 必须把 `p.goliath_address` 加入 topic address 集合，
   否则 `Swapped` 根本不会被拉取。
 
-## 8. 零事件价格同步与 StateSpace 接线
+## 8. 数据来源 / 更新频率与 StateSpace 接线
 
-`updatePrice` / `addPair` / `setPriceEngine` 没有事件，因此除了 `Swapped` 的
-库存事件，需要周期性 RPC：
+先把"有没有事件"和"多久读一次"分开，不能把四类字段混成一句"周期同步"：
+
+| 数据 | 有事件吗 | 主通道 | 频率 / 说明 |
+|---|---|---|---|
+| `price/fee/expiry`（PriceEngine slot0） | **没有**（`updatePrice` 不发 event） | 快 tick 读 engine slot0（1 个 storage word） | 默认 **12s**（≈一个 Ethereum slot）；slot0 是持久槽，过期不会擦除，不需要 sub-block 高频 |
+| vault base/quote 余额 | **有**（router `Swapped`） | `Swapped` → `GoliathVaultLedger` 即时更新 | 事件到达即更新；慢 tick 的 `balanceOf` 只做绝对值修正 |
+| `vault.slot1`（priceEngine 地址） | 没有（owner `setPriceEngine`） | 慢 tick 读 slot1 | 每 5 个快 tick，默认 **60s** |
+| `getVault` / pair 列表 | 没有（`addPair`/删除） | 慢 tick 读 `getVault` | 默认 **60s**；`getVault==0` 标 `pair_listed=false` |
+| `cap` / `price_min` / `price_max` | —（编译期常量） | 初始化查 `goliath_engine_config` | 不轮询；新部署需更新表 |
+| base/quote decimals | —（静态） | `decimals()` 仅 init | 不轮询 |
+
+> **为什么价格还要轮询**：`updatePrice` 没有任何 event，链上只有 slot0 一个
+> 可读来源；当前库也没有 Goliath 专用的 raw-tx matcher 去解 Updater 的
+> `updatePrice` calldata。所以 slot0 只能 RPC 读。余额不需要照此频率读：
+> `Swapped` 已经覆盖成交导致的库存变化。
+>
+> **为什么默认是 12s 而不是 3s**：模块以"最后一次 slot0"作为做市商指示报价，
+> 不拿 `expiry` 做硬 gate；slot0 的值会一直保留到下一次 `updatePrice`，所以
+> 慢一拍只是"最后快照"更新的墙钟延迟，不影响本地公式正确性。12s ≈ 一个块，
+> 足够在一到两个块内跟上最后快照；3s 只是更低的影子价延迟，却会让 RPC 读
+> 次数 ×4。需要更低延迟的调用方可以显式 `with_goliath_sync_interval(3s)`。
+> 这一层不是"块内 valid"的替代品：要抓同块 `expiry > ts` 的真实可成交窗口，
+> 需要 pending/raw-tx 通道，普通轮询不可能追到 `expiry = ts+1` 的块内窗口。
+
+接线：
 
 - `StateSpaceBuilder` 新增 `goliath_sync_interval: Option<Duration>` 与
-  `with_goliath_sync_interval`；默认（发现到 Goliath 池时）用
-  `DEFAULT_GOLIATH_SYNC_INTERVAL = 3s`。显式设置优先。
-- `sync_services::start_goliath_prop_sync_task` 每轮：
-  1. 读锁只取池的定位/水位元数据（不克隆 RPC 结果）；
-  2. **无锁** `fetch_snapshot_at`（getVault → slot1 → slot0 → balances），
-     用 `BlockId::Number(当前 head)` 明确锚定；
-  3. 短写锁内对 **current existing** 调 `apply_snapshot`（不是整只覆盖）：
-     - price/fee/expiry 只在 `snap.block >= last_price_block` 时写回；
-     - balances 走 `ledger.rebase`（保留 > snap_block 的事件条目）；
-     - engine 变化时重查 `goliath_engine_config`，vault 变化时重置 ledger 锚；
-     - `last_synced_block` 取 max；
-     - `getVault==0` 时 `pair_listed=false`。
+  `with_goliath_sync_interval`；发现到 Goliath 池时默认
+  `DEFAULT_GOLIATH_SYNC_INTERVAL = 12s`，显式设置优先。
+- `sync_services::start_goliath_prop_sync_task` 每轮先取一个 `BlockId::Number(head)`：
+  - **快 tick（默认 12s）**：并发 `fetch_slot0_at`（只读每个池的 engine slot0），
+    短写锁内对 current existing 调 `apply_slot0`（只按 `last_price_block` 字段
+    水位更新 price/fee/expiry，**不动 ledger**；engine 被线程外改成别的地址时
+    返回 `Ok(false)` 等下一轮，不抢写）；
+  - **慢 tick（每 5 个快 tick，默认 60s）**：并发 `fetch_snapshot_at`
+    （getVault → vault.slot1 → engine.slot0 → base/quote `balanceOf`），走
+    `apply_snapshot` 的完整 merge：
+    - price/fee/expiry 只在 `snap.block >= last_price_block` 时写回；
+    - balances 走 `ledger.rebase`（保留 > snap_block 的事件条目）；
+    - engine 变化时重查 `goliath_engine_config`，vault 变化时重置 ledger 锚；
+    - `last_synced_block` 取 max；`getVault==0` 时 `pair_listed=false`。
+  - 快 tick **不**推进 `last_synced_block`（否则维护 coverage 的最旧优先会被
+    price-only 读顶新，balances/engine 的周期全量重锚会饿死）；余额主通道始终是
+    事件，慢 tick 只是纠正直接转账/漏事件。
+- 读锁只 clone 定位元数据（不把克隆写回）；所有 RPC 在写锁外，短写锁内只做
+  current existing 的字段/ledger merge（规则 3/5）。一次快 tick 失败不会标
+  unlisted（只有慢 tick 的明确 `getVault==0` 才标），下轮继续重试。
 - `StateSpace::insert_amm` 把 `goliath_address` 注册进 query chunk；resolver
-  在 `sync` 分发链的 Stelaxis 分支附近（必须早于 generic topics[1] 解析）。
+  在 `sync` 分发链的 Stelaxis/Tempest/Kipseli 分支之前（必须早于 generic
+  topics[1] 解析；对不匹配 router 返回 None 不消费别人的日志）。
 - 维护周期（`with_maintenance_interval` / consumer 默认 360s）仍走
   `Variant::GoliathPropPool::sync_all_pools -> batch::init_batch`，是价格/
-  余额/引擎/decimals 的全量重锚兜底；与专用 3s 轮询互补。
-- RPC 不在 state 写锁里；快照应用只改字段并保留事件水位（遵循
-  `docs/dynamic_state_sync_principles.md` 规则 3/5）。
+  余额/引擎/decimals 的全量重锚兜底；与 12s 快 tick、60s 慢 tick 互补。
 
 ## 9. 校验与验收
 
