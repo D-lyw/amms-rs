@@ -44,7 +44,7 @@ Implements fully-replicated swap calculation logic for each supported protocol. 
 | **SKY Protocol** | DAI/USDS/USDC converters | Fixed-rate (DaiUsds 1:1) and fee-based (LitePSM) |
 | **Pendle** | PT/Underlying via SY intermediate | Time-decaying yield tokenization with implied rate |
 | **Caliber propAMM** | Ladder-based market maker | Piecewise linear pricing via batchQuote (Makina Protocol) |
-| **Goliath propAMM** | Ethereum per-pair Vault + PriceEngine | Inventory-skewed integer pricing, zero-event slot0 polling ([docs](docs/goliath_prop/README.md)) |
+| **Goliath propAMM** | Ethereum per-pair Vault + PriceEngine | Inventory-skewed integer pricing, Titan v2 stateOverride quotes + Swapped vault ledger ([docs](docs/goliath_prop/README.md)) |
 | **MetaDEX03 (Aero)** | Basic (Stable/Volatile), Slipstream V3 | New-generation Aero pools; pluggable dynamic swap-fee hook ([Basic](src/amms/metadex_basic/README.md), [Slipstream V3](src/amms/metadex_slipstream_v3/README.md)) |
 | **Kipseli PropAMM** | Ethereum mainnet, USDC pairs | Titan lane tier-integral quote + inventory path skew ([docs](docs/kipseli_prop/README.md)) |
 

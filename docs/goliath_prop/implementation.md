@@ -10,7 +10,8 @@ src/amms/goliath_prop/
   mod.rs       GoliathPropPool / AutomatedMarketMaker / quote + simulate
   types.rs     地址常量、ABI、slot0 编解码、价格护栏/库存 cap 配置、虚拟地址
   ledger.rs    vault 库存的 checkpoint + redo 账本（事件与快照 rebase 合并）
-  batch.rs     init_one / init_batch / fetch_snapshot / 周期刷新读取
+  batch.rs     init_one / init_batch / fetch_snapshot（init/maintenance bootstrap）
+  titan.rs     Titan v2 stateOverride → PriceEngine slot0 / pairSequences / quote 身份
   factory.rs   发现（getPairs）、skeleton、Factory
 ```
 
@@ -21,7 +22,8 @@ src/amms/goliath_prop/
 - `src/amms/factory.rs`：`Variant::GoliathPropPool` 的 `init_batch` / `sync_all_pools`
 - `src/state_space/filters/value.rs`：value filter 的 poolType
 - `src/state_space/mod.rs`：query address、`Swapped` 事件 resolver
-- `src/state_space/sync_services.rs` + `StateSpaceBuilder`：零事件 slot0 轮询
+- `src/state_space/titan_consumer.rs`：Titan v2 venue 分流 / `apply_titan_snapshot`
+- `src/state_space/mod.rs`：`processed_head` 绑定、query address、`Swapped` resolver
 - `docs/propamm_protocols.md` / `README.md`：总览索引
 
 ## 2. 池身份与虚拟地址
@@ -56,7 +58,10 @@ virtual_address = keccak256(abi.encode("GoliathProp", goliath_address,
 | `price` (`u128`), `fee` (`u64`), `expiry` (`u64`) | PriceEngine slot0 解包 |
 | `cap: Option<U256>`, `price_min`, `price_max` | 该 engine 的编译期常量（§5.3） |
 | `balance_ledger` | base/quote vault 库存的 checkpoint + redo ledger |
-| `last_price_block` | 最近接受 slot0 快照的块（**字段水位**，不是新鲜度） |
+| `quote_slot` | Titan v2 `venue.slot`；`None` = 无 Titan 报价（不可 simulate） |
+| `quote_block` | Titan v2 `venue.blockNumber`；必须 == `processed_head + 1` |
+| `pair_sequence` | Titan `pairSequences` 的 per-pair 单调守卫 |
+| `processed_head` / `target_block` | StateSpace head 原子（或单测显式目标块） |
 | `last_synced_block` | 块级水位；只做幂等/回卷，**不能**判断价格是否新鲜 |
 | `pair_listed` | `getVault` 是否仍返回非零；删除 pair 时置 false，拒绝报价 |
 | `virtual_address`, `chain_id`, `created_block` | StateSpace 身份 |
@@ -78,21 +83,24 @@ virtual_address = keccak256(abi.encode("GoliathProp", goliath_address,
 4. 读 base/quote 的 `decimals()` 和 vault 的两个 `balanceOf()`。
 5. 用 `goliath_engine_config(price_engine_address)` 填 `cap/price_min/price_max`，
    并校验配置里的 base/quote 与池一致（防写错表）。
-6. `balance_ledger.anchor(block, bal_base, bal_quote)`；`last_price_block=block`；
-   `set_last_synced_block(block)`；`pair_listed=true`。
+6. `balance_ledger.anchor(block, bal_base, bal_quote)`；
+   `set_last_synced_block(block)`；`pair_listed=true`；**清空 Titan 报价身份**
+   (`quote_slot/quote_block=None`, `pair_sequence=0`) → 等下一份 Titan 快照才
+   可 `simulate_swap`（链上旧 slot0 不是 next-block 报价）。
 
 `GoliathPropPool::init()`（trait）与 `Factory::sync` 都走 `init_batch`。
 `Factory::sync_all_pools` 也走 `init_batch`，因此维护周期可以修复
 slot0/余额/decimals/vault/engine 的链上 drift。
 
 `batch::fetch_snapshot_at(pool, block, provider)` 是 **只读无锁** 的读取：
-`getVault` → vault slot1 → engine slot0 → 两个 `balanceOf`。周期任务使用它，
-不在 state 写锁内做任何 RPC。
+`getVault` → vault slot1 → engine slot0 → 两个 `balanceOf`。它只用于
+init / maintenance 的链上 bootstrap，不是价格主源，也不在任何 state 写锁内
+执行 RPC。
 
 ## 5. 本地定价 / simulate
 
 `quote_exact_in(token_in, token_out, amount_in) -> Result<U256, AMMError>` 是
-纯数学入口（不检查 expiry；供最后快照/回放使用）：
+纯数学入口（不检查 expiry/freshness；供测试/回放使用）：
 
 1. 校验 token 是本池 base/quote 且 `pair_listed`；
 2. `price==0` 或 `amount==0` → `Ok(0)`；
@@ -125,9 +133,11 @@ base 为 quote 时取倒数
 `simulate_swap`。`has_sufficient_liquidity` 要求 `pair_listed && price != 0 &&
 expiry != 0 && bal_base > 0 && bal_quote > 0`（不把过期快照等同于没流动性）。
 
-`is_active_at(ts)` = `expiry > ts`。默认 `simulate_swap` 不把 expiry 当硬门：
-链上只在 update 块有效的性质已在 protocol §8 说明；需要严格同块语义的调用方
-自己用 `is_active_at(target_ts)` 拒绝旧快照。
+`is_active_at(ts)` = `expiry > ts` 是链上原始语义；**报价 gate 是
+`quote_is_fresh()`**：`quote_block == processed_head+1` 且
+`expiry > goliath_block_time(quote_slot)` 且 `pair_listed`。没有 Titan 快照 /
+过期 / 目标块不匹配时 `simulate_swap`、`calculate_price`、`has_sufficient_liquidity`
+均拒绝；`quote_exact_in` 仍是给测试/回放的纯数学入口。
 
 ## 6. 库存账本（必须 rebase，不能直接覆盖）
 
@@ -176,67 +186,77 @@ tokenIn=quote,tokenOut=base -> d_quote=+amountIn, d_base=-amountOut
   `build_query_chunks` 必须把 `p.goliath_address` 加入 topic address 集合，
   否则 `Swapped` 根本不会被拉取。
 
-## 8. 数据来源 / 更新频率与 StateSpace 接线
+## 8. 数据源与 StateSpace 接线（Titan v2 主源）
 
-先把"有没有事件"和"多久读一次"分开，不能把四类字段混成一句"周期同步"：
+2026-12-25 复核 Titan v2 `titan_getPammVenues`：**Goliath 已经是 Titan venue**
+（`maker="Goliath"`，`quoteAddress=0x4367…`）。之前"Goliath 不需要 Titan 流"的
+调研结论已作废；价格同步不是 slot0 轮询，而是 Titan 的 stateOverride：
 
-| 数据 | 有事件吗 | 主通道 | 频率 / 说明 |
-|---|---|---|---|
-| `price/fee/expiry`（PriceEngine slot0） | **没有**（`updatePrice` 不发 event） | 快 tick 读 engine slot0（1 个 storage word） | 默认 **12s**（≈一个 Ethereum slot）；slot0 是持久槽，过期不会擦除，不需要 sub-block 高频 |
-| vault base/quote 余额 | **有**（router `Swapped`） | `Swapped` → `GoliathVaultLedger` 即时更新 | 事件到达即更新；慢 tick 的 `balanceOf` 只做绝对值修正 |
-| `vault.slot1`（priceEngine 地址） | 没有（owner `setPriceEngine`） | 慢 tick 读 slot1 | 每 5 个快 tick，默认 **60s** |
-| `getVault` / pair 列表 | 没有（`addPair`/删除） | 慢 tick 读 `getVault` | 默认 **60s**；`getVault==0` 标 `pair_listed=false` |
-| `cap` / `price_min` / `price_max` | —（编译期常量） | 初始化查 `goliath_engine_config` | 不轮询；新部署需更新表 |
-| base/quote decimals | —（静态） | `decimals()` 仅 init | 不轮询 |
+| 数据 | 主源 | 更新方式 |
+|---|---|---|
+| `price/fee/expiry` | Titan v2 `venue.stateOverride[priceEngine].stateDiff[slot0]` | 每个 WS 快照，按 `pairSequences` 守卫；用 `quote_block == processed_head+1` + `expiry > block_time(slot)` gate |
+| `quote_slot/quote_block` | Titan venue `slot` / `blockNumber` | 同一快照；`quote_is_fresh` 使用 |
+| `pair_sequence` | Titan `pairSequences[assetPairs position]` | per-pair 严格单调；相同 sequence 的重复消息丢弃（同 slot 可多次报价） |
+| vault base/quote 余额 | router `Swapped`（`amountIn/amountOut`）→ `GoliathVaultLedger` | 事件即时更新；`init_batch`/maintenance 的 `balanceOf` snapshot 走 ledger rebase 兜底 |
+| `vault.slot1`（priceEngine 地址） | `init_batch` / maintenance 的 vault storage 读取 | 低频重锚（无事件） |
+| `getVault` / pair 列表 | `init_batch` / maintenance | 无事件；`getVault==0` → `pair_listed=false` |
+| `cap / price_min / price_max` | `goliath_engine_config` 编译期表 | 不轮询；新 engine 需更新表 |
+| base/quote decimals | `decimals()` 仅 init | 不轮询 |
 
-> **为什么价格还要轮询**：`updatePrice` 没有任何 event，链上只有 slot0 一个
-> 可读来源；当前库也没有 Goliath 专用的 raw-tx matcher 去解 Updater 的
-> `updatePrice` calldata。所以 slot0 只能 RPC 读。余额不需要照此频率读：
-> `Swapped` 已经覆盖成交导致的库存变化。
->
-> **为什么默认是 12s 而不是 3s**：模块以"最后一次 slot0"作为做市商指示报价，
-> 不拿 `expiry` 做硬 gate；slot0 的值会一直保留到下一次 `updatePrice`，所以
-> 慢一拍只是"最后快照"更新的墙钟延迟，不影响本地公式正确性。12s ≈ 一个块，
-> 足够在一到两个块内跟上最后快照；3s 只是更低的影子价延迟，却会让 RPC 读
-> 次数 ×4。需要更低延迟的调用方可以显式 `with_goliath_sync_interval(3s)`。
-> 这一层不是"块内 valid"的替代品：要抓同块 `expiry > ts` 的真实可成交窗口，
-> 需要 pending/raw-tx 通道，普通轮询不可能追到 `expiry = ts+1` 的块内窗口。
+### 8.1 `goliath_prop/titan.rs`
 
-接线：
+`apply_titan_snapshot(pool, snapshot) -> GoliathTitanApplyOutcome`：
 
-- `StateSpaceBuilder` 新增 `goliath_sync_interval: Option<Duration>` 与
-  `with_goliath_sync_interval`；发现到 Goliath 池时默认
-  `DEFAULT_GOLIATH_SYNC_INTERVAL = 12s`，显式设置优先。
-- `sync_services::start_goliath_prop_sync_task` 每轮先取一个 `BlockId::Number(head)`：
-  - **快 tick（默认 12s）**：并发 `fetch_slot0_at`（只读每个池的 engine slot0），
-    短写锁内对 current existing 调 `apply_slot0`（只按 `last_price_block` 字段
-    水位更新 price/fee/expiry，**不动 ledger**；engine 被线程外改成别的地址时
-    返回 `Ok(false)` 等下一轮，不抢写）；
-  - **慢 tick（每 5 个快 tick，默认 60s）**：并发 `fetch_snapshot_at`
-    （getVault → vault.slot1 → engine.slot0 → base/quote `balanceOf`），走
-    `apply_snapshot` 的完整 merge：
-    - price/fee/expiry 只在 `snap.block >= last_price_block` 时写回；
-    - balances 走 `ledger.rebase`（保留 > snap_block 的事件条目）；
-    - engine 变化时重查 `goliath_engine_config`，vault 变化时重置 ledger 锚；
-    - `last_synced_block` 取 max；`getVault==0` 时 `pair_listed=false`。
-  - 快 tick **不**推进 `last_synced_block`（否则维护 coverage 的最旧优先会被
-    price-only 读顶新，balances/engine 的周期全量重锚会饿死）；余额主通道始终是
-    事件，慢 tick 只是纠正直接转账/漏事件。
-- 读锁只 clone 定位元数据（不把克隆写回）；所有 RPC 在写锁外，短写锁内只做
-  current existing 的字段/ledger merge（规则 3/5）。一次快 tick 失败不会标
-  unlisted（只有慢 tick 的明确 `getVault==0` 才标），下轮继续重试。
-- `StateSpace::insert_amm` 把 `goliath_address` 注册进 query chunk；resolver
-  在 `sync` 分发链的 Stelaxis/Tempest/Kipseli 分支之前（必须早于 generic
-  topics[1] 解析；对不匹配 router 返回 None 不消费别人的日志）。
-- 维护周期（`with_maintenance_interval` / consumer 默认 360s）仍走
-  `Variant::GoliathPropPool::sync_all_pools -> batch::init_batch`，是价格/
-  余额/引擎/decimals 的全量重锚兜底；与 12s 快 tick、60s 慢 tick 互补。
+1. 遍历 `snapshot.venues`，只匹配 `venue.quote_address == pool.goliath_address`；
+2. 在 `venue.asset_pairs` 中按 token 对（**无序**匹配 `pool.token0/token1`）找
+   position，取 `pairSequences[position]`；`seq <= pool.pair_sequence` 丢弃；
+3. 从 `venue.accounts[pool.price_engine_address].state_diff[slot0]` 取 word
+   （`0x0` slot）→ `decode_goliath_slot0`；
+4. 必须同时有 `venue.slot` / `venue.block_number`（或 snapshot 顶层对应值）；
+   `slot0.expiry <= goliath_block_time(slot)` 视为 stale（目标块上 `isActive=false`）；
+5. 写 `price/fee/expiry/quote_slot/quote_block/pair_sequence`；只 push
+   `affected`（变化时），不触碰 balances/ledger。
+
+`TitanOverridesSnapshot` 来自 `state_space/titan_stream.rs` 的 v2 WS / RPC。
+`assetPairs` 的顺序不保证等于 token 地址排序，pair 必须按 token 对匹配后取 sequence。
+
+### 8.2 `titan_consumer` / StateSpace
+
+- `pool_requires_titan_stream` 与 `titan_pool_addresses` 包含
+  `AMM::GoliathPropPool`；
+- `apply_snapshot_to_state` 的 match 增加 `GoliathPropPool` 分支，调用
+  `apply_titan_snapshot`，增加 `goliath_quotes/sequence_drops/stale_rejected/
+  malformed_rejected` 计数器并 `affected.extend` → 触发 hooks；
+- `StateSpace::insert_amm` 和 `attach_fermi_processed_head` 为 Goliath 绑定
+  `realtime_head`（`processed_head`），`quote_target_block = processed_head+1`；
+- `StateSpace::insert_amm` 不改 `Swapped` 的 query chunk 注册（
+  `build_query_chunks` 仍把 `p.goliath_address` 加进 topic address）；
+  `resolve_goliath_targets` 按 token 对路由 `Swapped` 到虚拟池。
+- **没有** Goliath 专用 slot0 轮询任务，也没有 `with_goliath_sync_interval`：
+  价格来自 Titan；余额主通道是 `Swapped`；链上 `getVault`/slot1/余额只在
+  `init_batch`（`Factory::sync_all_pools`，consumer 默认 maintenance 360s）读。
+  运行时新 pair 仍需 factory `discover` + `with_amms` 重载。
+
+### 8.3 新鲜度 gate
+
+```text
+quote_is_fresh = pair_listed
+              && quote_block == processed_head + 1
+              && expiry > (1606824023 + 12 * quote_slot)
+```
+
+不满足 → `simulate_swap` / `simulate_swap_mut` / `calculate_price` /
+`has_sufficient_liquidity` 全部拒绝（`Err("goliath: stale quote")` 或 false）。
+`quote_exact_in` 是纯数学入口，保留给测试/回放，不做这个 gate。
+`is_active_at(ts)` 是链上原始 `expiry > ts`（诊断用），不是 Titan 报价 gate。
+Titan 流断/快照过期时**不能**用链上旧 slot0 顶上——链上 slot0 在下一块已过期。
 
 ## 9. 校验与验收
 
 - 本地单测：slot0 解码、虚拟地址、USDC/WETH 与 WBTC 样本逐 wei、
   ceil-diff 修正、严格价格护栏边界、ledger rebase/record 幂等、
-  `Swapped` 事件更新、mutate 库存反馈。
+  `Swapped` 事件更新、mutate 库存反馈、Titan venue slot0 应用 / sequence
+  幂等 / stale expiry 拒绝 / freshness gate。
 - 主网只读：`eth_call` at fixed block 对比 `quote`；`debug_traceCall`
   取 guard 操作数确认 `p_final` 与 ceil 差异；`tests/goliath_prop` 路由
   测试用合成 `Swapped` log 跑 `StateSpace::sync`。
@@ -248,9 +268,9 @@ tokenIn=quote,tokenOut=base -> d_quote=+amountIn, d_base=-amountOut
   （cap/guard 是编译期字节码常量，不能从 ABI 读）。
 - `cap`/guard 是硬编码表，不是动态链上读取；引擎升级/换部署时必须在测试中
   重新提取并更新 codehash/配置。
-- 价格是最后 slot0 快照，不是下一块承诺；严格同块语义由调用方用
-  `is_active_at`/`expiry` gate（见 protocol §8）。
-- `pair_listed` 只通过周期 `getVault` 检测；新 pair 的运行时发现仍需
+- 价格主源是 Titan v2 stateOverride（不是链上 canonical slot0）；没有可用
+  Titan 快照时 `quote_is_fresh=false`，不用旧链上价充数。
+- `pair_listed` 只通过 maintenance 的 `getVault` 检测；新 pair 的运行时发现仍需
   factory `discover` + `with_amms` 重新加载（本模块不自己做全局 getPairs 热发现）。
 - `Vault`/`PriceEngine` 未验证源码；`0xe61cfa2f` mapping、flag 语义、部分
   公共地址角色未探明（不进入本地 quote 路径）。

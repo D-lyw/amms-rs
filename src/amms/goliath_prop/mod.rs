@@ -2,9 +2,14 @@
 //!
 //! GoliathAMM 是单做市商 propAMM：router 下每个 pair 一个 Vault（ERC20 库存）
 //! 和一个 PriceEngine（slot0 打包 `price u128 | fee u64 | expiry u64`）。
-//! `updatePrice` 没有事件、通常 `expiry = block.timestamp + 1`，所以链上
-//! `isActive` 只在写入块内为 true；本模块保留最后一份 slot0 作为做市商指示
-//! 报价，并用 `is_active_at` 供调用方做严格同块 gate。
+//!
+//! **报价主源是 Titan v2 stateOverride**（2026-12-25 复核 `titan_getPammVenues`
+//! 含 `maker="Goliath"`, `quoteAddress=0x4367…`）：`stateOverride[priceEngine].
+//! stateDiff[slot0]` 给下一目标块的 `price|fee|expiry`，`assetPairs` /
+//! `pairSequences` / `slot` / `blockNumber` 给 per-pair 单调守卫与目标块。
+//! `quote_slot/quote_block` 存在且 `quote_block == processed_head+1`、
+//! `expiry > block_time(quote_slot)` 才可 `simulate_swap`；链上 storage 里的
+//! slot0 是旧块值，只用于 init / maintenance 的 bootstrap，不能作报价。
 //!
 //! 精确整数定价与边界见 `docs/goliath_prop/protocol.md`；链上证据见
 //! `docs/goliath_prop/internal.md`；模块设计见 `implementation.md`。
@@ -13,11 +18,10 @@
 //!
 //! - 库存是 `ERC20.balanceOf(vault)`，同时由 `Swapped` 事件和周期快照修改：
 //!   必须走 [`GoliathVaultLedger`] 的 checkpoint + redo rebase，不能直接覆盖。
-//! - price/fee/expiry 用字段水位 `last_price_block` 保鲜；`last_synced_block`
-//!   只是块级水位，不能当价格新鲜度。
-//! - `start_goliath_prop_sync_task` 的快 tick（默认 12s）只读 slot0（没有事件）；
-//!   每 5 轮（默认 60s）才全量读 vault slot1/balances 做 ledger rebase。余额主
-//!   通道是 `Swapped` 事件；RPC 在写锁外，维护周期 reinit 再做全量重锚。
+//! - price/fee/expiry 由 `titan::apply_titan_snapshot` 从 Titan stateOverride 写；
+//!   `last_synced_block` 只是块级水位，不能当价格新鲜度。
+//! - 余额主通道是 `Swapped` 事件；链上 `init_batch`/maintenance 只是 ledger
+//!   rebase 与 vault/engine 等静态字段的兜底。
 
 use alloy::{
     eips::BlockId,
@@ -27,6 +31,10 @@ use alloy::{
     rpc::types::eth::Log,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, SyncAction},
@@ -36,17 +44,18 @@ use crate::amms::{
 pub mod batch;
 pub mod factory;
 pub mod ledger;
+pub mod titan;
 pub mod types;
 
 pub use ledger::{GoliathLedgerApply, GoliathVaultDelta, GoliathVaultLedger};
 pub use types::{
-    decode_goliath_slot0, encode_goliath_slot0, goliath_engine_config, goliath_virtual_address,
-    infer_goliath_base_quote, sorted_goliath_tokens, GoliathEngineConfig, GoliathSlot0,
-    GoliathSnapshot, GOLIATH_AMM_ADDRESS, GOLIATH_CHAIN_ID, GOLIATH_ENGINE_USDC_WETH,
-    GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT, GOLIATH_ENGINE_WETH_USDT,
-    GOLIATH_QUOTE_TOKENS, GOLIATH_SWAPPED_EVENT, GOLIATH_UPDATER_ADDRESS, GOLIATH_USDC,
-    GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH, GOLIATH_VAULT_WBTC_USDC, GOLIATH_VAULT_WBTC_USDT,
-    GOLIATH_VAULT_WETH_USDT, GOLIATH_WBTC, GOLIATH_WETH,
+    decode_goliath_slot0, encode_goliath_slot0, goliath_block_time, goliath_engine_config,
+    goliath_slot_deadline, goliath_virtual_address, infer_goliath_base_quote,
+    sorted_goliath_tokens, GoliathEngineConfig, GoliathSlot0, GoliathSnapshot, GOLIATH_AMM_ADDRESS,
+    GOLIATH_CHAIN_ID, GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT,
+    GOLIATH_ENGINE_WETH_USDT, GOLIATH_QUOTE_TOKENS, GOLIATH_SWAPPED_EVENT, GOLIATH_UPDATER_ADDRESS,
+    GOLIATH_USDC, GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH, GOLIATH_VAULT_WBTC_USDC,
+    GOLIATH_VAULT_WBTC_USDT, GOLIATH_VAULT_WETH_USDT, GOLIATH_WBTC, GOLIATH_WETH,
 };
 
 /// 1e18 定点单位。
@@ -91,8 +100,15 @@ pub struct GoliathPropPool {
     pub price_max: U256,
     /// vault base/quote 库存的 checkpoint + redo 账本。
     pub balance_ledger: GoliathVaultLedger,
-    /// 最近一次接受 slot0 快照的块（字段级水位）。
-    pub last_price_block: u64,
+    /// Titan v2 报价 slot；None = 没有可用于本地的 Titan 报价（不能 simulate）。
+    #[serde(default)]
+    pub quote_slot: Option<u64>,
+    /// Titan v2 报价的目标块号（必须 == processed_head + 1）。
+    #[serde(default)]
+    pub quote_block: Option<u64>,
+    /// Titan 的 per-pair `pairSequences` 单调守卫。
+    #[serde(default)]
+    pub pair_sequence: U256,
     /// 块级水位（仅幂等/回卷；不是价格新鲜度）。
     pub last_synced_block: u64,
     /// 首次发现/创建块。
@@ -104,6 +120,12 @@ pub struct GoliathPropPool {
     /// `getVault` 当前是否仍返回非零（pair 被删除/恢复）。
     #[serde(default = "default_true")]
     pub pair_listed: bool,
+    /// 绑定的 StateSpace 已处理链头 N；读时现取（不缓存）。
+    #[serde(skip)]
+    pub processed_head: Option<Arc<AtomicU64>>,
+    /// 非 StateSpace 场景的显式目标块（单测 / 外部工具）。
+    #[serde(skip)]
+    pub target_block: Arc<AtomicU64>,
 }
 
 fn default_true() -> bool {
@@ -143,12 +165,16 @@ impl GoliathPropPool {
             price_min: U256::ZERO,
             price_max: U256::ZERO,
             balance_ledger: GoliathVaultLedger::new(),
-            last_price_block: 0,
+            quote_slot: None,
+            quote_block: None,
+            pair_sequence: U256::ZERO,
             last_synced_block: 0,
             created_block: 0,
             virtual_address: goliath_virtual_address(goliath_address, token0, token1),
             chain_id: GOLIATH_CHAIN_ID,
             pair_listed: true,
+            processed_head: None,
+            target_block: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -180,12 +206,55 @@ impl GoliathPropPool {
         self.balance_ledger.current().1
     }
 
-    /// 链上 `isActive` 的语义：`expiry > ts`（严格大于）。
+    /// 链上 `isActive` 的原始语义：`expiry > ts`（严格大于）。
     ///
-    /// 默认 `simulate_swap` 不把这个硬门施加到"最后快照指示报价"上；需要严格
-    /// 复刻链上同块可成交语义的调用方应使用本方法。
+    /// 报价 gate 是 [`Self::quote_is_fresh`]（还要求 Titan 的 `quote_block ==
+    /// processed_head+1`）；本方法用于诊断/调用方额外观测。
     pub fn is_active_at(&self, ts: u64) -> bool {
         self.expiry > ts
+    }
+
+    /// 绑定 StateSpace 的 processed head（`processed_head + 1` 是下一个目标块）。
+    pub fn attach_processed_head(&mut self, head: Arc<AtomicU64>) {
+        self.processed_head = Some(head);
+    }
+
+    /// 非 StateSpace 场景显式指定目标块（单测 / 回放）。
+    pub fn observe_target_block(&self, target: u64) {
+        self.target_block.store(target, Ordering::Relaxed);
+    }
+
+    /// 当前模拟目标块：StateSpace 模式为 processed_head + 1；否则显式 target_block。
+    pub fn quote_target_block(&self) -> Option<u64> {
+        if let Some(head) = &self.processed_head {
+            let processed = head.load(Ordering::Relaxed);
+            (processed != 0).then(|| processed.saturating_add(1))
+        } else {
+            let target = self.target_block.load(Ordering::Relaxed);
+            (target != 0).then_some(target)
+        }
+    }
+
+    /// Titan 报价是否可用于目标块。
+    ///
+    /// 与其它 propAMM 一致：必须有 Titan stateOverride 给的 `quote_slot` /
+    /// `quote_block`，目标块 == processed_head+1，且 `expiry > slot block time`
+    /// （链上 `isActive` 在目标块为 true）。链上 init 只拿到旧块 slot0，没有
+    /// Titan 快照时 `quote_slot=None`，因此拒绝报价（不用过期链上价充数）。
+    pub fn quote_is_fresh(&self) -> bool {
+        if !self.pair_listed {
+            return false;
+        }
+        let (Some(slot), Some(block)) = (self.quote_slot, self.quote_block) else {
+            return false;
+        };
+        let Some(target) = self.quote_target_block() else {
+            return false;
+        };
+        if block != target {
+            return false;
+        }
+        self.expiry > goliath_block_time(slot)
     }
 
     /// 方向：`Some(true)` 表示 base→quote（卖 base），`Some(false)` 表示
@@ -202,50 +271,41 @@ impl GoliathPropPool {
         self.pair_listed = false;
     }
 
-    /// 合并一次锚定块 `snap.block` 的链上快照。
+    /// 合并一次锚定块 `snap.block` 的**链上 bootstrap 快照**。
     ///
-    /// - vault 被 owner 替换 → 立即重置库存账本（旧 vault 的余额不能混用）；
-    /// - price/fee/expiry 只在 `snap.block >= last_price_block` 时写（字段水位）；
-    /// - 未换 vault 时 balances 走 ledger `rebase`（保留 > snap.block 的事件增量）；
-    /// - 未知 engine / 与池 base/quote 不匹配的配置 → 拒绝应用并返回错误。
+    /// 只用于 `init_batch` / maintenance 的链上状态重锚（不是报价主源）：
+    /// - vault 被 owner 替换 → 重置库存账本；
+    /// - engine 的 base/quote 配置校验失败 → 整次拒绝，不改半状态；
+    /// - **清空 Titan 报价身份**（`quote_slot/quote_block/pair_sequence`）：
+    ///   链上 slot0 是旧块值，不能当作下一块报价；等下一份 Titan stateOverride
+    ///   才重新可报（与 Stelaxis/Kipseli 的 init 语义一致）。
+    /// - balances 走 ledger anchor/rebase（保留 > snap.block 的事件条目）。
     pub fn apply_snapshot(&mut self, snap: &GoliathSnapshot) -> Result<(), AMMError> {
         if snap.vault_address.is_zero() {
             self.mark_unlisted();
             self.last_synced_block = self.last_synced_block.max(snap.block);
             return Ok(());
         }
+        // 先验证再改状态，未知 engine / 方向不匹配必须整次拒绝。
+        let cfg = self.engine_config_checked(snap.price_engine_address)?;
+
         let vault_changed = snap.vault_address != self.vault_address;
-        if vault_changed && self.last_price_block != 0 && snap.block < self.last_price_block {
-            // 比本地价格水位更旧的读取不接受 vault 变更（防 RPC 迟到回卷）。
-            return Ok(());
-        }
-
-        // 先完成价格字段的校验再改任何状态：未知 engine / 方向不匹配的
-        // snapshot 必须整次拒绝，不能留下"已清空 ledger 但价格没应用"的半状态。
-        let apply_price =
-            vault_changed || self.last_price_block == 0 || snap.block >= self.last_price_block;
-        let new_cfg = if apply_price {
-            Some(self.engine_config_checked(snap.price_engine_address)?)
-        } else {
-            None
-        };
-
         if vault_changed {
             self.vault_address = snap.vault_address;
             self.balance_ledger = GoliathVaultLedger::new();
-            self.last_price_block = 0;
         }
 
-        if let Some(cfg) = new_cfg {
-            self.price_engine_address = snap.price_engine_address;
-            self.price = snap.price;
-            self.fee = snap.fee;
-            self.expiry = snap.expiry;
-            self.cap = cfg.cap;
-            self.price_min = cfg.price_min;
-            self.price_max = cfg.price_max;
-            self.last_price_block = snap.block;
-        }
+        self.price_engine_address = snap.price_engine_address;
+        self.price = snap.price;
+        self.fee = snap.fee;
+        self.expiry = snap.expiry;
+        self.cap = cfg.cap;
+        self.price_min = cfg.price_min;
+        self.price_max = cfg.price_max;
+        // 链上旧 slot0 不是 Titan 的 next-block 报价：没有 Titan 快照就不报价。
+        self.quote_slot = None;
+        self.quote_block = None;
+        self.pair_sequence = U256::ZERO;
 
         if vault_changed {
             self.balance_ledger
@@ -279,35 +339,6 @@ impl GoliathPropPool {
             )));
         }
         Ok(cfg)
-    }
-
-    /// 只合并 PriceEngine slot0 的快速路径（不动 vault / ledger）。
-    ///
-    /// `updatePrice` 没有事件；12s 的 slot0 轮询走这里，只读一个 storage word。
-    /// 余额由 `Swapped` 事件即时更新、由每 5 轮（默认 60s）的全量快照修正。
-    /// `price_engine_address` 必须仍是池记录的那个，block 不得早于字段水位；
-    /// 否则返回 `Ok(false)` 由调用方等下一轮。
-    pub fn apply_slot0(
-        &mut self,
-        block: u64,
-        price_engine_address: Address,
-        slot0: &GoliathSlot0,
-    ) -> Result<bool, AMMError> {
-        if price_engine_address != self.price_engine_address {
-            return Ok(false);
-        }
-        if self.last_price_block != 0 && block < self.last_price_block {
-            return Ok(false);
-        }
-        let cfg = self.engine_config_checked(price_engine_address)?;
-        self.price = slot0.price;
-        self.fee = slot0.fee;
-        self.expiry = slot0.expiry;
-        self.cap = cfg.cap;
-        self.price_min = cfg.price_min;
-        self.price_max = cfg.price_max;
-        self.last_price_block = block;
-        Ok(true)
     }
 
     /// 把一笔 `Swapped` 的库存净变化记入账本（已由解析层确认 token 方向）。
@@ -486,6 +517,9 @@ impl GoliathPropPool {
         if base == quote {
             return Ok(1.0);
         }
+        if !self.quote_is_fresh() {
+            return Err(AMMError::Msg("goliath: stale quote".to_string()));
+        }
         if self.price == 0 {
             return Ok(0.0);
         }
@@ -550,9 +584,7 @@ impl AutomatedMarketMaker for GoliathPropPool {
         };
         let amount_in = U256::from_be_slice(&data[..32]);
         let amount_out = U256::from_be_slice(&data[32..64]);
-        let block = log
-            .block_number
-            .unwrap_or(self.last_synced_block.max(self.last_price_block));
+        let block = log.block_number.unwrap_or(self.last_synced_block);
         self.apply_swapped(block, base_to_quote, amount_in, amount_out);
         Ok(SyncAction::None)
     }
@@ -574,9 +606,8 @@ impl AutomatedMarketMaker for GoliathPropPool {
     }
 
     fn has_sufficient_liquidity(&self) -> bool {
-        self.pair_listed
+        self.quote_is_fresh()
             && self.price != 0
-            && self.expiry != 0
             && self.bal_base() > U256::ZERO
             && self.bal_quote() > U256::ZERO
     }
@@ -587,6 +618,9 @@ impl AutomatedMarketMaker for GoliathPropPool {
         token_out: Address,
         amount_in: U256,
     ) -> Result<U256, AMMError> {
+        if !self.quote_is_fresh() {
+            return Err(AMMError::Msg("goliath: stale quote".to_string()));
+        }
         self.quote_exact_in(token_in, token_out, amount_in)
     }
 
@@ -608,7 +642,6 @@ impl AutomatedMarketMaker for GoliathPropPool {
         // 语义吸收或覆盖；不是链上事件。
         let sim_block = self
             .last_synced_block
-            .max(self.last_price_block)
             .max(self.balance_ledger.anchor_block())
             .saturating_add(1);
         self.balance_ledger
@@ -631,24 +664,6 @@ impl AutomatedMarketMaker for GoliathPropPool {
             Some(crate::amms::amm::AMM::GoliathPropPool(pool)) => Ok(pool),
             _ => Err(AMMError::Msg("goliath: init produced no pool".to_string())),
         }
-    }
-
-    async fn update<N, P>(&mut self, provider: P) -> Result<(), AMMError>
-    where
-        N: Network,
-        P: Provider<N> + Clone,
-    {
-        let block = provider
-            .get_block_number()
-            .await
-            .map_err(|e| AMMError::Msg(format!("goliath: get_block_number failed: {e}")))?;
-        let Some(snap) = batch::fetch_snapshot_at(self, BlockId::from(block), &provider).await?
-        else {
-            self.mark_unlisted();
-            self.set_last_synced_block(block);
-            return Ok(());
-        };
-        self.apply_snapshot(&snap)
     }
 }
 
@@ -674,7 +689,10 @@ mod tests {
         p.cap = cfg.cap;
         p.price_min = cfg.price_min;
         p.price_max = cfg.price_max;
-        p.last_price_block = 26_693_492;
+        p.quote_slot = Some(15_934_146);
+        p.quote_block = Some(26_693_492);
+        p.pair_sequence = U256::from(1u64);
+        p.observe_target_block(26_693_492);
         p.last_synced_block = 26_693_492;
         p
     }
@@ -820,8 +838,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_rebase_preserves_newer_event_and_price_watermark() {
+    fn snapshot_rebase_preserves_newer_event_and_clears_titan_quote() {
         let mut p = snapshot_pool();
+        assert!(p.quote_is_fresh());
         let anchor_base = p.bal_base();
         let anchor_quote = p.bal_quote();
         // 块 494 的成交已经在本地账本里。
@@ -839,9 +858,13 @@ mod tests {
         };
         p.apply_snapshot(&snap).unwrap();
         assert_eq!(p.balance_ledger.anchor_block(), 26_693_493);
-        assert_eq!(p.last_price_block, 26_693_493);
         assert_eq!(p.expiry, 1_798_033_777);
         assert_eq!(p.price, 1_505_660_020);
+        // 链上旧块快照不是 next-block Titan 报价：必须清空 quote 身份。
+        assert_eq!(p.quote_slot, None);
+        assert_eq!(p.quote_block, None);
+        assert_eq!(p.pair_sequence, U256::ZERO);
+        assert!(!p.quote_is_fresh());
         // 494 的增量仍在 entries 中，rebase 没把它一起清掉。
         assert_eq!(
             p.balance_ledger.current_signed(),
@@ -850,50 +873,30 @@ mod tests {
                 anchor_quote.to::<u128>() as i128 - 2
             )
         );
-
-        // 比价格水位更旧的快照不改价格、也不把账本锚点打回去。
-        let stale = GoliathSnapshot {
-            block: 26_693_492,
-            price: 1_505_660_014,
-            expiry: 1_798_033_776,
-            bal_base: anchor_base,
-            bal_quote: anchor_quote,
-            ..snap.clone()
-        };
-        p.apply_snapshot(&stale).unwrap();
-        assert_eq!(p.price, 1_505_660_020);
-        assert_eq!(p.last_price_block, 26_693_493);
-        assert_eq!(p.balance_ledger.anchor_block(), 26_693_493);
     }
 
     #[test]
-    fn slot0_fast_tick_updates_only_price_fields() {
+    fn titan_quote_is_required_and_expires_with_target_block() {
         let mut p = snapshot_pool();
-        let balances = p.balance_ledger.current_signed();
-        let last_synced = p.last_synced_block;
-        let slot0 = GoliathSlot0 {
-            price: 1_505_660_020,
-            fee: p.fee,
-            expiry: 1_798_033_777,
-        };
         assert!(p
-            .apply_slot0(26_693_493, p.price_engine_address, &slot0)
-            .unwrap());
-        assert_eq!(p.price, 1_505_660_020);
-        assert_eq!(p.expiry, 1_798_033_777);
-        assert_eq!(p.last_price_block, 26_693_493);
-        // 快 tick 不动库存/ledger，也不推进 maintenance 用的块级水位。
-        assert_eq!(p.balance_ledger.current_signed(), balances);
-        assert_eq!(p.last_synced_block, last_synced);
-
-        // 旧块/非当前 engine 的快速结果不应用。
-        assert!(!p
-            .apply_slot0(26_693_492, p.price_engine_address, &slot0)
-            .unwrap());
-        assert!(!p
-            .apply_slot0(26_693_494, GOLIATH_ENGINE_WETH_USDT, &slot0)
-            .unwrap());
-        assert_eq!(p.price, 1_505_660_020);
+            .simulate_swap(GOLIATH_USDC, GOLIATH_WETH, U256::from(1_000_000u128))
+            .is_ok());
+        assert!(p.has_sufficient_liquidity());
+        // processed head 前进一步后旧 quote_block != target，拒绝旧价。
+        p.observe_target_block(26_693_493);
+        assert!(!p.quote_is_fresh());
+        assert!(p
+            .simulate_swap(GOLIATH_USDC, GOLIATH_WETH, U256::from(1_000_000u128))
+            .is_err());
+        assert!(!p.has_sufficient_liquidity());
+        assert!(p.calculate_price(GOLIATH_WETH, GOLIATH_USDC).is_err());
+        // 没有 Titan 报价身份时（如刚 init）也不能用链上旧价报价。
+        p.observe_target_block(26_693_492);
+        p.quote_slot = None;
+        assert!(!p.quote_is_fresh());
+        assert!(p
+            .simulate_swap(GOLIATH_USDC, GOLIATH_WETH, U256::from(1_000_000u128))
+            .is_err());
     }
 
     #[test]
@@ -913,8 +916,9 @@ mod tests {
         };
         assert!(p.apply_snapshot(&bad).is_err());
         assert_eq!(p.balance_ledger.current_signed(), before);
-        assert_eq!(p.last_price_block, 26_693_492);
         assert_eq!(p.price_engine_address, GOLIATH_ENGINE_USDC_WETH);
+        // 失败不留半状态：Titan 报价身份仍有效。
+        assert!(p.quote_is_fresh());
     }
 
     #[test]

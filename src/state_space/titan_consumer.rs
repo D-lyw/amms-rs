@@ -25,13 +25,14 @@ use tracing::{debug, info, warn};
 use crate::amms::amm::AMM;
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
 use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
-use crate::amms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
-use crate::amms::tempest_prop::titan::apply_titan_snapshot as apply_tempest_titan_snapshot;
+use crate::amms::goliath_prop::titan::apply_titan_snapshot as apply_goliath_titan_snapshot;
 use crate::amms::kipseli_prop::titan::apply_titan_snapshot as apply_kipseli_titan_snapshot;
+use crate::amms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
 use crate::amms::stelaxis_prop::types::{
     decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisVenue, STELAXIS_BEACON_GENESIS_TS,
     STELAXIS_SECS_PER_SLOT,
 };
+use crate::amms::tempest_prop::titan::apply_titan_snapshot as apply_tempest_titan_snapshot;
 
 use super::hooks::HookRegistry;
 use super::titan_stream::{
@@ -48,8 +49,7 @@ const STELAXIS_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 
 /// 该 AMM 变体是否需要 Titan 实时流（链上看不到的高频报价）。
 ///
-/// 目前：Fermi（Ethereum 主网 PropAMM）。未来接入 Kipseli/bopAMM 等
-/// Titan PropAMM venue 时在此扩展。
+/// 目前：Fermi / Stelaxis / Tempest / Kipseli / Goliath（Titan v2 venues）。
 pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
     matches!(
         amm,
@@ -57,10 +57,11 @@ pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
             | AMM::StelaxisPropPool(_)
             | AMM::TempestPropPool(_)
             | AMM::KipseliPropPool(_)
+            | AMM::GoliathPropPool(_)
     )
 }
 
-/// 收集 StateSpace 中全部需要 Titan 流的 pool 地址（Fermi + Stelaxis）。
+/// 收集 StateSpace 中全部需要 Titan 流的 pool 地址。
 async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
     let guard = state.read().await;
     guard
@@ -70,7 +71,8 @@ async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
             AMM::FermiPropPool(_)
             | AMM::StelaxisPropPool(_)
             | AMM::TempestPropPool(_)
-            | AMM::KipseliPropPool(_) => Some(*addr),
+            | AMM::KipseliPropPool(_)
+            | AMM::GoliathPropPool(_) => Some(*addr),
             _ => None,
         })
         .collect()
@@ -102,6 +104,10 @@ async fn apply_snapshot_to_state(
     let mut kipseli_sequence_drops = 0usize;
     let mut kipseli_stale_rejected = 0usize;
     let mut kipseli_malformed_rejected = 0usize;
+    let mut goliath_quotes = 0usize;
+    let mut goliath_sequence_drops = 0usize;
+    let mut goliath_stale_rejected = 0usize;
+    let mut goliath_malformed_rejected = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
@@ -140,6 +146,14 @@ async fn apply_snapshot_to_state(
                     kipseli_malformed_rejected += outcome.malformed_rejected;
                     affected.extend(outcome.affected_pools);
                 }
+                AMM::GoliathPropPool(pool) => {
+                    let outcome = apply_goliath_titan_snapshot(pool, snapshot);
+                    goliath_quotes += outcome.quotes_applied;
+                    goliath_sequence_drops += outcome.sequence_drops;
+                    goliath_stale_rejected += outcome.stale_rejected;
+                    goliath_malformed_rejected += outcome.malformed_rejected;
+                    affected.extend(outcome.affected_pools);
+                }
                 _ => {}
             }
         }
@@ -164,6 +178,10 @@ async fn apply_snapshot_to_state(
             kipseli_sequence_drops,
             kipseli_stale_rejected,
             kipseli_malformed_rejected,
+            goliath_quotes,
+            goliath_sequence_drops,
+            goliath_stale_rejected,
+            goliath_malformed_rejected,
             affected = affected.len(),
             "titan overrides applied to propamm pools"
         );

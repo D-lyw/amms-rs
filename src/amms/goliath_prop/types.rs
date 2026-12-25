@@ -55,6 +55,22 @@ pub const GOLIATH_WBTC: Address = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193b
 /// 当前协议语义上的 quote token 集合。`base` 是另一个 token。
 pub const GOLIATH_QUOTE_TOKENS: [Address; 2] = [GOLIATH_USDC, GOLIATH_USDT];
 
+/// beacon 链 genesis 时间戳（Titan `slot → block.timestamp` 基准）。
+pub const GOLIATH_BEACON_GENESIS_TS: u64 = 1_606_824_023;
+/// Ethereum 每 slot 秒数。
+pub const GOLIATH_SECS_PER_SLOT: u64 = 12;
+
+/// `block_timestamp = 1606824023 + 12 * slot`（Titan v2 的 block time）。
+pub fn goliath_block_time(slot: u64) -> u64 {
+    GOLIATH_BEACON_GENESIS_TS.saturating_add(slot.saturating_mul(GOLIATH_SECS_PER_SLOT))
+}
+
+/// 该 slot 的结束时刻（下一个 slot 的开始）。
+pub fn goliath_slot_deadline(slot: u64) -> u64 {
+    GOLIATH_BEACON_GENESIS_TS
+        .saturating_add(slot.saturating_add(1).saturating_mul(GOLIATH_SECS_PER_SLOT))
+}
+
 /// 通用 propAMM `Swapped` topic。
 pub const GOLIATH_SWAPPED_EVENT: B256 =
     b256!("0x1eeaa4acf3c225a4033105c2647625dbb298dec93b14e16253c4231e26c02b1d");

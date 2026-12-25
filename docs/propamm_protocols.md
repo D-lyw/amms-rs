@@ -37,7 +37,7 @@ propAMM 不是一类东西。至少要分成：
 | **Elfomo** (XLayer) | 离散 orderbook 分段线性阶梯（per-asset ladder，宽度/偏离现算，vault 相关加宽） | flashblocks raw-tx `updatePrices`/profile；Router `ElfomoTrade` 金库 ledger；种子覆盖率自证 | price seed、ladder profile、vault 余额（orderbook 读时按余额重算） | 周期快照 45s；`merge_snapshot` 对 current 合并；`observe_block` 覆盖告警（不逐块 RPC） | 余额容量、seed 覆盖、时效等 | `2026-09-01_elfomo_prop_xlayer_research.md` |
 | **Fermi** (Ethereum) | 状态驱动分段线性曲线：lane 中间价 + 金库失衡度 + c1/c2 分段插值（含 last-trade 同块校正） | Titan v2 stateOverride（lane price/meta）；Router `Swapped`（last-trade）；oracle PairActiveSet；ERC20 Transfer（vault） | lane(fairPrice,b,a,update_block)、pair_params、vault_balances、maxOutput、last_trade_word、active | `titan_consumer::reconcile_lanes`（默认 300s，可配）读 oracle lane；vault 账本由 Transfer 维护 | `lane_is_fresh`（update_block > processed_head）、PB price bounds、active、vault/容量 | `fermi_prop/design.md`、`fermi_prop/internal.md` |
 | **Stelaxis** (Ethereum) | 离散 5-level piecewise-linear book（两方向各 5 档 discount/size） | Titan v2 stateOverride（registry lane 两 slot）；venue `Paused/Unpaused` 事件；`Swapped` 事件维护同块 used | anchor/blockTag/update_ts、两方向各 5×(discount,size)、quote_slot、paused、outflow caps、pair_sequence、same_block_sell/buy_used + used_block | Titan consumer 独立 5 分钟 reconcile（读 registry 2 slot + paused + 2×outflow）；next-block 报价不做周期快照 | blockTag == processed_head+1、blockTag 低位=block、timestamp=slot time、slot deadline；paused；anchor>0；outflow cap；same-block used 仅 `quote_target==used_block` 生效 | `stelaxis_prop/design.md`、`stelaxis_prop/internal.md` |
-| **Goliath** (Ethereum) | 状态驱动整数定价（**不是离散 ladder**）：slot0 `p` + 库存 skew（两侧互为倒数形式）+ 规模冲击 `q/min(bal_base+Y, cap)` + 1e18 定点费；每一步 floor，`p_final` 受严格护栏 | **无事件价格**：轮询 PriceEngine slot0（`price u128 / fee u64 / expiry u64`）+ vault slot1；router `Swapped` 更新 vault 库存；无事件 addPair/setPriceEngine | price/fee/expiry + `last_price_block`、vault base/quote ledger、cap/price_min/max、`pair_listed`、last_synced_block | 12s slot0-only 快轮询 + 每 5 轮（60s）全量 `getVault→slot1→slot0→balanceOf`（`start_goliath_prop_sync_task`，RPC 在写锁外）；consumer maintenance `init_batch` 全量重锚；Swapped ledger rebase | `expiry > ts` 是链上 isActive（默认最后快照指示报价，严格 gate 用 `is_active_at`）；price=0/amount=0/out>balance→0；`p_final` 越严格 (min,max) → revert；`pair_listed`；B_adj≥1e18/checked 溢出→Err | `goliath_prop/protocol.md`、`implementation.md`、`internal.md` |
+| **Goliath** (Ethereum) | 状态驱动整数定价（**不是离散 ladder**）：slot0 `p` + 库存 skew（两侧互为倒数形式）+ 规模冲击 `q/min(bal_base+Y, cap)` + 1e18 定点费；每一步 floor，`p_final` 受严格护栏 | **Titan v2 stateOverride**（`maker="Goliath"`, `quoteAddress=0x4367…`）→ `stateOverride[priceEngine].stateDiff[slot0]` + `assetPairs/pairSequences/slot/blockNumber`；`Swapped` 更新 vault 库存；updatePrice 无事件 | price/fee/expiry + `quote_slot/quote_block/pair_sequence` + `processed_head`、vault base/quote ledger、cap/price_min/max、`pair_listed`、last_synced_block | `init_batch`/maintenance 读 getVault→slot1→slot0→balanceOf 做 bootstrap；Swapped ledger rebase；**不再有 slot0 专用轮询** | `quote_is_fresh`：`quote_block == processed_head+1 && expiry > block_time(quote_slot)`，无 Titan 快照/过期→Err；price=0/amount=0/out>balance→0；`p_final` 越严格 (min,max) → revert；`pair_listed`；B_adj≥1e18/checked 溢出→Err | `goliath_prop/protocol.md`、`implementation.md`、`internal.md` |
 | **Tempest** (Ethereum) | 离散累计 spread 阶梯：`num_bands`=1..8 个 band（live 实测 7/8），每档固定价 `mid*(1±spread)`、band 用累计 token0 size 边界；**不是 x*y=k 曲线**。有 ladder 上限 + vault 库存硬容量，超限 revert，无 partial fill | Titan v2 stateOverride（venue-target 的 PrioUpdateRegistry lane 2 slot）；venue `Swapped`；`OpenTakerAccessSet(bool)`；`Paused/Unpaused`；`Upgraded`；同块 laneFill | `mid_scaled`、`num_bands`+bands[size_limit,spread]、lane_update_ts、lane_slot/block、pair_sequence、paused、open_taker_access、taker_is_allowed/blocked、vault balances、lane_fill0/1 + lane_fill_block | `init_batch` 读 laneFor + registry storage 仅做静态初始化；实时只靠 Titan 状态流；**尚未实现周期 reconcile 兜底** | lane 窗口 T−3..T+12、lane_block 对 processed_head、paused；taker gate（blocked / !open && !allowed）；ladder 上限与 vault 余额；allowedTaker 价格档位（0.999） | `tempest_prop/protocol.md`、`implementation.md`、`internal.md` |
 | **Kipseli** (Ethereum) | tier-discount 的**分段线性函数积分平均**（`k = avg ∫ g`）+ 库存路径积分偏斜；`q/2^25` 基准价，买方向加 chunk spread；**不是 ladder/CFMM**，且最终 `min(vault tokenOut)` | Titan v2 stateOverride（quoteEngine-target PUR lane 2 slot；slot1 4×64bit chunk）；wrapper `Swapped` 共享 vault 余额；adjuster `BadPenaltySet`（全局）+ `CurveSet`（per-base A/B）动态参数；`Swapped.amountIn` 推进 per-block `used[tokenIn]` | `price_q25`/`spread`/`chunk_index`、五段 A/B 与 C/D、lane_update_ts/slot/block、pair_sequence、vault balances、adjuster A/T/caps/bad_penalty（A/bad 动态）、block_used0/1 + used_block | `init_batch` 读 engine tier/adjuster；链上 lane 仅作静态初始化；实时只靠 Titan 状态流 + adjuster 事件 + Swapped/used；**通用 maintenance coverage（消费方默认360s，`Variant::sync_all_pools`→`batch::init_batch`）**；无专用 lane reconcile | `lane_update_ts == slotTime`、`lane_block == processed_head+1`；卖 base `balance+amount >= caps` →0；最终 vault cap；无 pause；`isActive` 的 listedTokens 不全，不能当 gate；used 仅同 block 有效，stage1=Stage0(used+amount)-Stage0(used) | `kipseli_prop/protocol.md`、`implementation.md`、`internal.md` |
 
@@ -75,7 +75,7 @@ propAMM 不是一类东西。至少要分成：
 - 事件遗漏要靠「周期快照 + 字段水位 + rebase」收敛；`last_synced_block` 不能用于
   判断字段新不新。
 
-### 2.2 oracle 流型（Fermi / Stelaxis）
+### 2.2 oracle 流型（Fermi / Stelaxis / Tempest / Kipseli / Goliath）
 
 - 报价状态（价格、档位、anchor）**不经事件**，只能由 Titan `stateOverride`
   给出；链上 `eth_call quote` 能验证的是同一块的状态，不能证明“下一块”的状态。
@@ -104,6 +104,14 @@ propAMM 不是一类东西。至少要分成：
   `BadPenaltySet`（badPenalty 全局）和 `CurveSet`（per-base A/B）会动态改报价斜率，
   必须同步事件，不能把 init 参数当常量。
   不能沿用 Tempest 的 ±时间窗口；`isActive` 因 `listedTokens` 只有 WETH/WBTC 而不可信。
+- **Goliath 也是 Titan v2 stateOverride 型**（2026-12-25 复核，Titan
+  `titan_getPammVenues` 有 `maker="Goliath"`/`quoteAddress=router`）：
+  `stateOverride[priceEngine].stateDiff[slot0]` 是目标块 `price|fee|expiry`，
+  `assetPairs`/`pairSequences`/`slot`/`blockNumber` 随帧给 per-pair 守卫。
+  `quote_is_fresh = quote_block == processed_head+1 && expiry > block_time(slot)`；
+  链上 latest slot0 是旧块值，只在 init/maintenance bootstrap 用，**不能当
+  next-block 报价**。它的定价是库存 skew + 规模冲击的整数公式（不是 ladder）。
+  余额来自 `Swapped` → ledger；没有专用 slot0 轮询任务。
 - propAMM 的失效条件通常不止 `paused`：`isActive`、blockTag/timestamp 过期、
   anchor 为零、outflow cap 为零/超额、容量耗尽等，都要在 `simulate_swap*` 和
   `has_sufficient_liquidity` 一起 gate。
@@ -157,12 +165,14 @@ propAMM 不是一类东西。至少要分成：
   300s live Titan WS（67 snapshots / 192 quotes / 0 mismatch）。
   已接通用 maintenance coverage（默认360s，`sync_all_pools`→`init_batch`），
   无专用 lane reconcile。
-- **Goliath**（2026-12-25）：无事件 slot0 轮询（默认 12s，仅读 slot0；每 5 轮 60s 全量对账）+ `Swapped` 库存
-  ledger（checkpoint+redo rebase）；`price/fee/expiry` 字段水位；`diff=(abs+1)/2`
-  的 ceil 修正与 `p_final` 严格护栏按链上调齐；22 个单测 + 2 个 StateSpace
-  路由测试 + 固定 block 26,693,492 的 archive `init_batch`/quote 对拍通过。
-  链上 exact-out 不存在（模块不实现）；最后快照是"指示报价"，严格同块语义由
-  `is_active_at` gate。
+- **Goliath**（2026-12-25）：**Titan v2 stateOverride 报价主源**
+  （`maker="Goliath"`, `quoteAddress=router`；`assetPairs/pairSequences/slot/
+  blockNumber` + `quote_block==processed_head+1` / `expiry>block_time(slot)`
+  freshness gate）+ `Swapped` 库存 ledger（checkpoint+redo rebase）；`diff=(abs+1)/2`
+  的 ceil 修正与 `p_final` 严格护栏按链上调齐；25 个单测 + 2 个 StateSpace
+  路由测试 + Titan venue slot0/sequence/freshness 单测 + 固定 block 26,693,492
+  的 archive `init_batch`/quote 对拍通过。链上 exact-out 不存在（模块不实现）；
+  没有 Titan 快照或快照过期时拒绝报价，不用链上旧 slot0 充数。
 
 ## 5. 合约版本指纹（2026-12-25 补录）
 

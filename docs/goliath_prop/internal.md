@@ -178,18 +178,22 @@ diff = abs(bal_base - Y) // 2
 
 | 条件 | 链上（vault.quote / router.quote） | 本地 |
 |---|---|---|
-| inactive (`expiry<=ts`) | vault.quote 返回 0；router.quote revert `"inactive pair"` | 默认最后快照数学；`is_active_at` 供严格 gate；pair_listed=false → Err |
+| inactive (`expiry<=ts`) | vault.quote 返回 0；router.quote revert `"inactive pair"` | 无 Titan 快照 / 过期 → `quote_is_fresh` 拒绝（`Err`）；`is_active_at` 是原始判定 |
+| Titan 目标块 | `stateOverride` 给 N+1 的 slot0；`expiry > block_time(slot)` 时该块 active | `quote_block == processed_head+1` + `expiry > block_time(slot)`；否则 stale |
+| 无 Titan 快照 | 链上 latest slot0 已是过去块；是过期值 | `quote_slot=None` → `simulate_swap` `Err`（不用链上旧价充数） |
 | `price==0` | vault.quote 0（即便 expiry 仍 >ts） | `Ok(0)` |
 | `amount==0` | vault.quote 0 | `Ok(0)` |
 | `out > bal_out` | vault.quote 0（无 partial fill） | `Ok(0)` |
 | `p_final` 越护栏 | revert 空 data | `Err` |
 | `B_adj >= 1e18` / 下溢 | panic `0x4e487b71…11` | checked → `Err` |
 | `p` 远低于 guard | 有时先 arithmetic panic（如 p=1） | checked → `Err` |
-| priceEngine 替换 | owner `setPriceEngine`（无事件） | slot1 周期读取 + init 刷新 |
-| pair 删除 | `addPair(...,vault=0)` 后 `getVault=0`、vault 不再 active | 周期 `getVault` 标 `pair_listed=false` |
+| priceEngine 替换 | owner `setPriceEngine`（无事件） | `init_batch` / maintenance 读 slot1 刷新 |
+| pair 删除 | `addPair(...,vault=0)` 后 `getVault=0`、vault 不再 active | maintenance `getVault` 标 `pair_listed=false` |
 
 注：`Vault.quote` 的 inactive 早退是普通 return 0；router 的 require 是额外
-一层。本地 `simulate_swap` 以最后快照为准（protocol §8），不把 `expiry` 当硬门。
+一层。本地 `simulate_swap` 的报价身份来自 Titan stateOverride，必须过
+`quote_is_fresh`（`quote_block == processed_head+1` 且
+`expiry > block_time(quote_slot)`）；**不是**用链上旧 slot0 或最后快照。
 
 ### 6.1 逐位样本
 
@@ -219,6 +223,34 @@ revert 边界）。其中 WETH/USDT `1e6 quote→base` 得 `663166408488136`、
 `1e12→1507`；WBTC/USDT `1e6→2132`、反向 `1e6→468945525`。这覆盖了
 `cap=None`（WETH/USDT）与两个 WBTC pair 的 cap=1e8 路径。
 
+### 6.2 Titan v2 venue 复核（2026-12-25，修正原始调研）
+
+**早期调研的"Goliath 不需要 Titan 流"结论已作废。** 2026-12-25 直接调
+`titan_getPammVenues`（JSON-RPC `https://eu.data.titanbuilder.xyz/data`）：
+返回 `venues[]` 里有 `maker="Goliath"`、`quoteAddress=0x4367985a…`，
+`pricedAddresses` 也是该 router，`assetPairs` 是 4 个当前 pair，
+`pairSequences` 是 4 个 U256，`slot=15946782`、`blockNumber=26706033`。
+
+- 该帧 `stateOverride` 包含四个 PriceEngine 的 `stateDiff[slot0]`：
+  - USDC/WETH：`1580843491 / 4e13 / 1798185408`
+  - WETH/USDT：`1581437449 / 6e13 / 1798185408`
+  - WBTC/USDC：`500212555340219440961 / 1e14 / 1798185408`
+  - WBTC/USDT：`500400496238083218513 / 8e13 / 1798185408`
+  （均为 price / fee / expiry；由 slot0 解包）。
+- `slot=15946782` → `block_time = 1606824023 + 12*15946782 = 1798185407`；
+  实测 block **26706033** 的 timestamp 正是 `1798185407`，四个 expiry 都是
+  `+1`。这说明 `venue.blockNumber` 是目标块，stateOverride 是目标块 prestate。
+- `stateOverride` 还包含 owner EOA 的 balance/nonce（与报价无关），**不包含**
+  vault 地址/余额；vault 余额仍由链上 `Swapped` 事件 + init/maintenance
+  `balanceOf` 维护。
+- 因此 Titan 是**价格主源**：本地 `quote_block == processed_head+1` +
+  `expiry > block_time(quote_slot)` 才能报价；`updatePrice` 无事件、链上
+  canonical slot0 是旧块值。之前的"最后 slot0 快照"设计是错的（本分支先期
+  版本已删除）。
+- 注意 Titan venue 列表/字段会变（maker opt-in、节流，assetPairs 会随做市商
+  启停）；本记录的 `assetPairs` 顺序只对该帧有效，代码必须按 token 对匹配后
+  取 `pairSequences` 位置，不能按地址排序猜。
+
 ## 7. 尚未确认 / 不应写死的点
 
 - PriceEngine 的 `0xe61cfa2f(address,uint256)` mapping（owner-only，值
@@ -229,7 +261,7 @@ revert 边界）。其中 WETH/USDT `1e6 quote→base` 得 `663166408488136`、
   当前是 EOA/无代码，未用于定价。
 - `cap`/护栏常量以外的每个 engine 编译期值；目前四个 engine 的 cap/guard
   已由字节码常量和实测边界确认（见 protocol §5.3）。
-- `priceEngine` owner/Updater 的更新频率；这决定最后快照的陈旧程度，
+- `priceEngine` owner/Updater 的更新频率；这是 Titan 报价节奏的一部分，
   不是本地公式的一部分。
 - 本轮没有在主网 fork 上发真实 `swap` 交易（只读 eth_call 对拍）；
   `Swapped` 事件形状由已验证源码 + 合成日志路由测试覆盖。

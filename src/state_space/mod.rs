@@ -245,14 +245,6 @@ const DEFAULT_CALIBER_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// （价格种子）+ Router `ElfomoTrade`（金库增量），本任务只作低频纠错兜底：
 /// 45s 兼顾 RPC 限流与漂移窗口上界；显式 `with_elfomo_sync_interval` 优先。
 const DEFAULT_ELFOMO_RECONCILE_INTERVAL: Duration = Duration::from_secs(45);
-/// GoliathAMM 零事件 slot0 轮询默认间隔（块级，≈ 1 个 Ethereum slot）。
-///
-/// `updatePrice` 不发事件，但 slot0 是持久槽（expiry 只决定 isActive，不擦除）；
-/// 本模块又以"最后 slot0"作指示报价，所以不需要 sub-block 高频。12s 的快 tick
-/// 只读 4 个池的 slot0（4 个 storage word）；每 5 轮（60s）再做一次
-/// getVault/slot1/balanceOf 全量对账。显式 `with_goliath_sync_interval` 优先。
-const DEFAULT_GOLIATH_SYNC_INTERVAL: Duration = Duration::from_secs(12);
-
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogSource {
@@ -2288,8 +2280,6 @@ pub struct StateSpaceBuilder<N, P> {
     /// Dedicated interval for ElfomoFi propAMM orderbook re-anchor
     /// (L1 updatePrices 事件断流时的最后兜底)。
     pub elfomo_sync_interval: Option<Duration>,
-    /// GoliathAMM 零事件 slot0 周期轮询间隔（默认 12s；每 5 轮全量对账）。
-    pub goliath_sync_interval: Option<Duration>,
     pub pending_sync_worker_interval: Duration,
     pub drift_probe_interval: Duration,
     pub maintenance_interval: Option<Duration>,
@@ -2328,7 +2318,6 @@ where
             caliber_reconcile_interval: None,
             binaryfi_sync_interval: None,
             elfomo_sync_interval: None,
-            goliath_sync_interval: None,
             pending_sync_worker_interval: DEFAULT_PENDING_SYNC_WORKER_INTERVAL,
             drift_probe_interval: DEFAULT_DRIFT_PROBE_INTERVAL,
             maintenance_interval: None,
@@ -2481,18 +2470,6 @@ where
     pub fn with_elfomo_sync_interval(self, interval: Duration) -> StateSpaceBuilder<N, P> {
         StateSpaceBuilder {
             elfomo_sync_interval: Some(interval),
-            ..self
-        }
-    }
-
-    /// 设置 GoliathAMM propAMM 的零事件 slot0 轮询间隔（默认 12s）。
-    ///
-    /// 快 tick 只读 PriceEngine slot0；每 5 轮才做一次 getVault/slot1/balanceOf
-    /// 全量对账（余额主通道仍是 Swapped 事件）。RPC 不在 state 写锁内；
-    /// `updatePrice` 没有事件，不能只依赖维护周期。
-    pub fn with_goliath_sync_interval(self, interval: Duration) -> StateSpaceBuilder<N, P> {
-        StateSpaceBuilder {
-            goliath_sync_interval: Some(interval),
             ..self
         }
     }
@@ -2944,27 +2921,6 @@ where
             );
         }
 
-        // GoliathAMM: `updatePrice` has no event; poll slot0/vault slot1/balances.
-        // Only auto-start (with the 12s default) when Goliath pools are loaded;
-        // an explicit `with_goliath_sync_interval` always starts the task.
-        let has_goliath_prop = {
-            let guard = state_space.read().await;
-            guard
-                .state
-                .values()
-                .any(|amm| matches!(amm.as_ref(), AMM::GoliathPropPool(_)))
-        };
-        if has_goliath_prop || self.goliath_sync_interval.is_some() {
-            let interval = self
-                .goliath_sync_interval
-                .unwrap_or(DEFAULT_GOLIATH_SYNC_INTERVAL);
-            tokio::spawn(sync_services::start_goliath_prop_sync_task(
-                state_space.clone(),
-                self.provider.clone(),
-                interval,
-            ));
-        }
-
         // Curve pools: StableSwap runtime refresh plus CryptoSwap oracle/runtime refresh
         if let Some(interval) = self.curve_sync_interval.or(non_event_interval) {
             tokio::spawn(sync_services::start_curve_rate_sync_task(
@@ -3079,6 +3035,9 @@ impl StateSpace {
         if let AMM::KipseliPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::GoliathPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
         self.state.insert(amm.address(), Arc::new(amm));
         if is_curve_legacy {
@@ -3099,6 +3058,9 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::KipseliPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
+            if let AMM::GoliathPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
         }
@@ -3344,9 +3306,7 @@ impl StateSpace {
                 .state
                 .iter()
                 .filter_map(|(pool_address, amm)| match amm.as_ref() {
-                    AMM::KipseliPropPool(pool) if pool.venue == log_address => {
-                        Some(*pool_address)
-                    }
+                    AMM::KipseliPropPool(pool) if pool.venue == log_address => Some(*pool_address),
                     _ => None,
                 })
                 .collect();
