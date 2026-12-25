@@ -2007,9 +2007,11 @@ impl<N, P> StateSpaceManager<N, P> {
                     }
                 }
                 AMM::KipseliPropPool(p) => {
-                    // Swapped is emitted by KipseliPropAMMWrapper, not the virtual key.
+                    // Swapped is emitted by KipseliPropAMMWrapper, and the
+                    // dynamic badPenalty/curve updates by adjuster.
                     if has_events {
                         topic_addresses.insert(p.venue);
+                        topic_addresses.insert(p.adjuster);
                     }
                 }
                 _ => {
@@ -3280,22 +3282,60 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::kipseli_prop::KIPSELI_SWAPPED_EVENT;
+        use crate::amms::kipseli_prop::{
+            KIPSELI_BAD_PENALTY_SET_EVENT, KIPSELI_CURVE_SET_EVENT, KIPSELI_SWAPPED_EVENT,
+        };
 
-        if topics.first() != Some(&KIPSELI_SWAPPED_EVENT) || topics.len() < 4 {
+        let topic0 = *topics.first()?;
+        if topic0 == KIPSELI_SWAPPED_EVENT {
+            if topics.len() < 4 {
+                return None;
+            }
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                    AMM::KipseliPropPool(pool) if pool.venue == log_address => {
+                        Some(*pool_address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            return (!targets.is_empty()).then_some(targets);
+        }
+
+        if topic0 != KIPSELI_BAD_PENALTY_SET_EVENT && topic0 != KIPSELI_CURVE_SET_EVENT {
             return None;
         }
-        let has_venue = self.state.iter().any(|(_, amm)| {
-            matches!(amm.as_ref(), AMM::KipseliPropPool(pool) if pool.venue == log_address)
+        let uses_adjuster = self.state.iter().any(|(_, amm)| {
+            matches!(amm.as_ref(), AMM::KipseliPropPool(pool) if pool.adjuster == log_address)
         });
-        if !has_venue {
+        if !uses_adjuster {
             return None;
         }
+        if topic0 == KIPSELI_BAD_PENALTY_SET_EVENT {
+            // Global across every base sharing this adjuster.
+            return Some(
+                self.state
+                    .iter()
+                    .filter_map(|(addr, amm)| {
+                        matches!(amm.as_ref(), AMM::KipseliPropPool(pool) if pool.adjuster == log_address)
+                            .then_some(*addr)
+                    })
+                    .collect(),
+            );
+        }
+        // CurveSet token is indexed in topic1; only the pool with that base.
+        let token = Address::from_word(*topics.get(1)?);
         let targets: Vec<Address> = self
             .state
             .iter()
-            .filter_map(|(pool_address, amm)| match amm.as_ref() {
-                AMM::KipseliPropPool(pool) if pool.venue == log_address => Some(*pool_address),
+            .filter_map(|(addr, amm)| match amm.as_ref() {
+                AMM::KipseliPropPool(pool)
+                    if pool.adjuster == log_address && pool.base_token() == token =>
+                {
+                    Some(*addr)
+                }
                 _ => None,
             })
             .collect();

@@ -160,6 +160,14 @@ where
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("kipseli: CURVE_RESOLUTION failed: {e}")))?;
+    let min_slippage = adjuster
+        .minSlippageInBps()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: minSlippageInBps failed: {e}")))?;
+    pool.min_slippage_in_bps = i64::try_from(min_slippage)
+        .map_err(|e| AMMError::Msg(format!("kipseli: minSlippageInBps out of range: {e}")))?;
     if pool.slippage_b != U256::ZERO {
         return Err(AMMError::Msg(
             "kipseli: non-zero slippageCurve B is not modelled".to_string(),

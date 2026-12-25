@@ -176,14 +176,79 @@ balance)**。原始配置下同样金额返回 0，是因为 `caps=250e18` 的�
 （balance+amountIn≥caps）先触发。USDC→WETH 的大额也封顶为 vault WETH
 （snapshot 时 98.815459451… WETH）。
 
-## 8. 尚未闭合的边界
+## 8. 边界行为与残余风险
 
 - `slot0` payload 低位语义（实测低 nibble 为 2）没命名；不用于报价。
 - `slippageCurve` 的 B：主网为 0 且 `minB=maxB=0`；B 非零的行为未知。
 - `minSlippageInBps=-3`：把 `A` 改大到 4e18、balance=0 时 adjuster revert
-  `"slippage too low"`，说明存在“最多 -3bp”的边界 require（不是静默 clamp）。
-  当前 A≤2.5e18，正常路径碰不到；实现只要报错而不是继续给价。
-- `maxBadPenaltyIn1M` 的可达区间未测完；当前配置下的正常 quote 不触发。
+  `"slippage too low"`。进一步实测 A=4e18、0.1 WETH、balance=30e18（路径平均
+  bonus≈3.0bp）成功，balance=20e18（≈3.33bp）revert：边界是
+  `bonus_s <= 3e6`（s 为 1e-10 单位），正好 3bp 允许。实现已读取
+  `minSlippageInBps()` 并在超界时返回 None / `simulate_swap` Err。
+- `maxBadPenaltyIn1M=1e7`：固定当前配置把 buy 的 stage1Out 设成
+  100/300/500/1000/2000 WETH（base balance=0）调用 adjuster 都成功，输出与
+  公式一直吻合；没有观察到对单笔输出的 cap。它更像参数设置的上界，不是 quote
+  中的 clamping 常量。
 - `quoteEngine` / adjuster 没有已验证源码；升级后必须重跑对拍。
-- 同块无 laneFill 字段；只存在 vault 余额变化。Quote 依赖的状态集合已由 trace
-  枚举（PUR getState×2、balanceOf×2、engine/config、adjuster）。
+- 同块没有 snapshot 里的 laneFill 字段，但存在 vault 余额变化 **和** quoteEngine
+  的 per-block `used[tokenIn]` 状态（见 §10）；初版 trace 读状态集合漏了后者。
+
+## 9. 验收测试发现并修复的 bug
+
+- Titan `stateOverride` 的账户 key 是 **共享 PrioUpdateRegistry `0xDa7…B81`**，不是
+  quoteEngine。初版 `apply_titan_snapshot` 错误地按 `venue.accounts[quote_engine]`
+  查 `state_diff`，单测 fixture 也跟着错了，所以单测通过但真实 WS 流永远
+  `lanes_applied=0`。第一次 live smoke（60s）暴露后改为
+  `venue.accounts[pool.oracle]`，更新 fixture；修复后 60s live 流即
+  `lanes_applied=52, quotes_checked=32, mismatches=0`。
+- 这条 bug 说明仅靠人工构造的 snapshot fixture 不够；long-live Titan WS
+  测试是必需的接入验收，而不是可选项。
+
+- 第二次 300s live（已修正 registry key 后）在 block 26705334 出现 72/192 个
+  mismatch，且只影响每个池的一个方向。原因是把 adjuster 参数当成了 init 常量：
+  `badPenaltyIn1M` 在 block 26705333 从 init 时的 1.5e6 变为 1.4e6，block
+  26705335 又回 1.5e6。主网 adjuster 通过事件动态改参：
+  - `BadPenaltySet(uint256,address)` topic `0xa270ea028f956a097f5a0a78db9cc82622dabe49f0084ae15b39333027a195e1`
+    （10k 块 177 次；data[0..32] 是新值）
+  - `CurveSet(address,int256,int256,address)` topic `0xab01596ba8cef4e7023eddd0c19e63e2cf9f488ba6fddeffdea1de720a9c5253`
+    （10k 块 108 次；topic1=base，data=A,B；B 始终0）
+  - 这两个事件必须加入 `sync_events()`、StateSpace query address + `resolve_kipseli_targets`，
+    `BadPenaltySet` 广播到该 adjuster 的所有池，`CurveSet` 只路由匹配 base 的池。
+  - 修复后 live 测试每次采样前补拉 adjuster 日志并 `sync`，动态参数与链上一致。
+- 第一版的 trace 只列了 quote 的读状态集合，漏了这些**参数有事件**的路径；
+  trace 枚举不是完整的状态依赖证明，事件日志扫描+长测才是。
+
+## 10. 第二次长测的剩余 bug：同块累计输入 used
+
+- 修完 registry key 后，300s live 在 block 26705386 又有 8/192 个 mismatch，
+  全是 WBTC sell。该 block 有一笔 WBTC→USDC 真实 `Swapped`：
+  `amountIn=2,585,727`、`amountOut=1,286,435,063`。
+- 对比 block 26705386 的 quote 在 used=0/非0 两份 AVM trace，只有两个额外
+  SLOAD 的差异：一个是 WBTC 的 used 槽（值恰好 2,585,727），另一个是 USDC
+  方向（该 block 为 0）；前者只在 WBTC sell 路径被读取，后者只在 USDC→WBTC
+  buy 被读取。槽的地址随 block.number 变化（block 26705255 与 26705386 不同），
+  即 `mapping(block.number => mapping(tokenIn => uint256))` 的累计输入。
+- 反推真实整数公式（block 26705386：q=1669403253281, WBTC spread=14）：
+  令 `Stage0(x;tokenIn)` 是原 stage1 函数（含 tier 整数 `k` 与 buy 的 spread），
+  先分别 floor：
+  `stage1 = Stage0(used+amount) - Stage0(used)`。
+  不是单纯的 F 差：直接 `raw0*(100000 - ΔF/amount)/100000` 会差 1–2 wei。
+  28 个 sell 网格点（amount∈{1,5,10,20,30}m × 6 used）和 8 个 buy 网格点
+  全部逐位一致。
+- 其它验证：
+  - 同一 block 内 `used` = 先前 `Swapped.amountIn` 之和（block 26705386 的第一笔
+    是 2,585,727；block 26705386 之后查同一槽仍是 2,585,727，因为槽按 block 哈希）。
+  - 重建 WBTC/USDC 的 block 26705386 真实状态：local quote 0.01/0.1/1 WBTC
+    = 497,510,308 / 4,974,825,691 / 49,736,077,226，与 `wrapper.quote` 完全一致；
+    `used`=2,585,727 时必须用上述差分公式，1m 时 used 影响可能因整数 floor 为 0。
+  - 长测采样前补拉 wrapper `Swapped` 日志并 `sync`；`Swapped.amountIn` 推进
+    tokenIn 的 block_used；`simulate_swap_mut` 也必须推进；新 block 令
+    `used_block != lane_block` 自动视为 0。
+- 仍不知道 used 映射槽的 Solidity 命名与 keccak 键 derivation；实现不依赖该键，
+  而是按事件/block 在本地重建语义，已用真实 quote 对拍。
+
+修复后最终 300s live（v3）结果：`snapshots=67, kipseli_snapshots=48,
+lanes_applied=192, swapped_logs=2, adjuster_logs=0, samples=32,
+quotes_checked=192, quote_mismatches=0, pair_dirs=8`；其中 2 条真实 Swapped
+确实进入了 used 计算。该 300s 区间没有 adjuster 事件；adjuster 动态参数的
+链路由两轮早期 live 暴露、真实主网日志样本和 22 个单测覆盖。

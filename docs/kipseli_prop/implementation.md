@@ -57,17 +57,26 @@ virtual_address = keccak256(abi.encode("KipseliProp", quoteEngine, sorted(token0
 | `pair_sequence: U256` | Titan `pairSequences` 对应下标（单调守卫） |
 | `tier_buy_amounts: [U256;5]`, `tier_buy_params: [U256;5]` | engine A/B（USDC→base） |
 | `tier_sell_amounts: [U256;5]`, `tier_sell_params: [U256;5]` | engine C/D（base→USDC） |
-| `slippage_a: U256`, `slippage_b: U256` | `adjuster.slippageCurve(base)`；当前 B=0 |
+| `slippage_a: U256`, `slippage_b: U256` | init 读 `slippageCurve(base)`；**A 是动态的**，`CurveSet` 事件更新；B 当前恒 0 |
 | `target_balance: U256`, `cap_balance: U256` | `tokenTargetBalance(base)`, `caps(base)` |
 | `curve_resolution: U256` | `adjuster.CURVE_RESOLUTION()`（当前 1e18） |
-| `bad_penalty_in_1m: U256` | `badPenaltyIn1M()`（当前 1.2e6）；用于 bad 方向斜率 |
+| `bad_penalty_in_1m: U256` | init 读 `badPenaltyIn1M()`；**动态**，`BadPenaltySet` 事件更新；用于 bad 方向斜率 |
+| `min_slippage_in_bps: i64` | `minSlippageInBps()`（当前 -3）；bonus 超过该 bps 上限时链上 revert |
 | `vault_balance0/1` | vault 的 token0/token1 余额；init 读，Swapped 增量、simulate_mut 更新 |
+| `block_used0/1: U256`, `used_block: Option<u64>` | quoteEngine 的 per-block `used[tokenIn]`；`Swapped.amountIn`/`simulate_swap_mut` 累加，`used_block==lane_block` 时才用于报价，否则视为 0（新 block 清零） |
 | `virtual_address`, `chain_id`, `created_block`, `last_synced_block` | StateSpace 身份与水位 |
 | `processed_head: Option<Arc<AtomicU64>>`, `target_block: Arc<AtomicU64>` | 与其它 Titan 池相同，serde skip |
 
-合约另有 `minSlippageInBps() = -3` / `maxBadPenaltyIn1M()` 边界保护；当前四个
-token 的 `A` 都不大（`A/1e18*1bp ≤ 2.5bp < 3bp`），正常库存范围内不会触及。
-本实现暂未读取/模拟超出这些边界的 revert；如果未来配置把 A 调大，必须重测。
+`minSlippageInBps() = -3` 已在 init 读取并参与边界判断：当 bonus 的整数
+`s(1e-10 单位) > -minSlippageInBps * 1e6` 时返回 `None`（链上 `slippage too low`
+revert；实测 A=4e18/balance=30e18 的 3bp 边界可通过，20e18 则 revert）。
+`maxBadPenaltyIn1M()` 在当前配置下即使极度偏离也未见作为逐笔输出的 cap；本实现
+没有把它强加为约束（它更像参数设置边界）。
+
+**不能把 A / badPenalty 当 init 常量**：主网 10k 块内 `BadPenaltySet` 出现 177
+次、`CurveSet` 108 次；WETH A 曾在 1.5/2.0/2.5/5.0e18 间切换。长测第一次 300s
+在 block 26705334 发现 quote 偏差，正是因为 `badPenaltyIn1M` 从 init 的1.5e6
+变为 1.4e6（block 26705335 又回1.5e6，所以偏差只出现在那一段）。
 
 ## 4. 初始化
 
@@ -78,7 +87,7 @@ token 的 `A` 都不大（`A/1e18*1bp ≤ 2.5bp < 3bp`），正常库存范围�
 2. engine `getListedTokens()` → 找 `chunk_index`；读 engine `0xd1b44148(base)`
    的 21 个 word，解析为 A/B/C/D（4×5）。
 3. adjuster 的 `slippageCurve(base)`、`caps(base)`、`tokenTargetBalance(base)`、
-   `badPenaltyIn1M()`、`CURVE_RESOLUTION()`。
+   `badPenaltyIn1M()`、`CURVE_RESOLUTION()`、`minSlippageInBps()`。
 4. `decimals()`（token0/token1）、vault 的 token0/token1 `balanceOf`。
 5. PUR 的 `base/base+1`（`base = lane_slot(quote_engine, 0)`）解码出
    `update_ts/price/spread`（仅作为链上旧值；`lane_slot=block=None`）。
@@ -97,8 +106,10 @@ token 的 `A` 都不大（`A/1e18*1bp ≤ 2.5bp < 3bp`），正常库存范围�
 
 1. 若 snapshot 的 sequence `<= pair_sequence` → drop（同一个 slot 可能有多份
    quote；不能只按 slot 去重）。
-2. 从 `venue.accounts[quote_engine].state_diff` 取 lane base 与 base+1；必须
-   同时存在。
+2. 从 `venue.accounts[oracle].state_diff` 取 lane base 与 base+1；必须同时存在。
+   **这里的账户是共享 PrioUpdateRegistry `0xDa7…B81`，不是 quoteEngine**：
+   quoteEngine 只是 lane slot 命名空间里的 target，Titan stateOverride 的
+   `accounts` key 是实际持有 storage 的 registry。
 3. 解码 slot0（`numSlots==2`）与 `slot1 >> (64*chunk_index)`；得到
    `updateTimestamp/q/spread`。
 4. 用 `venue.slot` 算 `T=1606824023+12*slot`，要求
@@ -120,7 +131,10 @@ token 的 `A` 都不大（`A/1e18*1bp ≤ 2.5bp < 3bp`），正常库存范围�
    用 `q / 2^25`。
 3. 若 `token_in == USDC`（买 base）：用 `(A,B)` 计算 `k`，`discount=s+k`；
    基础转换的分子乘 `2^25*10^(decBase-6)`。
-4. `stage1 = floor(base_out * (100000-discount)/100000)`（`discount` 为整数）。
+4. 先算无同块用量的 `Stage0(x) = floor(raw0(x) * (100000-discount(x))/100000)`。
+   取同块 `used = used_for_token(token_in)`（仅当 `used_block == lane_block`，
+   否则0）；`used==0` 时 `stage1=Stage0(amount)`，否则
+   **`stage1 = Stage0(used+amount) - Stage0(used)`**（两次 floor 后相减）。
 5. `adjusted = adjust_to_balance(...)`；最后
    `amountOut = min(adjusted, vault_balance(token_out))`。
 
@@ -153,22 +167,32 @@ freshness + 两边 vault 余额非零。
 
 ## 7. 事件 / 缓存
 
-- 只处理 wrapper 的 `Swapped`：`topics[2]=tokenIn`、`topics[3]=tokenOut`；
+- wrapper `Swapped`：`topics[2]=tokenIn`、`topics[3]=tokenOut`；
   `data.low[0..32]=amountIn`，`data[32..64]=amountOut`；更新 vault 两个余额。
-  因为 shared vault，每池维护自己两 token 的余额副本（同 Tempest）。
+  因为 shared vault，每池维护自己两 token 的余额副本（同 Tempest）；resolver
+  将 Swapped **路由到该 venue 的全部四个 Kipseli 池**（USDC 是共享的，只路由
+  本 pair 会让另外三个池的 cap 余额过期）。
+- adjuster `BadPenaltySet(uint256,address)`（`0xa270…`）：全局 parameter，路由到
+  同 adjuster 的全部池，`sync` 把 `bad_penalty_in_1m` 写入 data[0..32]。
+- adjuster `CurveSet(address,int256,int256,address)`（`0xab01…`）：topic1=base，
+  data=A,B，路由到 `base_token()==topic1` 的单池，更新 `slippage_a/b`。
 - 没有 paused 事件；没有 lane update 事件（PUR `updateState` 无 log）。
-- resolver：`resolve_kipseli_targets(log_address, topics)` 以
-  `log_address==pool.venue` 过滤，按 tokenIn/tokenOut 匹配唯一/同 pair 的虚拟池。
-  **不能在 resolver 中只按 address 直接命中后分流**；key 是虚拟地址，emitter 是
-  wrapper（这与 Stelaxis 的坑相同）。
-- `SyncAction::Resync` 不在普通 Swapped 上触发；无状态事件。
-- 同块由 `Swapped` 的 vault 余额更新体现，池内没有 laneFill/used 字段。
+- resolver `resolve_kipseli_targets` 同时处理 wrapper(Swapped) 和 adjuster 两个
+  动态参数事件；**不能只按 address 直接命中后分流**（key 是虚拟地址）。
+- `SyncAction::Resync` 不在普通事件上触发；无状态事件。
+- 同块除了 `Swapped` 的 vault 余额更新，还必须用 `amountIn` 推进 tokenIn 的
+  `block_used`。quoteEngine 的 stage1 变为
+  `Stage0(used+amount) - Stage0(used)`（两次整数 floor 后相减），所以同块顺序
+  不能交换。`simulate_swap_mut` 也要推进 used；新 block 用 `used_block != lane_block`
+  自动回到 0。Titan snapshot 的 stateDiff 里没有该字段，但链上 engine 会读它
+  （block 26705386 真实 WBTC sell 后，再 quote 时 used[WBTC]=2,585,727）。
 
 ## 8. StateSpace 接线
 
 - `insert_amm` 和 `attach_fermi_processed_head`：为 Kipseli 绑定 `realtime_head`。
-- `build_query_chunks`：`AMM::KipseliPropPool(p) => topic_addresses.insert(p.venue)`
-  （wrapper 是唯一事件 emitter）。
+- `build_query_chunks`：`AMM::KipseliPropPool(p)` 同时加入 `p.venue` 与
+  `p.adjuster` 到 `topic_addresses`；`sync_events` 返回 Swapped、BadPenaltySet、
+  CurveSet 三个 topic。
 - `resolve_log` 分支：在 Stelaxis/Tempest 分支附近加
   `resolve_kipseli_targets`。
 - `titan_consumer`：`pool_requires_titan_stream`、`titan_pool_addresses`、
@@ -176,25 +200,30 @@ freshness + 两边 vault 余额非零。
 - 不做周期 `reconcile`：链上 PUR 只在吃单块写入，没有事件，且只有 Titan 流能
   提供下一块状态；旧 lane 由 freshness gate 拒绝（与 Tempest 相同），文档明确。
 
-## 9. 测试计划
+## 9. 验收结果（2026-12-25）
 
-1. `types`：lane slot 常量、虚拟地址（与 dex-arbitrage 字节一致）、slot0/slot1
-   chunk 解码、字段越界/numSlots!=2 拒绝。
-2. 数学：真实 snapshot 的 chunk 值 => WETH 1000 点/多 token 随机金额的 k 与
-   `quote` 逐位一致；`g` 分段积分、跨 target、买/卖、1e10 量化；vault cap。
-3. Titan：pairSequences 单调、同 slot 重复丢弃、非当前 pair 不覆盖、timestamp
-   必须等于 slot time、`processed_head+1` freshness。
-4. 事件：wrapper `Swapped` 解析/路由/余额更新；非匹配 pair 不更新。
-5. 集成：`with_amms` + Titan snapshot + `simulate_swap` 与 `wrapper.quote`
-   （debug_traceCall/eth_call stateOverride+blockOverrides）对拍。
-6. 长跑可选：Titan WS 5 分钟，统计 snapshots/lanes_applied/quotes_checked/
-   mismatches；与 Tempest/Stelaxis live test 同构。
+1. `cargo test --lib kipseli_prop`：**22/22**。覆盖 types、lane/虚拟地址、
+   freshness、Titan pairSequences、tier/adjuster 数学、minSlippage、动态事件、
+   same-block used、Swapped 账本、exact-out、真实 block 回归。
+2. 四 token 对拍（block 26705255，26 个卖/买点）逐位一致。
+3. `tests/kipseli_prop/fork_swap.rs`：mainnet fork 上真实 `swap(...)` 10/10
+   逐位一致（4 pair × 双向 + block 26705255 两个真实 Swapped）。
+4. `tests/kipseli_prop/used_volume.rs`：block 26705386 的 used=2,585,727
+   三个真实 quote 逐位一致。
+5. `tests/kipseli_prop/event_routing.rs`：2 个 StateSpace 路由测试通过
+   （shared vault 的 Swapped；全局 BadPenaltySet / 单 base CurveSet）。
+6. `tests/kipseli_prop/live_sync.rs`：300s Titan v2 WS（ignored）最终
+    `snapshots=67, kipseli_snapshots=48, lanes_applied=192, swapped_logs=2,
+   samples=32, quotes_checked=192, quote_mismatches=0, pair_dirs=8`;
+   （完整命令/记录见 `README.md`；`fork_validation.md` 给 fork 复现。）
 
 ## 10. 范围 / 风险
 
 - 只支持 Ethereum 主网；没有 Base 签名路径。
 - `quoteEngine`、`quoteWrapper`、`adjuster` 字节码未验证；升级后需重测。
 - 当前 B=0；若 admin 设置非零 B 未解释（当前 B 上下限均 0）。
+- 同块 `used[tokenIn]` 以 `Swapped.amountIn` 重建（block 26705386/26705255 实测）；
+  未观测到非 Swapped 途径修改它。不监听动态参数事件则 A/badPenalty 会过期。
 - 原生链上周期 reconcile 未实现（与 Tempest 相同）；断流靠 freshness gate。
 - quote 依赖 `msg.sender`? Kipseli Ethereum 无白名单/签名；quote 与 caller 无关
   （除是否 revert），不使用 Tempest 的 allowedTaker 档位。

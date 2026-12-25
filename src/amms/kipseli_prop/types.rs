@@ -41,6 +41,16 @@ pub const KIPSELI_CHUNK_COUNT: usize = 4;
 pub const KIPSELI_SWAPPED_EVENT: B256 =
     b256!("0x1eeaa4acf3c225a4033105c2647625dbb298dec93b14e16253c4231e26c02b1d");
 
+/// adjuster `BadPenaltySet(uint256,address)` (address indexed in topic1):
+/// global bad-side penalty parameter. It changes frequently on mainnet.
+pub const KIPSELI_BAD_PENALTY_SET_EVENT: B256 =
+    b256!("0xa270ea028f956a097f5a0a78db9cc82622dabe49f0084ae15b39333027a195e1");
+
+/// adjuster `CurveSet(address,int256,int256,address)`: per-base slippage curve
+/// A/B (token indexed in topic1, caller indexed in topic2, A/B in data).
+pub const KIPSELI_CURVE_SET_EVENT: B256 =
+    b256!("0xab01596ba8cef4e7023eddd0c19e63e2cf9f488ba6fddeffdea1de720a9c5253");
+
 /// Engine `getListedTokens()` 在当前主网的顺序，也是 chunk index 的顺序。
 pub const KIPSELI_KNOWN_BASES: [Address; KIPSELI_CHUNK_COUNT] = [
     address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"), // WETH
@@ -70,6 +80,14 @@ sol! {
         function quoteWrapper() external view returns (address);
         function QUOTE_TOKEN() external view returns (address);
         function quote(address tokenIn, address tokenOut, uint256 amountIn) external view returns (uint256);
+        function swap(
+            address tokenIn,
+            address tokenOut,
+            uint256 amountIn,
+            uint256 minOutAmount,
+            address recipient,
+            uint256 deadline
+        ) external returns (uint256);
         function isActive(address tokenIn, address tokenOut) external view returns (bool);
     }
 }
@@ -90,6 +108,7 @@ sol! {
         function tokenTargetBalance(address token) external view returns (uint256);
         function badPenaltyIn1M() external view returns (uint256);
         function CURVE_RESOLUTION() external view returns (uint256);
+        function minSlippageInBps() external view returns (int256);
     }
 }
 
