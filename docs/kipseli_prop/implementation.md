@@ -197,12 +197,14 @@ freshness + 两边 vault 余额非零。
   `resolve_kipseli_targets`。
 - `titan_consumer`：`pool_requires_titan_stream`、`titan_pool_addresses`、
   `apply_snapshot_to_state` 加 Kipseli arm + counters + debug 字段。
-- 不做周期 `reconcile`：链上 PUR 只在吃单块写入，没有事件，且只有 Titan 流能
-  提供下一块状态；旧 lane 由 freshness gate 拒绝（与 Tempest 相同）。
-  **这并不等于“只靠 Titan 流”**：vault 余额/used 来自 Swapped，A/badPenalty 来自
-  adjuster 事件；target/caps/min/tier 目前只 init 读。对 vault 原始 balanceOf
-  与这些无事件 static-ish getter 的低频 reconcile 仍是生产建议（见 protocol §10），
-  当前未实现。
+- 已接系统通用兜底：`Variant::KipseliPropPool` 的 `sync_all_pools` 分支指向
+  `batch::init_batch`，所以消费方默认的 maintenance coverage（`dex-arbitrage`
+  `maintenance_interval_secs=360`，`StateSpaceBuilder::with_maintenance_interval`）
+  会周期重读 chain tier/adjuster/vault/decimals/PUR 并 init。**不是专用的 lane
+  reconcile**；reinit 会清 `lane_slot/lane_block` 等下一份 Titan 快照。详见
+  protocol §10。
+- 同时别把兜底理解成“只靠 Titan 流”：vault 余额/used 来自 Swapped，A/badPenalty
+  来自 adjuster 事件；target/caps/min/tier 由上述通用 maintenance reinit 重读。
 
 ## 9. 验收结果（2026-12-25）
 
@@ -228,8 +230,9 @@ freshness + 两边 vault 余额非零。
 - 当前 B=0；若 admin 设置非零 B 未解释（当前 B 上下限均 0）。
 - 同块 `used[tokenIn]` 以 `Swapped.amountIn` 重建（block 26705386/26705255 实测）；
   未观测到非 Swapped 途径修改它。不监听动态参数事件则 A/badPenalty 会过期。
-- 原生链上周期 reconcile 未实现（与 Tempest 相同）；断流靠 freshness gate；
-  非 Swapped 的 vault 直接转账、admin 改 target/caps/tier 等目前不会被本地发现
-  （见 protocol §10；建议补 300s 级 balanceOf/getter reconcile）。
+- 无专用 lane reconcile；已接通用 maintenance coverage（默认360s，`sync_all_pools`
+  →`batch::init_batch`），可覆盖 vault 直接转账、admin 改 target/caps/tier 等
+  chain-readable drift。但它会暂时清 lane 等下个 Titan snapshot，且无法重读
+  `used[tokenIn]`；断流仍靠 freshness gate（见 protocol §10）。
 - quote 依赖 `msg.sender`? Kipseli Ethereum 无白名单/签名；quote 与 caller 无关
   （除是否 revert），不使用 Tempest 的 allowedTaker 档位。

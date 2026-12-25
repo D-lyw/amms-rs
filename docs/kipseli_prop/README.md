@@ -87,7 +87,9 @@ block `26705386` 先有真实 WBTC→USDC swap（amountIn=2,585,727），随后 
 
 ## 已知边界 / 未做
 
-- 没有周期链上 reconcile：lane 只能来自 Titan；断流后旧 lane 会被 freshness 拒绝。
+- 无专用 lane reconcile（lane 只能来自 Titan）；已接系统通用 maintenance coverage
+  兜底（`Variant::sync_all_pools`→`batch::init_batch`，消费方默认360s），
+  周期重读 vault/engine/adjuster。详见 `protocol.md` §10。
 - `quoteEngine` / quoteWrapper / adjuster 无已验证源码，数学来自 trace + 逐位对拍。
 - `slippageCurve.B` 非零未支持（当前四个 token B 恒 0）；`used` mapping 的
   Solidity 槽键推导未命名（实现按 block + Swapped amountIn 重建语义）。
