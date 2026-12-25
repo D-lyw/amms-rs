@@ -13,6 +13,22 @@
 | Router / quoteAddress / Swapped 源 | `0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977` |
 | trader vault (8 pair 共享) | `0x585d44727129B9C69791B10238Ca605932938B4F` |
 
+### 合约版本指纹（2026-12-25 补录）
+
+核对锚点 block **26678637**（当前生产 v2 的验证块）与 block **26705588** 的
+runtime codehash 一致。完整索引见 [`../propamm_versions.md`](../propamm_versions.md)。
+
+| 合约 | runtime codehash | len |
+|---|---|---:|
+| Oracle `0x10e1A2b624e14ac59426199E520320313a98b0bE` | `0x4187f702363d2fdf0bdb41e09cbce6a80a2c1c5444f3f7dd506dd7e4cc45f0dc` | 21746 |
+| Router `0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977` | `0x7b309d240875f4c0767cb5834a8c580f74de2f0b509068c3e83aa65321f39a54` | 9195 |
+| Vault `0x585d44727129B9C69791B10238Ca605932938B4F` | `0xaceaafcc9b2510c0679c18e1890fe76774d80021af1d4079bc4f792358108896` | 5914 |
+
+`Oracle`/`Router`/`Vault` 均无 EIP-1967 proxy（direct）；任一 codehash 变化都
+必须触发 Fermi 全量对拍/长测。Oracle 当前 unverified（见 `internal.md` 0.6），
+所以 hash 是识别定价引擎升级的关键；原文档只有地址/锚点，没有 codehash，
+这是本次补录。
+
 - Titan v2：`wss://eu.data.titanbuilder.xyz/ws/pamm_quote_stream_v2`；
   `https://eu.data.titanbuilder.xyz/data` → `titan_getPammVenues`。
 - 价格状态 (lane / fairPrice / meta / c1,c2 / pair_params / vault / last-trade) 主要来自

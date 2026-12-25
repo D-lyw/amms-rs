@@ -13,6 +13,7 @@ use crate::amms::fermi_prop::FermiPropPool;
 use crate::amms::fluid_dex::FluidDexPool;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
+use crate::amms::kipseli_prop::KipseliPropPool;
 use crate::amms::pancake_infinity::PancakeInfinityPool;
 use crate::amms::pancake_v2::PancakeV2Pool;
 use crate::amms::pancake_v3::PancakeV3Pool;
@@ -349,6 +350,7 @@ amm!(
     ElfomoFiPropPool,
     MetadexBasicPool,
     MetadexSlipstreamV3Pool,
+    KipseliPropPool,
     StelaxisPropPool,
     TempestPropPool,
 );

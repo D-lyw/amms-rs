@@ -14,6 +14,7 @@ use crate::amms::erc_4626::ERC4626Vault;
 use crate::amms::fermi_prop::factory::FermiPropFactory;
 use crate::amms::fermi_prop::FermiPropPool;
 use crate::amms::fluid_dex::FluidDexFactory;
+use crate::amms::kipseli_prop::factory::KipseliPropFactory;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use crate::amms::pancake_infinity::factory::PancakeInfinityFactory;
@@ -186,6 +187,12 @@ impl Variant {
                 )
                 .await
             }
+            Variant::KipseliPropPool => {
+                crate::amms::kipseli_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
             Variant::MetadexBasicPool => {
                 MetadexBasicPool::init_batch::<N, _>(amms, to_block, provider).await
             }
@@ -290,6 +297,12 @@ impl Variant {
             }
             Variant::TempestPropPool => {
                 crate::amms::tempest_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
+            Variant::KipseliPropPool => {
+                crate::amms::kipseli_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
                 )
                 .await
@@ -413,6 +426,7 @@ factory!(
     BinaryFiPropFactory,
     FermiPropFactory,
     ElfomoFiPropFactory,
+    KipseliPropFactory,
     StelaxisPropFactory,
     TempestPropFactory
 );
