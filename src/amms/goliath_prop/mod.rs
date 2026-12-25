@@ -51,11 +51,13 @@ pub use ledger::{GoliathLedgerApply, GoliathVaultDelta, GoliathVaultLedger};
 pub use types::{
     decode_goliath_slot0, encode_goliath_slot0, goliath_block_time, goliath_engine_config,
     goliath_slot_deadline, goliath_virtual_address, infer_goliath_base_quote,
-    sorted_goliath_tokens, GoliathEngineConfig, GoliathSlot0, GoliathSnapshot, GOLIATH_AMM_ADDRESS,
+    sorted_goliath_tokens, GoliathEngineConfig, GoliathSlot0, GoliathSnapshot, IGoliathAmm,
+    IGoliathErc20, IGoliathPriceEngine, GOLIATH_AMM_ADDRESS, GOLIATH_BEACON_GENESIS_TS,
     GOLIATH_CHAIN_ID, GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT,
-    GOLIATH_ENGINE_WETH_USDT, GOLIATH_QUOTE_TOKENS, GOLIATH_SWAPPED_EVENT, GOLIATH_UPDATER_ADDRESS,
-    GOLIATH_USDC, GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH, GOLIATH_VAULT_WBTC_USDC,
-    GOLIATH_VAULT_WBTC_USDT, GOLIATH_VAULT_WETH_USDT, GOLIATH_WBTC, GOLIATH_WETH,
+    GOLIATH_ENGINE_WETH_USDT, GOLIATH_QUOTE_TOKENS, GOLIATH_SECS_PER_SLOT, GOLIATH_SWAPPED_EVENT,
+    GOLIATH_UPDATER_ADDRESS, GOLIATH_USDC, GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH,
+    GOLIATH_VAULT_WBTC_USDC, GOLIATH_VAULT_WBTC_USDT, GOLIATH_VAULT_WETH_USDT, GOLIATH_WBTC,
+    GOLIATH_WETH,
 };
 
 /// 1e18 定点单位。

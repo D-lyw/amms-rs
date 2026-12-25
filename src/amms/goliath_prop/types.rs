@@ -236,6 +236,14 @@ sol! {
         function getVault(address token0, address token1) external view returns (address);
         function isActive(address tokenIn, address tokenOut) external view returns (bool);
         function quote(address tokenIn, address tokenOut, uint256 amountIn) external view returns (uint256);
+        function swap(
+            address tokenIn,
+            address tokenOut,
+            uint256 amountIn,
+            uint256 minAmountOut,
+            address recipient,
+            uint256 deadline
+        ) external returns (uint256);
     }
 }
 

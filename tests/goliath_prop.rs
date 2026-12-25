@@ -274,14 +274,25 @@ async fn live_titan_venue_lists_goliath_and_applies_four_quotes() -> eyre::Resul
         );
         applied += out.quotes_applied;
     }
-    assert_eq!(applied, 4, "Titan Goliath stateOverride did not cover all 4 engines");
+    assert_eq!(
+        applied, 4,
+        "Titan Goliath stateOverride did not cover all 4 engines"
+    );
     for p in &pools {
         let block = p.quote_block.expect("quote_block missing");
         p.observe_target_block(block);
         assert!(p.quote_is_fresh(), "Titan quote not fresh for {block}");
-        assert!(p.expiry > amms::amms::goliath_prop::goliath_block_time(
-            p.quote_slot.expect("quote_slot missing")
-        ));
+        assert!(
+            p.expiry
+                > amms::amms::goliath_prop::goliath_block_time(
+                    p.quote_slot.expect("quote_slot missing")
+                )
+        );
     }
     Ok(())
 }
+
+#[path = "goliath_prop/fork_swap.rs"]
+mod fork_swap;
+#[path = "goliath_prop/live_sync.rs"]
+mod live_sync;

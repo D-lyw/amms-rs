@@ -251,6 +251,43 @@ revert 边界）。其中 WETH/USDT `1e6 quote→base` 得 `663166408488136`、
   启停）；本记录的 `assetPairs` 顺序只对该帧有效，代码必须按 token 对匹配后
   取 `pairSequences` 位置，不能按地址排序猜。
 
+### 6.3 mainnet fork 真实 swap 对拍（2026-12-25）
+
+- fork：anvil fork block **26,693,489**（timestamp `1798033739`，slot
+  `15934143`）；该块四个 pair 的 `expiry` 都为 `ts+1`，全部 active。
+- 测试：`tests/goliath_prop/fork_swap.rs`（需要 `GOLIATH_FORK_RPC_URL`）。
+  `discover → init_batch` 取 4 池，显式补 `quote_slot/quote_block/
+  pair_sequence/observe_target_block` 后：
+  - 本地 `simulate_swap` == fork block 上 `GoliathAMM.quote` ==
+    fork `GoliathAMM.swap(...)` 返回值；
+  - `swap` 用 `eth_call` 在 fork 状态执行，**唯一** stateOverride 是给
+    `GoliathAMM` 的 tokenIn 余额映射槽充值（push-payment 需要 router 持有
+    tokenIn）；不改 slot0/expiry/余额。
+- 4 对 × 双向共 **8/8** 逐 wei 一致：
+  - USDC→WETH `1e6 → 663845093999077`；WETH→USDC `1e17 → 150625380`
+  - WETH→USDT `1e17 → 150773527`；USDT→WETH `1e6 → 663166408488136`
+  - WBTC→USDC `1e7 → 4684566683`；USDC→WBTC `1e6 → 2134`
+  - WBTC→USDT `1e7 → 4689236279`；USDT→WBTC `1e6 → 2132`
+- 余额槽来自 fork block 上 `debug_traceCall(balanceOf(router))` 的 SLOAD 键
+  （USDC `0xc344a2…60e9`, WETH `0x7c4acf…8cd2`, USDT `0x3e3418…0284`,
+  WBTC `0x2bc492…7e6`）；测试里通过 AccountOverride 临时充值。
+
+### 6.4 300 秒 Titan v2 WS live drift（2026-12-25）
+
+- `GOLIATH_LIVE_VERIFY_SECS=300`, sample=20s, per-combo=3；公共
+  `pamm_quote_stream_v2` + `ETHEREUM_PROVIDER`。
+- 每轮对已上链的 Titan target block 用 **同一份 stateOverride** 调
+  `GoliathAMM.quote`，与本地 `simulate_swap` 比较；同时按 `Swapped` 日志 +
+  目标块 `balanceOf` 对 ledger 做 `rebase`，维护 vault 库存。
+- 最终：`snapshots=74`, `goliath_snapshots=72`, `quotes_applied=288`,
+  `sequence_drops=0`, `stale_rejected=0`, `malformed_rejected=0`,
+  `swapped_logs_applied=1`, `samples=32`, `sample_skips=0`,
+  `quotes_checked=192`, `quote_mismatches=0`, `both_reverted=0`,
+  `pair_dirs=8`（4 对 × 双向全部覆盖）；耗时 309.63s。
+- 说明：采样允许同一 block 内多次 Titan 更新（同一 `blockNumber` 不同
+  `pairSequences`）——初版按 blockNumber 去重导致 300s 只有 4 个 sample，
+  已去掉该限制并重跑，最终为上面的 32 个 sample / 192 quote check。
+
 ## 7. 尚未确认 / 不应写死的点
 
 - PriceEngine 的 `0xe61cfa2f(address,uint256)` mapping（owner-only，值
