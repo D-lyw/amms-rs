@@ -55,6 +55,11 @@ WBTC/USDT  -> token0=USDT, token1=WBTC, base=WBTC, quote=USDT
   optimizer(runs=200, enabled=false)，`IPropAMM` 事件/接口来自同一验证包；
 - 部署逻辑是 direct contract（无 proxy implementation slot），读自身 codehash 即可。
 
+**Titan v2**：`titan_getPammVenues` 返回 `maker="Goliath"`，
+`quoteAddress=0x4367985a63063fc970b009c6e599e9225181f551`；`stateOverride`
+包含四个 PriceEngine 的 slot0 `stateDiff`，以及 `assetPairs` / `pairSequences`
+/ `slot` / `blockNumber`。价格主源就是这份 stateOverride。
+
 以下为 `keccak256(runtime bytecode)`，在分析锚点 block **26,693,492** 与复核
 head block **26,705,743** 完全相同。任一 hash / 字节码长度变化都应视为潜在升级，
 重跑本地公式对比与 `Swapped`/slot0 夹具。
@@ -361,32 +366,60 @@ event Swapped(
 - `amountIn` 是实际 push 给 GoliathAMM 的 tokenIn；`amountOut` 是 recipient
   的 tokenOut 余额差（标准 ERC20 上等于 vault 付出量）。
 - 事件**只更新库存**：`vault` 的 base/quote 两条余额。
-- `updatePrice` 没有事件 → 价格必须轮询 `priceEngine` slot0。
-- `addPair` / 删除 / `setPriceEngine` 都没有事件 → pair 发现与引擎地址需
-  通过 `getPairs/getVault`、vault slot1 轮询/维护初始化发现。
+- `updatePrice` 没有事件 → 下一块价格使用 **Titan v2 `stateOverride`** 的
+  `stateOverride[priceEngine].stateDiff[slot0]`（`quoteAddress = GoliathAMM`）；
+  不是靠链上 `getStorageAt` 的旧 slot0。
+- `addPair` / 删除 / `setPriceEngine` 都没有事件 → pair 发现与引擎地址由
+  `getPairs/getVault`、vault slot1 的**维护初始化**发现。
 - 已有 `Swapped` 只影响库存，不会改变 `price/fee/expiry`。
 
-## 8. 新鲜度与 amms-rs 的边界选择
+## 8. Titan v2 主源、新鲜度与边界
 
-`isActive = expiry > block.timestamp`。做市商在要成交的块里把 `expiry` 写成
-`ts+1`，所以普通 RPC 轮询拿到的快照通常在下一块就已经过期。**不能把
-`isActive == false` 等同于"池子没流动性/停止报价"**；同时也不能用
-`last_synced_block` 当字段新鲜度。
+2026-12-25 复核 Titan v2 `titan_getPammVenues` 后确认：**Goliath 也在 Titan
+venue 列表里**（`maker="Goliath"`，`quoteAddress=0x4367…`），此前"Goliath 不
+需要 Titan 流"的调研结论已作废。当前帧的 `stateOverride` 直接给出四个
+PriceEngine 的 slot0 `stateDiff`，并带 `assetPairs` / `pairSequences` /
+`slot` / `blockNumber`；这是链上 canonical storage 看不到的**下一目标块报价**。
 
-本模块把**最后一次 slot0 快照**当作做市商当前指示报价（与 Fermi 把 lane
-报价当 pending 报价的思路一致），并在池上保存：
+```text
+titan_getPammVenues → venues[maker="Goliath"]
+  quoteAddress = 0x4367… (GoliathAMM)
+  assetPairs[] / pairSequences[]   // 按 token 对匹配，顺序不保证
+  slot, blockNumber                // 目标块身份
+  stateOverride[priceEngine].stateDiff[slot0] = price|fee|expiry
+```
 
-- `expiry`：链上 `isActive` 的原始判定字段；
-- `last_price_block`：本模块最近一次读/接受 slot0 的块（用于字段级水位）；
-- `is_active_at(ts)`：`expiry > ts`（仅作调用方明示检查，不参与默认
-  `simulate_swap` 的数学）。需要严格复刻链上"本块内才可成交"的调用方可以
-  用 `is_active_at(target_ts)` 或直接检查 `expiry` 后拒绝旧价；本库不把
-  这个可选的严格要求强加给所有套利路径，否则普通轮询几乎永远无法报价。
+本地字段与 gate：
 
-**执行层提醒**：真正的链上 `GoliathAMM.quote` 在 inactive 时会 revert；
-`swap` 也需要同一块的 `updatePrice`。本模块的 `simulate_swap` 是"最后快照
-的本地定价"，不是"下一块一定能成交"的保证。把机会发出去前应把目标块
-timestamp 与 `expiry` 对齐，或接受做市商在同块刷新的风险。
+- `quote_slot: Option<u64>` / `quote_block: Option<u64>`：Titan 快照给的
+  beacon slot 与目标块号；
+- `pair_sequence: U256`：per-pair `pairSequences` 严格单调守卫（同一 slot 可
+  有多次报价，不能只按 slot 去重）；
+- `processed_head: Arc<AtomicU64>`：StateSpace 当前已处理链头 `N`；
+  `simulate_swap` 只在 `quote_block == N + 1` 且
+  `expiry > 1606824023 + 12*quote_slot`（即目标块上链上 `isActive` 为 true）
+  时可用。任何不满足 → `Err("goliath: stale quote")`，**不再以最后链上快照
+  作为可报价格**；
+- `is_active_at(ts)` 保留为原始 `expiry > ts` 的链上判定，用于诊断/调用方
+  额外观测；`quote_is_fresh()` 才是 Titan 报价的 gate；
+- 链上 `init_batch` 读到的 slot0 只用于 bootstrap（并清空 `quote_slot/
+  quote_block/pair_sequence`），必须等下一份 Titan 快照；maintenance
+  `init_batch` 也会回到等待 Titan 的语义。
+
+为什么必须这样：`updatePrice` 把 `expiry` 写成 `block.timestamp + 1`，链上
+canonical 读到的 slot0 在下个块已过期；普通 RPC 轮询永远只能看到过去块。
+Titan 的 stateOverride 是下一个目标块的 prestate，本地必须用
+`block_time(slot)`（而不是当前 wall clock）校验 `expiry`，并用
+`processed_head+1` 绑定目标块（与 Fermi/Stelaxis/Kipseli 的 Titan 语义一致）。
+
+余额不走 Titan：`Swapped` 事件（`amountIn/amountOut`）更新
+`GoliathVaultLedger`；`init_batch`/maintenance 的 `balanceOf` 快照只做 ledger
+rebase 与直接转账/漏事件兜底。`vault.slot1`（priceEngine 地址）、
+`getVault`、decimals 也都只在 init/maintenance 读。
+
+**执行层提醒**：链上 `GoliathAMM.quote` 在 inactive 时会 revert；`swap` 也
+需要同一块的 `updatePrice`。本地 `simulate_swap` 依赖 Titan 给的目标块快照；
+Titan 流断/快照过期时用 `quote_is_fresh` 拒绝，绝不能用链上旧 slot0 顶上。
 
 ## 9. 尚未探明 / 已知边界
 
@@ -401,7 +434,7 @@ timestamp 与 `expiry` 对齐，或接受做市商在同块刷新的风险。
 - 当前只有 Ethereum 主网、四个 pair；没有回调、没有 LP、没有 exact-out，
   没有 pause 开关。
 - Vault owner 可 `setPriceEngine`；`GoliathAMM` owner 可换 vault/删 pair。
-  这些都没有事件；本模块用周期性读取 vault slot1 / `getVault` / 维护 reinit
-  来发现（见 implementation §8）。
+  这些都没有事件；本模块通过维护 `init_batch` 重读 `getVault` / vault slot1 /
+  vault 余额来发现（见 implementation §8）。
 - `quote` 的 `sender` 参数不参与计算。当前四个 vault 均无 `swapWithExtraFee`
   实现。

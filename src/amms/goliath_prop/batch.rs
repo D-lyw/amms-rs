@@ -1,8 +1,10 @@
 //! GoliathAMM 批量初始化与链上快照读取。
 //!
 //! 单池读取顺序：`getVault` → vault slot1 → engine slot0 → base/quote
-//! `balanceOf`。周期轮询用 [`fetch_snapshot_at`]，它不持任何 state 锁；
-//! 写回由调用方在短写锁里对 current existing 做 merge。
+//! `balanceOf`。价格主源是 Titan v2 `stateOverride`（`titan.rs`）；这里的
+//! 链上 slot0 是旧块值，只用于 init / maintenance 的 bootstrap（会清空
+//! `quote_slot/quote_block`，等下一份 Titan 快照才重新可报）。`fetch_snapshot_at`
+//! 不持任何 state 锁；写回由调用方在短写锁里对 current existing 做 merge。
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -98,11 +100,10 @@ where
     }))
 }
 
-/// 快速路径：只读 PriceEngine slot0（一个 storage word）。
+/// 只读 PriceEngine slot0（一个 storage word）的辅助函数。
 ///
-/// Goliath 的 `updatePrice` 没有事件；高频（默认 12s）轮询只需要这条静态
-/// 读。余额由 `Swapped` 事件即时更新、由慢速全量快照修正；`getVault` /
-/// `vault.slot1` 等 admin 变动也在慢速路径读。
+/// 价格主源是 Titan v2 `stateOverride`（`titan.rs`）；本函数用于
+/// `fetch_snapshot_at` 的链上 bootstrap 与单测，不用于任何高频轮询。
 pub async fn fetch_slot0_at<N, P>(
     price_engine_address: Address,
     block: BlockId,
@@ -131,8 +132,8 @@ where
 ///
 /// - `getVault==0`：标记 `pair_listed=false`，返回（不抛错；maintenance 对
 ///   被删 pair 不会无限重试）。
-/// - 成功：读 decimals，`apply_snapshot` 合并 slot0/余额，并设置
-///   `last_price_block` / `last_synced_block`。
+/// - 成功：读 decimals，`apply_snapshot` 合并 slot0/余额并清空 Titan quote
+///   身份（等待下一份 Titan 快照），同时设置 `last_synced_block`。
 pub async fn init_one<N, P>(
     mut pool: GoliathPropPool,
     block: BlockId,

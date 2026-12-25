@@ -232,3 +232,56 @@ async fn live_init_and_quote_at_anchor_block() -> eyre::Result<()> {
     let _ = unknown;
     Ok(())
 }
+
+/// 主网 Titan v2 公开 RPC 端到端：`titan_getPammVenues` 必须包含 Goliath venue，
+/// stateOverride 覆盖 4 个 PriceEngine，并且按 assetPairs/pairSequences 应用到
+/// 4 个虚拟池后都满足 quote_block == target / expiry > block_time(slot)。
+///
+/// 运行：
+/// `AMMS_CODEGEN=0 cargo test --test goliath_prop live_titan -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "requires public Titan v2 RPC (https://eu.data.titanbuilder.xyz/data)"]
+async fn live_titan_venue_lists_goliath_and_applies_four_quotes() -> eyre::Result<()> {
+    use amms::amms::goliath_prop::titan::apply_titan_snapshot;
+    use amms::amms::goliath_prop::{
+        GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT,
+        GOLIATH_ENGINE_WETH_USDT,
+    };
+    use amms::state_space::titan_stream::fetch_overrides_snapshot;
+
+    let snapshot = fetch_overrides_snapshot("https://eu.data.titanbuilder.xyz/data").await?;
+    let entries = [
+        (GOLIATH_USDC, GOLIATH_WETH, GOLIATH_ENGINE_USDC_WETH),
+        (GOLIATH_USDT, GOLIATH_WETH, GOLIATH_ENGINE_WETH_USDT),
+        (GOLIATH_USDC, GOLIATH_WBTC, GOLIATH_ENGINE_WBTC_USDC),
+        (GOLIATH_USDT, GOLIATH_WBTC, GOLIATH_ENGINE_WBTC_USDT),
+    ];
+    let mut pools: Vec<GoliathPropPool> = entries
+        .iter()
+        .map(|(a, b, engine)| {
+            let mut p = GoliathPropPool::new(GOLIATH_AMM_ADDRESS, *a, *b);
+            p.price_engine_address = *engine;
+            p
+        })
+        .collect();
+
+    let mut applied = 0usize;
+    for p in &mut pools {
+        let out = apply_titan_snapshot(p, &snapshot);
+        assert_eq!(
+            out.venue_updates, 1,
+            "Titan venue Goliath missing or quoteAddress changed"
+        );
+        applied += out.quotes_applied;
+    }
+    assert_eq!(applied, 4, "Titan Goliath stateOverride did not cover all 4 engines");
+    for p in &pools {
+        let block = p.quote_block.expect("quote_block missing");
+        p.observe_target_block(block);
+        assert!(p.quote_is_fresh(), "Titan quote not fresh for {block}");
+        assert!(p.expiry > amms::amms::goliath_prop::goliath_block_time(
+            p.quote_slot.expect("quote_slot missing")
+        ));
+    }
+    Ok(())
+}
