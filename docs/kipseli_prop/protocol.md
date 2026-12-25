@@ -344,12 +344,12 @@ query chunk address 同时包含 wrapper(venue) 和 adjuster。
 | 数据 | 谁提供 / 更新方式 | 当前是否覆盖 |
 |---|---|---|
 | `price_q25`, `spread`, `lane_update_ts`, `slot/block`, `pair_sequence` | Titan v2 stateOverride → `apply_titan_snapshot` | 是（主路径；唯一能提供下一块 lane 的来源） |
-| `vault_balance0/1` | 初始 `balanceOf(vault)`；`Swapped` 的 amountIn/out 增量 | 是（仅覆盖通过 Kipseli wrapper 的 swap） |
+| `vault_balance0/1` | 初始 `balanceOf(vault)`；`Swapped` 的 amountIn/out 增量；maintenance `init_batch` 重读 `balanceOf` | 是（事件覆盖 Kipseli swap；兜底 reinit 可修直接转账等漂移） |
 | per-block `used[tokenIn]` | `Swapped.amountIn` 累加；`simulate_swap_mut` 本地推进；换块清零 | 是（依赖 `Swapped` 完整；无链上重读 API 已知） |
 | `slippage_a/b` | init `slippageCurve(base)` + `CurveSet` 事件 | 是（事件；现观察 B=0） |
 | `bad_penalty_in_1m` | init `badPenaltyIn1M()` + `BadPenaltySet` 事件 | 是（全局事件） |
-| `target_balance`, `cap_balance`, `min_slippage_in_bps`, `curve_resolution` | init getter | **只在 init 读，之后无事件更新** |
-| engine `tier_buy/sell` 4×5 数组 | init `0xd1b44148(base)` | **只在 init 读，之后无事件更新** |
+| `target_balance`, `cap_balance`, `min_slippage_in_bps`, `curve_resolution` | init getter；maintenance reinit 重读 | init + 通用 maintenance（无单独事件） |
+| engine `tier_buy/sell` 4×5 数组 | init `0xd1b44148(base)`；maintenance reinit 重读 | init + 通用 maintenance（无单独事件） |
 | token decimals | init ERC20 decimals | 只在 init 读（正常不变） |
 
 结论与建议：
@@ -358,18 +358,29 @@ query chunk address 同时包含 wrapper(venue) 和 adjuster。
    adjuster A/badPenalty 必须由链上事件（`Swapped`/`CurveSet`/`BadPenaltySet`）
    维护。`StateSpace` 的 `sync_events` 必须包含这三类 topic，地址必须包含
    wrapper + adjuster。
-2. **当前没有周期 reconcile**。只要从已知一致状态起，日志订阅连续且不漏日志，
-   上述动态量可由事件/Titan 保持。但：
-   - `vault` 的 ERC20 `balanceOf` 是真实余额，任何非 Kipseli 的直接转账/救援也会
-     改变它；而当前只监听 `Swapped`，未监听 ERC20 `Transfer`；
-   - `target/caps/minSlippage/curve_resolution` 和 engine tier 数组没有发现对应
-     更新事件，admin 若改动，本地不会知道；
-   - 断线/漏日志后，Titan 重连只能补 lane，不能自动补 vault balance / used /
-     adjuster 参数。
-   因此 **生产环境建议增加低频 reconcile**（如 300s 或可配）：对每个池读
-   `balanceOf(vault)` 两侧、adjuster 四个 getter、engine tier getter 并做差异告警/
-   更新；used 可在新块时自然清零，但同块漏 `Swapped` 目前无法从已知 mapping
-   键直接校验（这是剩余缺口）。
+2. **本模块已经接入系统通用的兜底周期性更新（maintenance coverage），不需要
+   另外写一套 Kipseli 专用 reconcile。**（此前文档写“无周期 reconcile”是遗漏了
+   通用框架，已更正。）
+   - `amms` 的 `StateSpaceBuilder` 默认 `maintenance_interval=None`；生产消费方
+     `dex-arbitrage` 的 `SyncIntervals` 默认 `maintenance_interval_secs=360`，并在
+     `arbitrage`/`monitor` 中调用 `.with_maintenance_interval(...)`。
+   - `run_maintenance_coverage_scheduler` 定期把所有 state 池按
+     `last_synced_block` 最旧优先入队 `Resync`，然后
+     `drain_maintenance_coverage_batch` 调 `variant.sync_all_pools(...)`。Kipseli 在
+     `Variant::KipseliPropPool` 的 `sync_all_pools` 分支已接到
+     `kipseli_prop::batch::init_batch`（在 `src/amms/factory.rs`）。
+   - 该 `init_batch` 在 canonical block 重读：engine tier 四个数组、adjuster
+     `slippageCurve/caps/tokenTargetBalance/badPenaltyIn1M/CURVE_RESOLUTION/
+     minSlippageInBps`、两个 ERC20 decimals、vault 两个 `balanceOf`，以及 PUR 的
+     on-chain lane 原始值；因此它能修复漏事件/直接转账/admin 改参造成的 drift。
+   - 但它是**状态重初始化，不是 lane recompute**：会把
+     `lane_slot/lane_block=None`、`pair_sequence=0`，然后等下一份 Titan snapshot
+     才有可报价 lane（因此兜底期间会短暂不报价，不会报旧价）。链上 PUR 也读不到
+     next-block lane；这一点仍然只有 Titan 能给。
+   - 剩余限制：`used[tokenIn]` 的 mapping 键未知，maintenance 不直接重读它；同块
+     漏 `Swapped` 的 used 缺口不能靠本机制补齐。`init_batch` 不重置已有的
+     `block_used0/1`、`used_block`（clone 自现有池），下一份同块 snapshot 仍可
+     复用；新块会自然视为 0。
 3. **reconcile 不能替代 Titan lane**：PUR 的链上 `getState` 只反映已落块状态，
    无法给出下一块的 maker 报价；Titan snapshot 仍是 lane 的唯一实时源。周期
    reconcile 只能修复余额/参数等链上可读字段与“状态不一致”，不能用于生成
