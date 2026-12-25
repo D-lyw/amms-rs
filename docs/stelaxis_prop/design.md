@@ -24,6 +24,24 @@ Titan v2 流（`stateOverride` 写 `PrioUpdateRegistry` lane）给出，链上�
 | oracle（pair 配置、lane target、isActive） | `0x07f04d0346a8b8584d4c35d88b4af42de34d8e71` |
 | PrioUpdateRegistry（lane storage） | `0xda7afeed021eafc1c1af9c362de477dad0396b81` |
 
+### 合约版本指纹（2026-12-25 补录）
+
+核对锚点 block **26697956**（验证块）与 block **26705588** 的 runtime codehash
+一致。实现合约是 **proxy**：只检查 proxy 自身 hash 不够，必须同时看 implementation；
+跨协议完整表见 [`../propamm_versions.md`](../propamm_versions.md)。
+
+| 合约 | 地址 | runtime codehash |
+|---|---|---|
+| Venue proxy | `0x77047af6cd8f7f84d96a020a2833d24916b75fde` | `0x18f95d772587f01e910a390c7b48d767fbfa7726584405e8277da572b72f9386` |
+| Venue implementation | `0x5922cad27c88e4d9d8701a2706229072768a707a` | `0x3c862f988d985ad57bace1d9d1d659ec37b946f7c8decf260ae5fb8865e95c79` |
+| Oracle（pair 配置/定价） | `0x07f04d0346a8b8584d4c35d88b4af42de34d8e71` | `0x98ac3ce95feebea3451fa8e65986ff39f2bc54f72ead8e631d3565f64982d9ff` |
+| PrioUpdateRegistry（shared） | `0xda7afeed021eafc1c1af9c362de477dad0396b81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` |
+
+任一 hash 变化必须重跑 Stelaxis `cargo test --lib stelaxis_prop` 与
+`tests/stelaxis_prop/` 的 fork/live 对拍；原文档只有地址和锚点，没有 codehash，
+这是本次补录。实现源码未 verified（见 `internal.md` §8），因此 hash 是唯一
+可靠的升级触发信号。
+
 - `pairIdOf(tokenA, tokenB)` → `(exists, pairId)`，pairId 就是 laneIndex (0..4)。
   **不依赖 getPairs 的返回顺序**。
 - `pair(lane)` → `(token0, price_scale a, size_unit b, decimals0 c, token1)`。

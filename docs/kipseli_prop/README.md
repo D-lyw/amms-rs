@@ -9,6 +9,8 @@
 - [`fork_validation.md`](fork_validation.md) — mainnet fork 真实 swap 验收的复现步骤。
 
 横向总览：[`../propamm_protocols.md`](../propamm_protocols.md)。
+合约 runtime codehash / 升级识别索引：[`../propamm_versions.md`](../propamm_versions.md)
+及 [`protocol.md`](protocol.md) §1.1。
 
 ## 验证命令
 

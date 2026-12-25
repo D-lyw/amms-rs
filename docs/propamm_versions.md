@@ -1,0 +1,100 @@
+# propAMM 合约版本指纹与升级识别
+
+> 目的：本地 quote 公式是从具体 runtime bytecode / trace 逆向出来的，不是对
+> “协议名”永久成立。**任何核心合约的 bytecode hash 变化，都必须视为潜在升级，
+> 重新跑该协议的对比验证；不能只因为地址没变就继续用旧公式。**
+> 本文件是 2026-12-25 的统一补录；Kipseli 的完整版本表见
+> [`kipseli_prop/protocol.md`](kipseli_prop/protocol.md) §1.1。
+
+## 0. 怎么用指纹
+
+- **runtime code hash** = `keccak256(bytes(eth_getCode(address, block)))`。
+  不是 creation bytecode hash，也不是交易 hash。
+- 记录时同时写 `chain / 地址 / 锚点 block / code len / hash / 是否 proxy`。
+  **proxy 必须另外记录 implementation 地址和 implementation codehash**；
+  proxy 自己的 codehash 不变时，implementation 仍可能被升级。
+- 快速检查：
+  ```bash
+  cast code <ADDR> --block <BLOCK> | cast keccak
+  # EIP-1967 implementation slot（若有）
+  cast storage <ADDR> 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc --block <BLOCK>
+  ```
+- hash 变化可能只是重编译/metadata 变化，也可能是逻辑改动；**变化本身是重审触发
+  条件，不是“一定坏了”的证明**。至少重跑该模块的 `cargo test --lib <protocol>`
+  和对应 fork / live 对拍。
+- 锚点、地址、hash 发生变化后，同步更新本表与对应协议文档的“版本指纹”段。
+
+## 1. Ethereum 主网（chain 1）
+
+以下 hash 在 **block 26705588**（2026-12-25）核对；并在各自历史验证锚点复核过
+（除 BinaryFi 的异常见 §2）。
+
+| 协议 | 分析/验证锚点 | 核心合约（地址） | runtime codehash | len |
+|---|---|---|---:|---:|
+| Fermi | 26678637 | Oracle `0x10e1A2b624e14ac59426199E520320313a98b0bE` | `0x4187f702363d2fdf0bdb41e09cbce6a80a2c1c5444f3f7dd506dd7e4cc45f0dc` | 21746 |
+| Fermi | 26678637 | Router `0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977` | `0x7b309d240875f4c0767cb5834a8c580f74de2f0b509068c3e83aa65321f39a54` | 9195 |
+| Fermi | 26678637 | Vault `0x585d44727129B9C69791B10238Ca605932938B4F` | `0xaceaafcc9b2510c0679c18e1890fe76774d80021af1d4079bc4f792358108896` | 5914 |
+| Stelaxis | 26697956 | Venue proxy `0x77047af6cd8f7f84d96a020a2833d24916b75fde` | `0x18f95d772587f01e910a390c7b48d767fbfa7726584405e8277da572b72f9386` | 87 |
+| Stelaxis | 26697956 | Venue impl `0x5922cad27c88e4d9d8701a2706229072768a707a` | `0x3c862f988d985ad57bace1d9d1d659ec37b946f7c8decf260ae5fb8865e95c79` | 12325 |
+| Stelaxis | 26697956 | Oracle `0x07f04d0346a8b8584d4c35d88b4af42de34d8e71` | `0x98ac3ce95feebea3451fa8e65986ff39f2bc54f72ead8e631d3565f64982d9ff` | 14585 |
+| Tempest | 26698264 | Venue proxy `0x00000003f1ec2379e79F58E12EC6C4F51Ee92149` | `0xe3ba9f0394a55d86a16b5772eae40192554052d4906bb37d3ae25cca66bdd4ad` | 130 |
+| Tempest | 26698264 | Venue impl `0xc9542634de8621774ff11f7c4e972f5a0ec8e0c2` | `0xe2615b7de2b13b48c200a788b779f061fadc88f624aff4a0b0a68b0b847989ce` | 18594 |
+| Tempest | 26698264 | Vault proxy `0xC9d748e601d9984A43Da0b80E5b91dc28d31d9fB` | `0xe3ba9f0394a55d86a16b5772eae40192554052d4906bb37d3ae25cca66bdd4ad` | 130 |
+| Tempest | 26698264 | Vault impl `0xd0ad4810f2496c085ce3bbc02b1ad76a181996b5` | `0xa63a9a077cbce3f246d2690d204a67fb2ec7cd1cfd318d0b5cb50990ef3c22df` | 5420 |
+| Kipseli | 26700137 / 26705255 / 26705588 | Wrapper `0x71e790dd841c8A9061487cb3E78C288E75cE0B3d` | `0x0e49b5535b70ad8efcd7c0f074e9c3bb32807d1e3b0356989153610f2442edbd` | 3279 |
+| Kipseli | 同上 | PropAMM `0x5CDbE59400Cc2EFDCC2B54acca4a99FE00dD588c` | `0xb3d3479518d17295da6eaec6a2f9c7adb6d4b68282068d5eeb797aa2b641ce4e` | 4440 |
+| Kipseli | 同上 | QuoteWrapper `0x054F0377e07d2F460151F935Dffc4D880017E63a` | `0xee18e79b7313a76c796a74495a408eaef83d69a120dbb055901bde71b99151dd` | 5274 |
+| Kipseli | 同上 | QuoteEngine `0xC9A956B5196DFe110DEBE8781857Bc8B97d32091` | `0x6e3812b45a8cea68bfc666a3bfaaff6b633c35368a57c643341d6f2427e508a3` | 11515 |
+| Kipseli | 同上 | Adjuster `0xAF09ADC07FF86a11F22ade44565F1E2C019e8B8C` | `0x5876cc10a8e2a9590b459805a2858324b45efcd11d8bfee3ff33be242cdd0b90` | 6515 |
+| Kipseli | 同上 | Vault `0xBEEB9EEE061925CC6d2122f05a4e6536f0feb000` | `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c` | 171 |
+| shared | 26678637 / 26705588 | PrioUpdateRegistry `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` | 4085 |
+
+补充：
+- Kipseli 的核心逻辑合约没有 EIP-1967 implementation slot（wrapper/propAMM/
+  quoteWrapper/quoteEngine/adjuster/vault 均为 direct）。共享可选 `PropAMMRouter`
+  (`0x4ddf...75e1`) 是 proxy：proxy hash `0x14d841456cb8f422abd2cda024e6cc2c50e08831e4a28564966ed5fabdbc1b9c`
+  (176B)，impl `0xe9fdd8b289f15d2df097cf40780bf0592c226870` hash
+  `0xf2436a025618834a76e4bc4250eec3fccf53b989a7cbe829ed9a6c6db34977c8`
+  (21043B)；它不参与 quote 数学。
+- Tempest/Stelaxis 的 venue 是代理；只检查 proxy 本身的 hash 不足以发现实现升级。
+- 公共 PrioUpdateRegistry 的 `0xcc6b...` 在 Fermi/Tempest/Stelaxis 的早期验证
+  块与 26705588 都一致。
+- Kipseli 的源码/元数据细节（Sourcify exact_match、solc、creation tx）见
+  [`kipseli_prop/protocol.md`](kipseli_prop/protocol.md) §1.1。
+
+## 2. XLayer（chain 196）
+
+以下是 2026-12-25 核对（当前 head block `79411118` 时的代码，与锚点块对比）。
+
+| 协议 | 锚点块 | 核心合约（地址） | runtime codehash | len | 结论 |
+|---|---:|---|---|---:|---|
+| Caliber | 66309105 / 79411118 | Engine `0x154586B2479b9a11e3d4db90024Dc0e26F097312` | `0x7427cb26ede13aeb491643ba904fef7386f94bbb73c56ce78ef6673f45a8a618` | 22042 | 两锚点一致 |
+| Elfomo | 69452472 / 79411118 | Router `0xf0f0f0F0FB0d738452EfD03A28e8be14C76d5f73` | `0x77e8a37f1ac5d18f18180099db4f625971512f38fdabe54eda56e70a9d05c802` | 4338 | 两锚点一致 |
+| Elfomo | 69452472 / 79411118 | Factory impl `0x406644607f87ecf0adc4c0c9c64705a9de1c5e31` | `0x1bbef0ded71f25302d1fe5d72ee17fb5498ccf6470e611286c4388ee7aee5b2f` | 5389 | 两锚点一致 |
+| Elfomo | 69452472 / 79411118 | Vault proxy-clone `0xbb1b19f138db3925883a96ff7a304277460e0c99` | `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c` | 171 | 两锚点一致 |
+| BinaryFi | 68366610 / 79411118 | Router/pool `0x4a8e34cfe4f643132e8de0e9752054a9ac862816` | `0x4081fd24cda1ed9986beb03dca1c17725fe606b50e3c36529b9d50802997a638` | 4562 | 见下警告 |
+| BinaryFi | 68366610 / 79411118 | Engine `0x6558dbe4c1bb50ed881e54105242491d03a98118` | `0xb88879ba84a037eedccdfff9434b12c63110478784fe873665eb2e32ebf8f8ef` | 15281 | 见下警告 |
+| BinaryFi | 68366610 / 79411118 | Vault `0x9b169052Ee1569Ec5bDF51DbF48D2962526cF6D9` | `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c` | 171 | 两锚点一致 |
+
+> **BinaryFi 文档旧锚点已不成立（需要维护者处理）**：`docs/binaryfi_prop_internal.md`
+> 写的“新引擎锚点块 `0x402f480 = 67302528`（2026-08-07）”在两个核心地址上
+> `eth_getCode` 为 **empty**。该地址首次出现代码在 block **68366609/68366610**
+> （2026-08-19 10:34 UTC），与文中的“2026-08-19 迁移”一致。旧文档的公式来自
+> 迁移后的当前字节码（hash 如上），但旧 anchor 不能当当前验证基线；后续引用/
+> fork 测试应改成 ≥68366610 的块并重跑。此条是补录 fingerprints 时发现的既有
+> 文档问题，未改 BinaryFi 实现。
+
+## 3. Kipseli 的源码级信息（2026-12-25）
+
+- Wrapper：Sourcify `exact_match`，`matchId=34104025`，`verifiedAt=2026-06-22T15:58:59Z`，
+  source `src/KipseliPropAMMWrapper.sol`，solc `0.8.28+commit.7893614a`，
+  optimizer runs 200，EVM version `prague`；creation tx
+  `0x398d749c422317d7f77e5bbe236dc8f8d3dd02e966d510e0d2b62529f19963c1`
+  block `25237982`。
+- PrioUpdateRegistry：Sourcify `exact_match`，`matchId=51121980`，
+  `verifiedAt=2026-09-16T13:31:45Z`，source `src/PrioUpdateRegistry.sol`，
+  solc `0.8.28+commit.7893614a`，optimizer runs 200。
+- `quoteEngine` / `quoteWrapper` / `adjuster` / `propAMM`：无 verified source；
+  逻辑来自 trace/反编译，并以 wrapper.quote / adjuster / engine 的逐位对拍固定。
+  其 bytecode metadata 尾部可见 compiler 0.8.30 (quoteEngine/adjuster) /
+  0.8.28 (propAMM/quoteWrapper)；这只作辅助指纹，不能当源码证明。

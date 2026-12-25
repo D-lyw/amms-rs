@@ -95,7 +95,8 @@ propAMM 不是一类东西。至少要分成：
   两 slot、4 个 chunk（WETH/WBTC/USDT/cbBTC）。quote 先由 `q/2^25` 与 5 段 tier
   积分算 stage1，再由 `adjustToBalance` 对前后余额路径积分；卖 base 的
   `balance+amount>=caps` 直接 0，最后 `min(tokenOut.balanceOf(vault))`。
-  无 `laneFill`/used 字段；同块余额变化通过 `Swapped` 体现，此外 adjuster 的
+  snapshot 里无 laneFill 字段，但 quoteEngine 另有 per-block
+  `used[tokenIn]`（`Swapped.amountIn` 推进）；此外 adjuster 的
   `BadPenaltySet`（badPenalty 全局）和 `CurveSet`（per-base A/B）会动态改报价斜率，
   必须同步事件，不能把 init 参数当常量。
   不能沿用 Tempest 的 ±时间窗口；`isActive` 因 `listedTokens` 只有 WETH/WBTC 而不可信。
@@ -103,8 +104,8 @@ propAMM 不是一类东西。至少要分成：
   anchor 为零、outflow cap 为零/超额、容量耗尽等，都要在 `simulate_swap*` 和
   `has_sufficient_liquidity` 一起 gate。
 - **同块 used**：Titan 快照是下一块，`used=0`。链上同块在已经有 swap 时 quote 会
-  预扣该块累计 token0 用量；如果需要同块/多笔模拟，必须像 Fermi 一样从 `Swapped`
-  维护用度，否则只能声明“next-block only”。
+  预扣该块累计 token0 用量；如果需要同块/多笔模拟，必须像 Fermi / Stelaxis /
+  Kipseli 一样从 `Swapped` 维护用度，否则只能声明“next-block only”。
 
 ## 3. 接入新 propAMM 的最小检查表
 
@@ -127,7 +128,7 @@ propAMM 不是一类东西。至少要分成：
 9. **测试**：固定块 quote 对拍、真实 swap（`debug_traceTransaction` 的 swap 返回值）、
    失效事件实测（fork/主网 trace）、长跑 WS/漂移、快照/水位回归。
 
-## 4. 当前实现状态摘要（2026-12-24）
+## 4. 当前实现状态摘要（2026-12-25）
 
 - **Fermi**：Titan v2 + 30s lane reconcile；last-trade 同块校正（`Swapped`）已实现；
   历史 1800 块漂移/长程测试通过。
@@ -150,3 +151,31 @@ propAMM 不是一类东西。至少要分成：
   adjuster `BadPenaltySet`/`CurveSet` 动态参数事件。22 个单测；四 token 26 点
   snapshot 对拍；10/10 fork 真实 swap；same-block used 3 点真实 quote；
   300s live Titan WS（67 snapshots / 192 quotes / 0 mismatch）。无周期 reconcile。
+
+## 5. 合约版本指纹（2026-12-25 补录）
+
+**之前的问题：文档只记了合约地址/锚点 block，没记可逐字节复核的 runtime
+codehash；而 quote 公式是对那一版 bytecode 逆向的。** 现在统一补录在
+[`propamm_versions.md`](propamm_versions.md)：记录 `keccak256(runtime bytecode)`、
+长度、anchor block、proxy → implementation；后续任一 hash 变化即触发该协议重审。
+**proxy 不能只看自身 hash**（Stelaxis venue、Tempest venue/vault、Kipseli 可选
+Router 都是 proxy）。
+
+各协议核心快速索引：
+
+| 协议 | 锚点 block | 核心 codehash（完整表/地址见指纹文档） |
+|---|---:|---|
+| Fermi | 26678637 | Oracle `0x4187f702363d2fdf0bdb41e09cbce6a80a2c1c5444f3f7dd506dd7e4cc45f0dc` |
+| Stelaxis | 26697956 | venue impl `0x3c862f988d985ad57bace1d9d1d659ec37b946f7c8decf260ae5fb8865e95c79`；oracle `0x98ac3ce95feebea3451fa8e65986ff39f2bc54f72ead8e631d3565f64982d9ff` |
+| Tempest | 26698264 | venue impl `0xe2615b7de2b13b48c200a788b779f061fadc88f624aff4a0b0a68b0b847989ce` |
+| Kipseli | 26700137/26705255/26705588 | wrapper `0x0e49b5535b70ad8efcd7c0f074e9c3bb32807d1e3b0356989153610f2442edbd`；quoteEngine `0x6e3812b45a8cea68bfc666a3bfaaff6b633c35368a57c643341d6f2427e508a3`；adjuster `0x5876cc10a8e2a9590b459805a2858324b45efcd11d8bfee3ff33be242cdd0b90` |
+| Caliber | 66309105 | engine `0x7427cb26ede13aeb491643ba904fef7386f94bbb73c56ce78ef6673f45a8a618` |
+| BinaryFi | 68366610（旧文 67302528 无 code，⚠） | router `0x4081fd24cda1ed9986beb03dca1c17725fe606b50e3c36529b9d50802997a638`；engine `0xb88879ba84a037eedccdfff9434b12c63110478784fe873665eb2e32ebf8f8ef` |
+| Elfomo | 69452472 | Router `0x77e8a37f1ac5d18f18180099db4f625971512f38fdabe54eda56e70a9d05c802`；Factory impl `0x1bbef0ded71f25302d1fe5d72ee17fb5498ccf6470e611286c4388ee7aee5b2f` |
+
+**维护动作**：升级后先比对 `docs/propamm_versions.md`；hash 变了就重跑该模块
+固定块对拍、fork swap、live。Kipseli 的源码/编译器/部署信息另见
+[`kipseli_prop/protocol.md`](kipseli_prop/protocol.md) §1.1。
+另外补录时发现 **BinaryFi 旧锚点 block 67302528 对当前 Router/Engine 地址
+eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才有 code；
+该旧 anchor 不能再作为当前验证基线（详见指纹文档 §2）。

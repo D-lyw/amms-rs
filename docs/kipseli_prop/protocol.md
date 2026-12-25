@@ -6,6 +6,7 @@
 >
 > 模块实现见 [`implementation.md`](implementation.md)，逆向证据与对拍见
 > [`internal.md`](internal.md)。
+> 跨协议版本指纹索引见 [`../propamm_versions.md`](../propamm_versions.md)。
 
 ## 1. 身份与调用链
 
@@ -23,6 +24,37 @@ venue 级 lane**。
 | 共享库存 / `balanceOf(vault)` 的账户 | `0xBEEB9EEE061925CC6d2122f05a4e6536f0feb000` |
 | `PrioUpdateRegistry` | `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81` |
 | PropAMMRouter（可选） | `0x4ddf368080cd7946db5b459ad591c350158175e1` |
+
+### 1.1 当前主网版本指纹（升级识别基线，2026-12-25）
+
+上面的地址本身不足以发现实现升级。以下取 `keccak256(runtime bytecode)`，
+在 block **26705255**（分析/对拍锚点）和 block **26705588**（2026-12-25 复核）
+相同；`block 26700137` 的早期快照也相同。**任一 hash 变化都应视为潜在升级并
+重跑本协议的逐位对拍。**
+
+| 角色 | runtime codehash | 字节码长度 |
+|---|---|---:|
+| `KipseliPropAMMWrapper` `0x71e7…0B3d` | `0x0e49b5535b70ad8efcd7c0f074e9c3bb32807d1e3b0356989153610f2442edbd` | 3279 |
+| `propAMM` `0x5CDb…588c` | `0xb3d3479518d17295da6eaec6a2f9c7adb6d4b68282068d5eeb797aa2b641ce4e` | 4440 |
+| `quoteWrapper` `0x054F…E63a` | `0xee18e79b7313a76c796a74495a408eaef83d69a120dbb055901bde71b99151dd` | 5274 |
+| `quoteEngine` `0xC9A9…2091` | `0x6e3812b45a8cea68bfc666a3bfaaff6b633c35368a57c643341d6f2427e508a3` | 11515 |
+| `adjuster` `0xAF09…8B8C` | `0x5876cc10a8e2a9590b459805a2858324b45efcd11d8bfee3ff33be242cdd0b90` | 6515 |
+| `vault` `0xBEEB…b000` | `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c` | 171 |
+| `PrioUpdateRegistry` `0xDa7A…6B81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` | 4085 |
+
+- 上述 5 个核心逻辑合约（wrapper/propAMM/quoteWrapper/quoteEngine/adjuster）没有
+  EIP-1967 implementation slot，是 direct contract；检查其自身 codehash 即可。
+  可选 `PropAMMRouter` 是 proxy，须另查 implementation（见
+  [`../propamm_versions.md`](../propamm_versions.md) §1）。
+- **已验证源码**：wrapper（Sourcify exact_match，`matchId=34104025`，
+  `verifiedAt=2026-06-22T15:58:59Z`，source `KipseliPropAMMWrapper.sol`，
+  solc `0.8.28+commit.7893614a`，optimizer 200，EVM `prague`；deployment
+  tx `0x398d749c422317d7f77e5bbe236dc8f8d3dd02e966d510e0d2b62529f19963c1`，
+  block `25237982`）；PUR（Sourcify exact_match，
+  `matchId=51121980`，`verifiedAt=2026-09-16T13:31:45Z`，solc 0.8.28）。
+- `quoteEngine` / `quoteWrapper` / `adjuster` / `propAMM` 没有 verified source；
+  wrapper/PUR 以外逻辑来自 bytecode trace 与逐位 `eth_call`。metadata 尾部可见
+  quoteEngine/adjuster 编译器 0.8.30、propAMM/quoteWrapper 0.8.28（仅辅助）。
 
 Wrapper 已由 Sourcify 验证（`KipseliPropAMMWrapper`）；PUR 也有源码。其余地址
 是逆向的实测行为（没有可读源码）：
@@ -303,3 +335,42 @@ query chunk address 同时包含 wrapper(venue) 和 adjuster。
 - `used[tokenIn]` 的 Solidity 存储键推导（mapping 的嵌套 keccak）未命名；我们按
   `Swapped` amountIn 与 block.number 在本地重建语义（block 26705386、26705255
   等已逐位验证）。引擎若有非 `Swapped` 途径修改 used 的情况尚未观测到。
+
+## 10. 动态状态来源、事件覆盖与 reconcile 边界
+
+**Titan 流本身只给报价 lane 及 metadata，远不足以覆盖本地 quote 的全部动态
+输入。** 当前 quote 依赖与更新方式如下：
+
+| 数据 | 谁提供 / 更新方式 | 当前是否覆盖 |
+|---|---|---|
+| `price_q25`, `spread`, `lane_update_ts`, `slot/block`, `pair_sequence` | Titan v2 stateOverride → `apply_titan_snapshot` | 是（主路径；唯一能提供下一块 lane 的来源） |
+| `vault_balance0/1` | 初始 `balanceOf(vault)`；`Swapped` 的 amountIn/out 增量 | 是（仅覆盖通过 Kipseli wrapper 的 swap） |
+| per-block `used[tokenIn]` | `Swapped.amountIn` 累加；`simulate_swap_mut` 本地推进；换块清零 | 是（依赖 `Swapped` 完整；无链上重读 API 已知） |
+| `slippage_a/b` | init `slippageCurve(base)` + `CurveSet` 事件 | 是（事件；现观察 B=0） |
+| `bad_penalty_in_1m` | init `badPenaltyIn1M()` + `BadPenaltySet` 事件 | 是（全局事件） |
+| `target_balance`, `cap_balance`, `min_slippage_in_bps`, `curve_resolution` | init getter | **只在 init 读，之后无事件更新** |
+| engine `tier_buy/sell` 4×5 数组 | init `0xd1b44148(base)` | **只在 init 读，之后无事件更新** |
+| token decimals | init ERC20 decimals | 只在 init 读（正常不变） |
+
+结论与建议：
+
+1. **不是“完全通过 Titan 流即可”**。Titan 只解决 lane；vault 余额、used、
+   adjuster A/badPenalty 必须由链上事件（`Swapped`/`CurveSet`/`BadPenaltySet`）
+   维护。`StateSpace` 的 `sync_events` 必须包含这三类 topic，地址必须包含
+   wrapper + adjuster。
+2. **当前没有周期 reconcile**。只要从已知一致状态起，日志订阅连续且不漏日志，
+   上述动态量可由事件/Titan 保持。但：
+   - `vault` 的 ERC20 `balanceOf` 是真实余额，任何非 Kipseli 的直接转账/救援也会
+     改变它；而当前只监听 `Swapped`，未监听 ERC20 `Transfer`；
+   - `target/caps/minSlippage/curve_resolution` 和 engine tier 数组没有发现对应
+     更新事件，admin 若改动，本地不会知道；
+   - 断线/漏日志后，Titan 重连只能补 lane，不能自动补 vault balance / used /
+     adjuster 参数。
+   因此 **生产环境建议增加低频 reconcile**（如 300s 或可配）：对每个池读
+   `balanceOf(vault)` 两侧、adjuster 四个 getter、engine tier getter 并做差异告警/
+   更新；used 可在新块时自然清零，但同块漏 `Swapped` 目前无法从已知 mapping
+   键直接校验（这是剩余缺口）。
+3. **reconcile 不能替代 Titan lane**：PUR 的链上 `getState` 只反映已落块状态，
+   无法给出下一块的 maker 报价；Titan snapshot 仍是 lane 的唯一实时源。周期
+   reconcile 只能修复余额/参数等链上可读字段与“状态不一致”，不能用于生成
+   next-block lane。

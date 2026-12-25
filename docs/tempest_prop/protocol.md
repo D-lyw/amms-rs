@@ -21,6 +21,23 @@ ERC-8324 `PrioUpdateRegistry`。
   包含当前无新鲜 lane 的 pair。**不能用 pair 数组长度/存在性代替 `isActive`**。
 - **不存在 per-pair 的池合约**；所有 pair 走同一个代理实现。
 
+### 合约版本指纹（2026-12-25 补录）
+
+核对锚点：block **26698264**（验证块）与 block **26705588** 的 runtime codehash
+一致，说明文档中的逆向结论对应这版实现。完整表见
+[`../propamm_versions.md`](../propamm_versions.md)。
+
+| 合约 | 地址 | runtime codehash |
+|---|---|---|
+| Venue proxy | `0x00000003f1ec2379e79F58E12EC6C4F51Ee92149` | `0xe3ba9f0394a55d86a16b5772eae40192554052d4906bb37d3ae25cca66bdd4ad` |
+| Venue implementation | `0xc9542634de8621774ff11f7c4e972f5a0ec8e0c2` | `0xe2615b7de2b13b48c200a788b779f061fadc88f624aff4a0b0a68b0b847989ce` |
+| Vault implementation | `0xd0ad4810f2496c085ce3bbc02b1ad76a181996b5` | `0xa63a9a077cbce3f246d2690d204a67fb2ec7cd1cfd318d0b5cb50990ef3c22df` |
+| PrioUpdateRegistry（shared） | `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` |
+
+**任意一个 hash 变化都要重跑 Tempest 的 quote/fork/live 对拍**；proxy 的
+implementation 升级不会改变 proxy hash，必须同时检查上表 implementation。
+文档原有正文没有记录 codehash（只写了地址和锚点）；这是本次补录。
+
 ## 2. lane 身份
 
 ```text

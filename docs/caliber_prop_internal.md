@@ -7,6 +7,13 @@
 > 方法：字节码反汇编 + 自写 EVM 解释器逐步执行（`docs/caliber_prop_re/`），
 > 符号分析 + 链上多 pair 全量交叉验证。
 >
+> **合约版本指纹（2026-12-25 补录）**：XLayer chain 196，核心 engine
+> `0x154586B2479b9a11e3d4db90024Dc0e26F097312` 的 runtime codehash 在验证锚点
+> block 66309105 与复核 block 79411118 都是
+> `0x7427cb26ede13aeb491643ba904fef7386f94bbb73c56ce78ef6673f45a8a618`
+> （len 22042）。若 hash 变化，重新跑 `tests/caliber_prop` 对拍。跨协议版本
+> 指纹索引：[`propamm_versions.md`](propamm_versions.md) §2。
+>
 > 验证基线（块 66309105，4 个 pair：USD₮0/xETH（335c…）、xSOL/USD₮0（d81a…）、
 > USD₮0/xBTC（55c4…）、USD₮0/WOKB（5dda…），pair 集合以链上为准，
 > 与链下页面当前展示的 wrapped 股票 pair 不同）：
