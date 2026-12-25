@@ -1,13 +1,12 @@
 use super::{
-    decode_liquidity_utilization, decode_price_from_dex_variables, mask, DexReservesResolver,
-    FluidDexPool, FluidDexT1, FluidLiquidity, LogOperate, FLUID_DEX_RESOLVER,
+    DexReservesResolver, FluidDexPool, FluidDexT1, LogOperate, FLUID_DEX_RESOLVER,
     FLUID_LIQUIDITY_LAYER,
 };
 use crate::amms::amm::AutomatedMarketMaker;
 use alloy::{
     eips::BlockId,
     network::Ethereum,
-    primitives::{Address, B256, U256},
+    primitives::{Address, U256},
     providers::Provider,
     rpc::types::{Filter, Log},
     sol_types::SolEvent,
@@ -92,162 +91,6 @@ async fn find_first_active_block<P: Provider + Clone>(
         return Ok(Some(end_block));
     }
     Ok(None)
-}
-
-async fn fetch_block_timestamp<P: Provider + Clone>(provider: &P, block: BlockId) -> u64 {
-    if let Ok(Some(b)) = provider.get_block(block).await {
-        return b.header.timestamp;
-    }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-async fn refresh_pool_from_resolver<P: Provider + Clone>(
-    pool: &mut FluidDexPool,
-    provider: &P,
-    resolver_address: Address,
-    block: BlockId,
-) -> Result<()> {
-    let resolver = DexReservesResolver::new(resolver_address, provider.clone());
-    let pr = resolver
-        .getPoolReservesAdjusted(pool.address)
-        .block(block)
-        .call()
-        .await?;
-
-    pool.center_price_1e27 = pr.centerPrice;
-
-    pool.token0_real_reserves_1e12 =
-        pr.collateralReserves.token0RealReserves + pr.debtReserves.token0RealReserves;
-    pool.token1_real_reserves_1e12 =
-        pr.collateralReserves.token1RealReserves + pr.debtReserves.token1RealReserves;
-    pool.token0_imag_reserves_1e12 =
-        pr.collateralReserves.token0ImaginaryReserves + pr.debtReserves.token0ImaginaryReserves;
-    pool.token1_imag_reserves_1e12 =
-        pr.collateralReserves.token1ImaginaryReserves + pr.debtReserves.token1ImaginaryReserves;
-
-    pool.col_token0_real_1e12 = pr.collateralReserves.token0RealReserves;
-    pool.col_token1_real_1e12 = pr.collateralReserves.token1RealReserves;
-    pool.col_token0_imag_1e12 = pr.collateralReserves.token0ImaginaryReserves;
-    pool.col_token1_imag_1e12 = pr.collateralReserves.token1ImaginaryReserves;
-
-    pool.debt_token0_real_1e12 = pr.debtReserves.token0RealReserves;
-    pool.debt_token1_real_1e12 = pr.debtReserves.token1RealReserves;
-    pool.debt_token0_imag_1e12 = pr.debtReserves.token0ImaginaryReserves;
-    pool.debt_token1_imag_1e12 = pr.debtReserves.token1ImaginaryReserves;
-
-    pool.withdrawable_token0 = super::TokenLimitData {
-        available: pr.limits.withdrawableToken0.available,
-        expands_to: pr.limits.withdrawableToken0.expandsTo,
-        expand_duration: pr.limits.withdrawableToken0.expandDuration.to::<u64>(),
-    };
-    pool.withdrawable_token1 = super::TokenLimitData {
-        available: pr.limits.withdrawableToken1.available,
-        expands_to: pr.limits.withdrawableToken1.expandsTo,
-        expand_duration: pr.limits.withdrawableToken1.expandDuration.to::<u64>(),
-    };
-    pool.borrowable_token0 = super::TokenLimitData {
-        available: pr.limits.borrowableToken0.available,
-        expands_to: pr.limits.borrowableToken0.expandsTo,
-        expand_duration: pr.limits.borrowableToken0.expandDuration.to::<u64>(),
-    };
-    pool.borrowable_token1 = super::TokenLimitData {
-        available: pr.limits.borrowableToken1.available,
-        expands_to: pr.limits.borrowableToken1.expandsTo,
-        expand_duration: pr.limits.borrowableToken1.expandDuration.to::<u64>(),
-    };
-
-    let dex = FluidDexT1::new(pool.address, provider.clone());
-    let dex_variables = dex
-        .readFromStorage(B256::from(U256::from(0u64)))
-        .block(block)
-        .call()
-        .await
-        .unwrap_or(U256::ZERO);
-    let dex_variables2 = dex
-        .readFromStorage(B256::from(U256::from(1u64)))
-        .block(block)
-        .call()
-        .await
-        .unwrap_or(U256::ZERO);
-    pool.range_shift = dex
-        .readFromStorage(B256::from(U256::from(7u64)))
-        .block(block)
-        .call()
-        .await
-        .unwrap_or(U256::ZERO);
-    pool.threshold_shift = dex
-        .readFromStorage(B256::from(U256::from(8u64)))
-        .block(block)
-        .call()
-        .await
-        .unwrap_or(U256::ZERO);
-    pool.center_price_shift = dex
-        .readFromStorage(B256::from(U256::from(9u64)))
-        .block(block)
-        .call()
-        .await
-        .unwrap_or(U256::ZERO);
-
-    let fee_1e4 = u32::try_from((dex_variables2 >> 2u32) & mask(17)).unwrap_or(0);
-    let revenue_cut_percent: U256 = (dex_variables2 >> 19u32) & mask(7);
-    let revenue_cut = U256::from(100_000_000u64)
-        .saturating_sub(revenue_cut_percent.saturating_mul(U256::from(fee_1e4)));
-    pool.fee_1e6 = fee_1e4;
-    pool.revenue_cut_1e8 = if revenue_cut.is_zero() {
-        U256::from(100_000_000u64)
-    } else {
-        revenue_cut
-    };
-    pool.is_swap_paused = ((dex_variables2 >> 255) & U256::ONE) == U256::ONE;
-    pool.is_smart_collateral_enabled = (dex_variables2 & U256::ONE) == U256::ONE;
-    pool.is_smart_debt_enabled = ((dex_variables2 >> 1) & U256::ONE) == U256::ONE;
-    pool.utilization_limit_token0 = (dex_variables2 >> 228u32) & mask(10);
-    pool.utilization_limit_token1 = (dex_variables2 >> 238u32) & mask(10);
-    pool.older_price_1e27 = decode_price_from_dex_variables(dex_variables, 1);
-    pool.last_stored_price_1e27 = decode_price_from_dex_variables(dex_variables, 41);
-    pool.last_center_price_1e27 = decode_price_from_dex_variables(dex_variables, 81);
-    pool.last_swap_timestamp = ((dex_variables >> 121u32) & mask(33)).to::<u64>();
-    pool.last_synced_block_timestamp = fetch_block_timestamp(provider, block).await;
-    let _ = pool
-        .update_center_price_from_chain::<Ethereum, _>(
-            dex_variables,
-            dex_variables2,
-            provider.clone(),
-            block,
-            pool.last_synced_block_timestamp,
-        )
-        .await;
-    pool.compute_ranges_from_dex(
-        dex_variables,
-        dex_variables2,
-        pool.last_synced_block_timestamp,
-    );
-
-    if !pool.liquidity_address.is_zero() {
-        let liquidity = FluidLiquidity::new(pool.liquidity_address, provider.clone());
-        let exchange_price_token0 = liquidity
-            .readFromStorage(pool.exchange_price_token0_slot)
-            .block(block)
-            .call()
-            .await
-            .unwrap_or(U256::ZERO);
-        let exchange_price_token1 = liquidity
-            .readFromStorage(pool.exchange_price_token1_slot)
-            .block(block)
-            .call()
-            .await
-            .unwrap_or(U256::ZERO);
-        pool.token0_utilization = decode_liquidity_utilization(exchange_price_token0);
-        pool.token1_utilization = decode_liquidity_utilization(exchange_price_token1);
-    }
-
-    pool.limits_sync_time = pool.last_synced_block_timestamp;
-    pool.refresh_prices();
-
-    Ok(())
 }
 
 async fn run_sync_drift_test(pool_address: Address, label: &str) -> Result<()> {
@@ -360,9 +203,24 @@ async fn run_sync_drift_test(pool_address: Address, label: &str) -> Result<()> {
     let mut last_checked_block = start_block;
     let mut events_processed = 0u64;
     let mut total_checks = 0u64;
+    let mut mismatched_checks = 0u64;
     let mut max_drift_pct = 0.0f64;
 
-    for log in &events {
+    let pct_drift = |local: U256, remote: U256| -> f64 {
+        if remote.is_zero() {
+            0.0
+        } else {
+            let local_f = local.to_string().parse::<f64>().unwrap_or(0.0);
+            let remote_f = remote.to_string().parse::<f64>().unwrap_or(1.0);
+            ((local_f - remote_f) / remote_f * 100.0).abs()
+        }
+    };
+
+    // Pure event-driven replay: re-anchor ONLY at `start_block`, then compare
+    // the accumulated local state with the chain state directly (no resolver
+    // refresh before comparing). Drift therefore accumulates over the whole
+    // range instead of being wiped out by a pre-comparison refresh.
+    for (idx, log) in events.iter().enumerate() {
         let block_num = log.block_number.unwrap_or(0);
 
         match pool.sync(log) {
@@ -375,79 +233,78 @@ async fn run_sync_drift_test(pool_address: Address, label: &str) -> Result<()> {
         pool.set_last_synced_block(block_num);
         events_processed += 1;
 
-        if block_num >= last_checked_block + check_interval {
-            let check_block = BlockId::from(block_num);
-            let _ =
-                refresh_pool_from_resolver(&mut pool, &*provider, resolver_address, check_block)
-                    .await;
-            match fetch_onchain_state(&*provider, pool_address, resolver_address, check_block).await
-            {
-                Ok((oc_real_0, oc_real_1, oc_imag_0, oc_imag_1)) => {
-                    total_checks += 1;
+        // On-chain state at block B already includes every log of block B, so
+        // only compare after the last event of the block has been applied.
+        if events.get(idx + 1).and_then(|l| l.block_number) == Some(block_num) {
+            continue;
+        }
 
-                    let real_0_matches = pool.token0_real_reserves_1e12 == oc_real_0;
-                    let real_1_matches = pool.token1_real_reserves_1e12 == oc_real_1;
-                    let imag_0_matches = pool.token0_imag_reserves_1e12 == oc_imag_0;
-                    let imag_1_matches = pool.token1_imag_reserves_1e12 == oc_imag_1;
+        if block_num < last_checked_block + check_interval {
+            continue;
+        }
 
-                    let real_0_drift = if !oc_real_0.is_zero() {
-                        let local_f = pool
-                            .token0_real_reserves_1e12
-                            .to_string()
-                            .parse::<f64>()
-                            .unwrap_or(0.0);
-                        let remote_f = oc_real_0.to_string().parse::<f64>().unwrap_or(1.0);
-                        ((local_f - remote_f) / remote_f * 100.0).abs()
-                    } else {
-                        0.0
-                    };
+        let check_block = BlockId::from(block_num);
+        match fetch_onchain_state(&*provider, pool_address, resolver_address, check_block).await {
+            Ok((oc_real_0, oc_real_1, oc_imag_0, oc_imag_1)) => {
+                total_checks += 1;
 
-                    if real_0_drift > max_drift_pct {
-                        max_drift_pct = real_0_drift;
-                    }
+                let real_0_drift = pct_drift(pool.token0_real_reserves_1e12, oc_real_0);
+                let real_1_drift = pct_drift(pool.token1_real_reserves_1e12, oc_real_1);
+                let imag_0_drift = pct_drift(pool.token0_imag_reserves_1e12, oc_imag_0);
+                let imag_1_drift = pct_drift(pool.token1_imag_reserves_1e12, oc_imag_1);
+                max_drift_pct = max_drift_pct
+                    .max(real_0_drift)
+                    .max(real_1_drift)
+                    .max(imag_0_drift)
+                    .max(imag_1_drift);
 
-                    if !real_0_matches || !real_1_matches || !imag_0_matches || !imag_1_matches {
-                        println!(
-                            "[{label}] ❌ Checkpoint at block {block_num} (after {events_processed} events):"
-                        );
-                        if !real_0_matches {
-                            println!(
-                                "  token0_real: local={} vs on-chain={} (drift={:.6}%)",
-                                pool.token0_real_reserves_1e12, oc_real_0, real_0_drift
-                            );
-                        }
-                        if !real_1_matches {
-                            println!(
-                                "  token1_real: local={} vs on-chain={}",
-                                pool.token1_real_reserves_1e12, oc_real_1
-                            );
-                        }
-                        if !imag_0_matches {
-                            println!(
-                                "  token0_imag: local={} vs on-chain={}",
-                                pool.token0_imag_reserves_1e12, oc_imag_0
-                            );
-                        }
-                        if !imag_1_matches {
-                            println!(
-                                "  token1_imag: local={} vs on-chain={}",
-                                pool.token1_imag_reserves_1e12, oc_imag_1
-                            );
-                        }
-                    } else {
-                        println!(
-                            "[{label}] ✅ Checkpoint at block {block_num}: all match (after {events_processed} events)"
-                        );
-                    }
+                let matches = pool.token0_real_reserves_1e12 == oc_real_0
+                    && pool.token1_real_reserves_1e12 == oc_real_1
+                    && pool.token0_imag_reserves_1e12 == oc_imag_0
+                    && pool.token1_imag_reserves_1e12 == oc_imag_1;
 
-                    last_checked_block = block_num;
-                }
-                Err(e) => {
+                if !matches {
+                    mismatched_checks += 1;
                     println!(
-                        "[{label}] ⚠️ Could not fetch on-chain state at block {}: {:?}",
-                        block_num, e
+                        "[{label}] ❌ Checkpoint at block {block_num} (after {events_processed} events):"
+                    );
+                    if pool.token0_real_reserves_1e12 != oc_real_0 {
+                        println!(
+                            "  token0_real: local={} vs on-chain={} (drift={:.6}%)",
+                            pool.token0_real_reserves_1e12, oc_real_0, real_0_drift
+                        );
+                    }
+                    if pool.token1_real_reserves_1e12 != oc_real_1 {
+                        println!(
+                            "  token1_real: local={} vs on-chain={} (drift={:.6}%)",
+                            pool.token1_real_reserves_1e12, oc_real_1, real_1_drift
+                        );
+                    }
+                    if pool.token0_imag_reserves_1e12 != oc_imag_0 {
+                        println!(
+                            "  token0_imag: local={} vs on-chain={} (drift={:.6}%)",
+                            pool.token0_imag_reserves_1e12, oc_imag_0, imag_0_drift
+                        );
+                    }
+                    if pool.token1_imag_reserves_1e12 != oc_imag_1 {
+                        println!(
+                            "  token1_imag: local={} vs on-chain={} (drift={:.6}%)",
+                            pool.token1_imag_reserves_1e12, oc_imag_1, imag_1_drift
+                        );
+                    }
+                } else {
+                    println!(
+                        "[{label}] ✅ Checkpoint at block {block_num}: pure-event state matches chain (after {events_processed} events)"
                     );
                 }
+
+                last_checked_block = block_num;
+            }
+            Err(e) => {
+                println!(
+                    "[{label}] ⚠️ Could not fetch on-chain state at block {}: {:?}",
+                    block_num, e
+                );
             }
         }
     }
@@ -455,8 +312,6 @@ async fn run_sync_drift_test(pool_address: Address, label: &str) -> Result<()> {
     if let Some(last_log) = events.last() {
         let final_block = last_log.block_number.unwrap_or(current_block);
         let check_block = BlockId::from(final_block);
-        let _ =
-            refresh_pool_from_resolver(&mut pool, &*provider, resolver_address, check_block).await;
         match fetch_onchain_state(&*provider, pool_address, resolver_address, check_block).await {
             Ok((oc_real_0, oc_real_1, oc_imag_0, oc_imag_1)) => {
                 total_checks += 1;
@@ -503,22 +358,11 @@ async fn run_sync_drift_test(pool_address: Address, label: &str) -> Result<()> {
                     }
                 );
 
-                assert_eq!(
-                    pool.token0_real_reserves_1e12, oc_real_0,
-                    "[{label}] Final token0_real_reserves mismatch at block {final_block}!"
-                );
-                assert_eq!(
-                    pool.token1_real_reserves_1e12, oc_real_1,
-                    "[{label}] Final token1_real_reserves mismatch at block {final_block}!"
-                );
-                assert_eq!(
-                    pool.token0_imag_reserves_1e12, oc_imag_0,
-                    "[{label}] Final token0_imag_reserves mismatch at block {final_block}!"
-                );
-                assert_eq!(
-                    pool.token1_imag_reserves_1e12, oc_imag_1,
-                    "[{label}] Final token1_imag_reserves mismatch at block {final_block}!"
-                );
+                let final_drift = pct_drift(pool.token0_real_reserves_1e12, oc_real_0)
+                    .max(pct_drift(pool.token1_real_reserves_1e12, oc_real_1))
+                    .max(pct_drift(pool.token0_imag_reserves_1e12, oc_imag_0))
+                    .max(pct_drift(pool.token1_imag_reserves_1e12, oc_imag_1));
+                max_drift_pct = max_drift_pct.max(final_drift);
             }
             Err(e) => {
                 println!("[{label}] ⚠️ Final on-chain fetch failed: {:?}", e);
@@ -526,11 +370,38 @@ async fn run_sync_drift_test(pool_address: Address, label: &str) -> Result<()> {
         }
     }
 
+    // Fluid reserves continuously accrue borrower interest through the
+    // exchange price, which is NOT an event. Pure Swap/LogOperate replay can
+    // therefore never equal the chain bit-for-bit: the periodic full refresh
+    // is what re-anchors the state. Keep the long-range replay drift bounded
+    // (catches missing events / wrong signs / broken scaling) instead of
+    // pretending it is exact. The 5% bound is deliberately coarse: over a
+    // 10k-block range this pool's un-refreshed interest drift reached ~0.92%,
+    // so a tighter bound would be flaky. The report of `mismatched_checks` documents the
+    // naturally accruing interest drift.
+    if total_checks == 0 {
+        println!("[{label}] No on-chain checkpoint succeeded; skipping drift assertion");
+        return Ok(());
+    }
+    assert!(
+        max_drift_pct < 5.0,
+        "[{label}] pure-event replay drifted {:.6}% from chain over {} blocks ({} checkpoints)",
+        max_drift_pct,
+        current_block.saturating_sub(start_block),
+        total_checks
+    );
+
     println!("\n[{label}] === SYNC DRIFT TEST SUMMARY ===");
     println!("  Block range: {} -> {}", start_block, current_block);
     println!("  Events processed: {}", events_processed);
-    println!("  Checkpoints verified: {}", total_checks);
-    println!("  Max token0_real drift: {:.8}%", max_drift_pct);
+    println!(
+        "  Checkpoints verified: {} ({} had expected interest drift)",
+        total_checks, mismatched_checks
+    );
+    println!(
+        "  Max reserve drift (interest accrual): {:.8}%",
+        max_drift_pct
+    );
     println!("  Test PASSED ✅");
 
     Ok(())

@@ -4,7 +4,7 @@ use alloy::network::Network;
 use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use alloy::sol;
-use alloy::sol_types::SolValue;
+use alloy::sol_types::{SolCall, SolValue};
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,7 +25,8 @@ use crate::amms::curve_ng::{CurveNGFactory, ICurveNGStableSwap};
 use crate::amms::elfomo_prop::types::OrderbookSnapshot;
 use crate::amms::elfomo_prop::ElfomoFiPropPool;
 use crate::amms::fluid_dex::{
-    DexReservesResolver, FluidDexT1, FluidLiquidity, TokenLimitData, FLUID_DEX_RESOLVER,
+    DexReservesResolver, FluidDexPeriodicSnapshot, FluidDexPool, FluidDexT1, FluidLiquidity,
+    ICenterPrice, PoolWithReserves, FLUID_DEX_RESOLVER,
 };
 use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
@@ -62,30 +63,6 @@ fn startup_delay_with_jitter(interval: Duration, task_key: &str) -> Duration {
     let jitter_ms = (hash as u128) % (jitter_budget_ms + 1);
     let total_ms = base_ms.saturating_add(jitter_ms).min(u64::MAX as u128) as u64;
     Duration::from_millis(total_ms)
-}
-
-fn mask(bits: u32) -> U256 {
-    if bits == 256 {
-        return U256::MAX;
-    }
-    (U256::ONE << bits) - U256::ONE
-}
-
-fn from_big_number(value: U256) -> U256 {
-    let exponent_mask = U256::from(0xFFu64);
-    let exponent = (value & exponent_mask).to::<u64>();
-    let coefficient = value >> 8;
-    coefficient << exponent
-}
-
-fn decode_price_from_dex_variables(dex_variables: U256, shift: u32) -> U256 {
-    let x40 = U256::MAX >> 216;
-    let raw = (dex_variables >> shift) & x40;
-    from_big_number(raw)
-}
-
-fn decode_liquidity_utilization(exchange_price_word: U256) -> U256 {
-    (exchange_price_word >> 30u32) & mask(14)
 }
 
 /// Periodically updates rates for Balancer V2 pools that have rate providers.
@@ -850,11 +827,49 @@ pub async fn start_curve_rate_sync_task<N, P>(
     }
 }
 
+/// Multicall3 is deployed at the same address on every Fluid DEX chain.
+const FLUID_SYNC_MULTICALL3: Address =
+    alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11");
+
+sol! {
+    #[sol(rpc)]
+    interface IMulticall3 {
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+        struct Result {
+            bool success;
+            bytes returnData;
+        }
+        function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+    }
+}
+
+/// Decode a `uint256` from a Multicall3 sub-call. A failed/empty sub-call
+/// degrades to zero, matching the legacy per-call `.unwrap_or(U256::ZERO)`.
+fn fluid_sync_u256(result: &IMulticall3::Result) -> U256 {
+    if !result.success || result.returnData.len() < 32 {
+        return U256::ZERO;
+    }
+    U256::from_be_slice(&result.returnData[..32])
+}
+
 /// Periodically updates limits and centerPrice for Fluid DEX pools.
 /// This is necessary because:
 /// 1. Limits (borrowable/withdrawable) expand over time and are affected by borrow/withdraw operations
 /// 2. CenterPrice drifts over time even without events
 /// 3. Fluid docs recommend refreshing every 5-10 minutes if no event happened
+///
+/// Three-phase design (no RPC under the state lock):
+///   1. read lock: clone the pools (baseline);
+///   2. lock-free: batch resolver call + Multicall3 storage reads
+///      (slots 0/1/7/8/9 + liquidity exchange-price slots) + batched
+///      `centerPrice()` hook calls, then apply the snapshot to a baseline clone;
+///   3. short write lock: commit into the live pool. If realtime events changed
+///      the reserves since the baseline, the event-derived reserves/spot prices
+///      are kept and only snapshot-owned fields are applied.
 pub async fn start_fluid_dex_limits_sync_task<N, P>(
     state: Arc<RwLock<StateSpace>>,
     provider: P,
@@ -865,208 +880,217 @@ pub async fn start_fluid_dex_limits_sync_task<N, P>(
 {
     let resolver_address = FLUID_DEX_RESOLVER;
     let resolver = DexReservesResolver::new(resolver_address, provider.clone());
+    let multicall = IMulticall3::new(FLUID_SYNC_MULTICALL3, provider.clone());
 
     let mut next_sleep = startup_delay_with_jitter(interval, "fluid_limits");
     loop {
         sleep(next_sleep).await;
         next_sleep = interval;
 
-        // 1. Collect Fluid DEX pool addresses that need update
-        let target_pools: Vec<Address> = {
+        // 1. Phase 1 (read lock): clone the Fluid pools as the merge baseline.
+        let baselines: Vec<FluidDexPool> = {
             let read_guard = state.read().await;
             read_guard
                 .state
                 .values()
-                .filter_map(|amm| {
-                    if let AMM::FluidDexPool(pool) = amm.as_ref() {
-                        Some(pool.address)
-                    } else {
-                        None
-                    }
+                .filter_map(|amm| match amm.as_ref() {
+                    AMM::FluidDexPool(pool) => Some(pool.clone()),
+                    _ => None,
                 })
                 .collect()
         };
 
-        if target_pools.is_empty() {
+        if baselines.is_empty() {
             continue;
         }
 
         info!(
             "Updating limits and centerPrice for {} Fluid DEX pools",
-            target_pools.len()
+            baselines.len()
         );
 
-        // 2. Batch fetch updated reserves and limits from resolver
-        let pools_reserves = match resolver
-            .getPoolsReservesAdjusted(target_pools.clone())
-            .call()
-            .await
-        {
+        // 2. Phase 2 (no lock): batch fetch.
+        let addresses: Vec<Address> = baselines.iter().map(|p| p.address).collect();
+        let pools_reserves = match resolver.getPoolsReservesAdjusted(addresses).call().await {
             Ok(res) => res,
             Err(e) => {
                 error!("Failed to fetch Fluid DEX reserves: {:?}", e);
                 continue;
             }
         };
+        let reserves_by_pool: HashMap<Address, PoolWithReserves> =
+            pools_reserves.into_iter().map(|pr| (pr.pool, pr)).collect();
 
-        let current_time = std::time::SystemTime::now()
+        // Only pools present in both the baseline snapshot and the resolver
+        // response are refreshed (the same set the legacy loop visited).
+        let target_indexes: Vec<usize> = (0..baselines.len())
+            .filter(|&i| reserves_by_pool.contains_key(&baselines[i].address))
+            .collect();
+        if target_indexes.is_empty() {
+            continue;
+        }
+
+        let block_timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let block_timestamp = current_time;
 
-        // 3. Update state
-        let mut updated_count = 0;
+        struct FluidSlotIndex {
+            vars: usize,
+            vars2: usize,
+            range_shift: usize,
+            threshold_shift: usize,
+            center_shift: usize,
+            utilization0: Option<usize>,
+            utilization1: Option<usize>,
+        }
+
+        let mut mc_calls: Vec<IMulticall3::Call3> = Vec::with_capacity(target_indexes.len() * 7);
+        let mut slot_indexes: Vec<FluidSlotIndex> = Vec::with_capacity(target_indexes.len());
+        for &i in &target_indexes {
+            let pool = &baselines[i];
+            let base = mc_calls.len();
+            for slot in [0u64, 1, 7, 8, 9] {
+                mc_calls.push(IMulticall3::Call3 {
+                    target: pool.address,
+                    allowFailure: true,
+                    callData: FluidDexT1::readFromStorageCall {
+                        slot_: B256::from(U256::from(slot)),
+                    }
+                    .abi_encode()
+                    .into(),
+                });
+            }
+            let (utilization0, utilization1) = if pool.liquidity_address.is_zero() {
+                (None, None)
+            } else {
+                let utilization0 = mc_calls.len();
+                mc_calls.push(IMulticall3::Call3 {
+                    target: pool.liquidity_address,
+                    allowFailure: true,
+                    callData: FluidLiquidity::readFromStorageCall {
+                        slot_: pool.exchange_price_token0_slot,
+                    }
+                    .abi_encode()
+                    .into(),
+                });
+                let utilization1 = mc_calls.len();
+                mc_calls.push(IMulticall3::Call3 {
+                    target: pool.liquidity_address,
+                    allowFailure: true,
+                    callData: FluidLiquidity::readFromStorageCall {
+                        slot_: pool.exchange_price_token1_slot,
+                    }
+                    .abi_encode()
+                    .into(),
+                });
+                (Some(utilization0), Some(utilization1))
+            };
+            slot_indexes.push(FluidSlotIndex {
+                vars: base,
+                vars2: base + 1,
+                range_shift: base + 2,
+                threshold_shift: base + 3,
+                center_shift: base + 4,
+                utilization0,
+                utilization1,
+            });
+        }
+
+        let expected_slot_results = mc_calls.len();
+        let slot_results = match multicall.aggregate3(mc_calls).call().await {
+            Ok(results) => results,
+            Err(e) => {
+                error!("Failed to fetch Fluid DEX storage words: {:?}", e);
+                continue;
+            }
+        };
+        if slot_results.len() != expected_slot_results {
+            error!(
+                expected = expected_slot_results,
+                got = slot_results.len(),
+                "Unexpected Fluid DEX Multicall3 response length"
+            );
+            continue;
+        }
+
+        // The centerPrice() hook address depends on dex_variables2 (slot 1),
+        // so it is a second batched round after the first one decodes.
+        let mut external_prices = vec![U256::ZERO; target_indexes.len()];
+        let mut center_calls: Vec<IMulticall3::Call3> = Vec::new();
+        let mut center_result_positions: Vec<(usize, usize)> = Vec::new();
+        for (pos, &i) in target_indexes.iter().enumerate() {
+            let dex_variables2 = fluid_sync_u256(&slot_results[slot_indexes[pos].vars2]);
+            if let Some(hook) = baselines[i].center_price_hook(dex_variables2) {
+                center_result_positions.push((pos, center_calls.len()));
+                center_calls.push(IMulticall3::Call3 {
+                    target: hook,
+                    allowFailure: true,
+                    callData: ICenterPrice::centerPriceCall {}.abi_encode().into(),
+                });
+            }
+        }
+        if !center_calls.is_empty() {
+            match multicall.aggregate3(center_calls).call().await {
+                Ok(results) => {
+                    for (pos, call_idx) in center_result_positions {
+                        external_prices[pos] = results
+                            .get(call_idx)
+                            .map(fluid_sync_u256)
+                            .unwrap_or(U256::ZERO);
+                    }
+                }
+                Err(e) => {
+                    // Same degradation as the legacy per-call unwrap_or(ZERO):
+                    // keep the current center price for this round.
+                    warn!("Failed to fetch Fluid DEX centerPrice hooks: {:?}", e);
+                }
+            }
+        }
+
+        // Build the candidate state outside the lock (pure, no I/O).
+        let mut prepared: Vec<(Address, FluidDexPool, FluidDexPool)> =
+            Vec::with_capacity(target_indexes.len());
+        for (pos, &i) in target_indexes.iter().enumerate() {
+            let baseline = &baselines[i];
+            let Some(pr) = reserves_by_pool.get(&baseline.address) else {
+                continue;
+            };
+            let idx = &slot_indexes[pos];
+            let snap = FluidDexPeriodicSnapshot {
+                center_price: pr.centerPrice,
+                collateral_reserves: pr.collateralReserves.clone(),
+                debt_reserves: pr.debtReserves.clone(),
+                limits: pr.limits.clone(),
+                dex_variables: fluid_sync_u256(&slot_results[idx.vars]),
+                dex_variables2: fluid_sync_u256(&slot_results[idx.vars2]),
+                range_shift: fluid_sync_u256(&slot_results[idx.range_shift]),
+                threshold_shift: fluid_sync_u256(&slot_results[idx.threshold_shift]),
+                center_price_shift: fluid_sync_u256(&slot_results[idx.center_shift]),
+                external_center_price: external_prices[pos],
+                exchange_price_token0: idx
+                    .utilization0
+                    .map(|j| fluid_sync_u256(&slot_results[j]))
+                    .unwrap_or(U256::ZERO),
+                exchange_price_token1: idx
+                    .utilization1
+                    .map(|j| fluid_sync_u256(&slot_results[j]))
+                    .unwrap_or(U256::ZERO),
+            };
+            let mut candidate = baseline.clone();
+            candidate.apply_periodic_snapshot(&snap, block_timestamp);
+            prepared.push((baseline.address, baseline.clone(), candidate));
+        }
+
+        // 3. Phase 3 (short write lock, no I/O): commit the prepared snapshot,
+        //    keeping realtime event updates that landed while fetching.
+        let mut updated_count = 0usize;
         {
             let mut write_guard = state.write().await;
-            for pr in pools_reserves {
-                if let Some(amm) = write_guard.get_mut_cow(&pr.pool) {
+            for (address, baseline, candidate) in &prepared {
+                if let Some(amm) = write_guard.get_mut_cow(address) {
                     if let AMM::FluidDexPool(pool) = amm {
-                        // Update center price
-                        pool.center_price_1e27 = pr.centerPrice;
-
-                        // Update combined reserves
-                        pool.token0_real_reserves_1e12 = pr.collateralReserves.token0RealReserves
-                            + pr.debtReserves.token0RealReserves;
-                        pool.token1_real_reserves_1e12 = pr.collateralReserves.token1RealReserves
-                            + pr.debtReserves.token1RealReserves;
-                        pool.token0_imag_reserves_1e12 =
-                            pr.collateralReserves.token0ImaginaryReserves
-                                + pr.debtReserves.token0ImaginaryReserves;
-                        pool.token1_imag_reserves_1e12 =
-                            pr.collateralReserves.token1ImaginaryReserves
-                                + pr.debtReserves.token1ImaginaryReserves;
-
-                        // Update collateral pool reserves
-                        pool.col_token0_real_1e12 = pr.collateralReserves.token0RealReserves;
-                        pool.col_token1_real_1e12 = pr.collateralReserves.token1RealReserves;
-                        pool.col_token0_imag_1e12 = pr.collateralReserves.token0ImaginaryReserves;
-                        pool.col_token1_imag_1e12 = pr.collateralReserves.token1ImaginaryReserves;
-
-                        // Update debt pool reserves
-                        pool.debt_token0_real_1e12 = pr.debtReserves.token0RealReserves;
-                        pool.debt_token1_real_1e12 = pr.debtReserves.token1RealReserves;
-                        pool.debt_token0_imag_1e12 = pr.debtReserves.token0ImaginaryReserves;
-                        pool.debt_token1_imag_1e12 = pr.debtReserves.token1ImaginaryReserves;
-
-                        // Update limits
-                        pool.withdrawable_token0 = TokenLimitData {
-                            available: pr.limits.withdrawableToken0.available,
-                            expands_to: pr.limits.withdrawableToken0.expandsTo,
-                            expand_duration: pr
-                                .limits
-                                .withdrawableToken0
-                                .expandDuration
-                                .to::<u64>(),
-                        };
-                        pool.withdrawable_token1 = TokenLimitData {
-                            available: pr.limits.withdrawableToken1.available,
-                            expands_to: pr.limits.withdrawableToken1.expandsTo,
-                            expand_duration: pr
-                                .limits
-                                .withdrawableToken1
-                                .expandDuration
-                                .to::<u64>(),
-                        };
-                        pool.borrowable_token0 = TokenLimitData {
-                            available: pr.limits.borrowableToken0.available,
-                            expands_to: pr.limits.borrowableToken0.expandsTo,
-                            expand_duration: pr.limits.borrowableToken0.expandDuration.to::<u64>(),
-                        };
-                        pool.borrowable_token1 = TokenLimitData {
-                            available: pr.limits.borrowableToken1.available,
-                            expands_to: pr.limits.borrowableToken1.expandsTo,
-                            expand_duration: pr.limits.borrowableToken1.expandDuration.to::<u64>(),
-                        };
-
-                        let dex = FluidDexT1::new(pool.address, provider.clone());
-                        let dex_variables = dex
-                            .readFromStorage(B256::from(U256::from(0u64)))
-                            .call()
-                            .await
-                            .unwrap_or(U256::ZERO);
-                        let dex_variables2 = dex
-                            .readFromStorage(B256::from(U256::from(1u64)))
-                            .call()
-                            .await
-                            .unwrap_or(U256::ZERO);
-                        pool.range_shift = dex
-                            .readFromStorage(B256::from(U256::from(7u64)))
-                            .call()
-                            .await
-                            .unwrap_or(U256::ZERO);
-                        pool.threshold_shift = dex
-                            .readFromStorage(B256::from(U256::from(8u64)))
-                            .call()
-                            .await
-                            .unwrap_or(U256::ZERO);
-                        pool.center_price_shift = dex
-                            .readFromStorage(B256::from(U256::from(9u64)))
-                            .call()
-                            .await
-                            .unwrap_or(U256::ZERO);
-                        let fee_1e4 =
-                            u32::try_from((dex_variables2 >> 2u32) & mask(17)).unwrap_or(0);
-                        let revenue_cut_percent: U256 = (dex_variables2 >> 19u32) & mask(7);
-                        let revenue_cut = U256::from(100_000_000u64).saturating_sub(
-                            revenue_cut_percent.saturating_mul(U256::from(fee_1e4)),
-                        );
-                        pool.fee_1e6 = fee_1e4;
-                        pool.revenue_cut_1e8 = if revenue_cut.is_zero() {
-                            U256::from(100_000_000u64)
-                        } else {
-                            revenue_cut
-                        };
-                        pool.is_swap_paused = ((dex_variables2 >> 255) & U256::ONE) == U256::ONE;
-                        pool.is_smart_collateral_enabled =
-                            (dex_variables2 & U256::ONE) == U256::ONE;
-                        pool.is_smart_debt_enabled =
-                            ((dex_variables2 >> 1) & U256::ONE) == U256::ONE;
-                        pool.utilization_limit_token0 = (dex_variables2 >> 228u32) & mask(10);
-                        pool.utilization_limit_token1 = (dex_variables2 >> 238u32) & mask(10);
-                        pool.older_price_1e27 = decode_price_from_dex_variables(dex_variables, 1);
-                        pool.last_stored_price_1e27 =
-                            decode_price_from_dex_variables(dex_variables, 41);
-                        pool.last_center_price_1e27 =
-                            decode_price_from_dex_variables(dex_variables, 81);
-                        pool.last_swap_timestamp =
-                            ((dex_variables >> 121u32) & mask(33)).to::<u64>();
-                        pool.last_synced_block_timestamp = block_timestamp;
-                        let _ = pool
-                            .update_center_price_from_chain::<N, _>(
-                                dex_variables,
-                                dex_variables2,
-                                provider.clone(),
-                                alloy::eips::BlockId::latest(),
-                                block_timestamp,
-                            )
-                            .await;
-                        pool.compute_ranges_from_dex(
-                            dex_variables,
-                            dex_variables2,
-                            block_timestamp,
-                        );
-
-                        if !pool.liquidity_address.is_zero() {
-                            let liquidity =
-                                FluidLiquidity::new(pool.liquidity_address, provider.clone());
-                            let exchange_price_token0 = liquidity
-                                .readFromStorage(pool.exchange_price_token0_slot)
-                                .call()
-                                .await
-                                .unwrap_or(U256::ZERO);
-                            let exchange_price_token1 = liquidity
-                                .readFromStorage(pool.exchange_price_token1_slot)
-                                .call()
-                                .await
-                                .unwrap_or(U256::ZERO);
-                            pool.token0_utilization =
-                                decode_liquidity_utilization(exchange_price_token0);
-                            pool.token1_utilization =
-                                decode_liquidity_utilization(exchange_price_token1);
-                        }
-
-                        pool.limits_sync_time = current_time;
+                        pool.commit_periodic_snapshot(baseline, candidate);
                         updated_count += 1;
                     }
                 }
