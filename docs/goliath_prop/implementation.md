@@ -108,9 +108,15 @@ init / maintenance 的链上 bootstrap，不是价格主源，也不在任何 st
    `p_adj` / `q` / `add` / `B_adj` / `p_final` / `out`；全部 floor；
 4. `p_final` 不在 `(price_min, price_max)` 严格区间 → `Err`（链上是空 revert）；
    `B_adj >= 1e18` 等 checked 溢出 → `Err`（链上 panic）；
-5. `out > bal_out` → `Ok(0)`；否则 `Ok(out)`。
+5. `out > bal_out` → `Ok(0)`（view 语义）；否则 `Ok(out)`。
 
-`simulate_swap` 调 `quote_exact_in`。`simulate_swap_exact_out` **不实现**：
+**view 与 swap / simulate 的差异**：`GoliathAMM.swap` 在 `out == 0`（包括
+`amount==0`、极小取整为 0、`out > vault tokenOut 余额`）时会让 Vault.swap
+revert `"insufficient output"`（fork 实测），没有 partial fill。因此
+`simulate_swap` 在 `quote_exact_in` 返回 0 时返回
+`Err("goliath: insufficient output (swap reverts; quote=0)")`，不是 `Ok(0)`；
+`quote_exact_in` 仍保持 view 的 `Ok(0)` 以便和 `Vault.quote` 对拍。
+`simulate_swap_exact_out` **不实现**：
 链上只有 exact-in 的 `quote/swap`。且 `out(amount)` 是二次型（`add` 随 amount 线性，
 `B_adj` 又进入 `p_final` 的乘子），在到达峰值后递减，加 `out>balance→0` 后**不是
 全局单调**；朴素二分不能保证找到"最小输入"。本模块不伪造这个反解，调用返回
@@ -130,8 +136,8 @@ base 为 quote 时取倒数
 ```
 
 它是做市商基准价（不是扣掉 skew/fee 后的首笔成交价）；精确可成交输出用
-`simulate_swap`。`has_sufficient_liquidity` 要求 `pair_listed && price != 0 &&
-expiry != 0 && bal_base > 0 && bal_quote > 0`（不把过期快照等同于没流动性）。
+`simulate_swap`。`has_sufficient_liquidity` 要求 `quote_is_fresh() && price != 0
+&& bal_base > 0 && bal_quote > 0`（没有 fresh Titan 快照同样返回 false）。
 
 `is_active_at(ts)` = `expiry > ts` 是链上原始语义；**报价 gate 是
 `quote_is_fresh()`**：`quote_block == processed_head+1` 且

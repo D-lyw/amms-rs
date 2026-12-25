@@ -236,7 +236,9 @@ B_adj = B + add
   `(1e18 - skew)/1e18` 调低 base 的价格；base 不足时用
   `p * 1e18/(1e18 - skew)` 调高。两侧互为倒数形式，**不能合并**。
 - `add`：同方向 amount 越大、`min(bal_base + Y, cap)` 越小，冲击越大。
-  `cap` 把"库存总量"上限固定住；超过后冲击随 amount 线性增长（不再被库存稀释）。
+  `cap` 把"冲击分母"固定住；超过后冲击随 amount 线性增长（不再被库存稀释）。
+  **`cap` 不是最大可成交数量，也不是库存/输出上限**：它只出现在 `denom` 的
+  `min(...)` 中，公式里没有 `amount <= cap` 之类的检查。
 - `B` 是随每次 `updatePrice` 打包进来的基础费（1e18 定点）；不是独立存储。
   实测：USDC/WETH 0.4 bps（4e13），WETH/USDT 0.6 bps（6e13），WBTC 两对
   1 bp（1e14）。
@@ -255,6 +257,15 @@ B_adj = B + add
 ```text
 若 !(price_min < p_final && p_final < price_max) → revert（空 revert data）
 ```
+
+**cap 也不是"容量上限"**：USDC/WETH 的 cap 是 50 WETH，但 block 26,693,489
+的实测最大非零成交是 187,231.702116 USDC → 124.169264400170725317 WETH
+（超过 50 WETH 仍成交）。真正的硬边界是下面这些：
+- `out > vault tokenOut 余额`：`Vault.quote`/`GoliathAMM.quote` 返回 0，
+  但 `GoliathAMM.swap` **revert `"insufficient output"`**（无 partial fill）；
+- `p_final` 越严格护栏：revert；
+- `B_adj >= 1e18`（大额导致 `1e18-B_adj` 下溢）：arithmetic panic。
+`cap` 只是在第一个边界之前决定规模冲击曲线的斜率何时固定。
 
 实测（state override 后 `eth_call`）：USDC/WETH 在 amount=1e8 USDC 时，
 `p_final == 5e8`  revert；`p_final == 5e8 + 1` 成功；`p_final == 5e9` revert；
@@ -275,20 +286,33 @@ amount=1e6 USDC` 时，地道的 `p_final` 是 `100000000000000000001`（floor �
 `(abs+1)/2` 只影响奇数差异；但会决定是否越过 price guard，不能省略。
 `internal.md` §4 有 stack 证据。
 
-### 5.5 短路/失败语义与顺序
+### 5.5 短路/失败语义与顺序（**quote view 与 swap 执行要分开**）
 
-链上/本地应对齐的判定顺序：
+`Vault.quote` / `GoliathAMM.quote` 是 view，本地 `quote_exact_in` 对齐它：
 
 1. `amount == 0` → 0；
 2. `price == 0` → 0；
 3. 计算 `p_final`；若 `p_final` 越护栏 → revert（本地 `Err`）；
-4. 计算 `out`；若 `out > bal_out` → 0（不是部分成交、不 revert）；
+4. 计算 `out`；若 `out > bal_out` → 0（**view**；不是部分成交）；
 5. `out == 0` → 0。
 
+`GoliathAMM.swap` 是执行路径。fork 实测（block 26,693,489，fund router）：
+`out == 0` 时 **`Vault.swap` 直接 revert `"insufficient output"`**，不会返回
+`Ok(0)`、也不会 partial fill。这个问题在三种情况下都发生：
+`amount == 0`、金额极小但 out 取整为 0、`out > vault tokenOut 余额`（超过实际
+库存容量）。`p_final`/overflow 也是 revert。
+
+所以本库：
+- `quote_exact_in` 保持 view 语义：`Ok(0)`；
+- `simulate_swap` 模型的是**可执行 swap**：`quote_exact_in` 得 0 时返回
+  `Err("goliath: insufficient output (swap reverts; quote=0)")`；正输出则返回
+  同一整数。`simulate_swap_mut` 同样拒绝零输出。
+
 `B_adj >= 1e18`（大额导致 `1e18 - B_adj` 下溢）链上是 arithmetic panic；
-本库用 checked 运算返回 `Err`。价格护栏越界也是 `Err`。`out > balance`
-则是正常 `Ok(0)`。`amount == 0` 在 router 上仍会先过 `vault.isActive()` 的
-require（见 §2）；本地纯数学入口不做这道 require。
+本库用 checked 运算返回 `Err`。`amount == 0` 在 router 上仍会先过
+`vault.isActive()` 的 require（见 §2）；本地纯数学入口不做这道 require。
+`GoliathAMM.swap` 另有 `amountOut >= minAmountOut` 的 `"output too little"`
+检查（在 vault 执行之后），模拟器以 `minAmountOut=0` 的可执行语义为准。
 
 ### 5.6 数值示例（block 26,693,492）
 
@@ -324,7 +348,7 @@ amount=1e8 WBTC -> 0  （out > vault USDC 库存）
 
 固定状态下，`add` 随 `amount` 线性增长，`B_adj=B+add` 又进入 `p_final` 的分母/乘子，
 所以 `out(amount)` 是开口向下的二次型（不是仿射函数）：在到达某个峰值前递增，之后
-递减；再加上 `out > bal_out → 0` 的截断与 `p_final` 护栏 revert，`out(amount)` 在
+递减；再加上 `out > bal_out` 的 view-0 / swap-revert 与 `p_final` 护栏 revert，`out(amount)` 在
 全定义域**不是单调**的。直接对 `amount` 做朴素二分，可能跳过可达区间或选到价格
 冲击过大的一侧，不能保证"最小输入"。链上 `quote/swap` 本来也只有 exact-in；本模块
 因此不实现 `simulate_swap_exact_out`（沿用 trait 的 `UnsupportedSwapExactOut`），

@@ -51,7 +51,7 @@ ETHEREUM_PROVIDER=<mainnet-rpc> GOLIATH_LIVE_VERIFY_SECS=300 \
 
 当前结果（2026-12-25）：
 
-- `cargo test --lib goliath_prop`：**25/25** 通过
+- `cargo test --lib goliath_prop`：**26/26** 通过
   （slot0 编解码、虚拟地址、USDC/WETH 与 WBTC 两份链上样本、ceil-diff、
   严格价格护栏边界、溢出、ledger anchor/record/rebase、Swapped 方向、
   `simulate_swap_mut` 库存反馈、`calculate_price`）。
@@ -63,9 +63,14 @@ ETHEREUM_PROVIDER=<mainnet-rpc> GOLIATH_LIVE_VERIFY_SECS=300 \
   **8/8** 个真实 `GoliathAMM.swap(...)`（4 pair × 双向）返回值 == fork 上
   `GoliathAMM.quote` == 本地 `simulate_swap`，逐 wei 一致；金额/预期样本见
   `tests/goliath_prop/fork_swap.rs`。
-- 300s Titan v2 WS live drift：**0 mismatch**；`snapshots=74
-  goliath_snapshots=72 quotes_applied=288 samples=32 quotes_checked=192
-  pair_dirs=8`（全部 4 对 × 双向覆盖），`swapped_logs_applied=1`。
+- 大额容量边界（fork 实测）：USDC/WETH 最大非零输入 187,231,702,116 raw →
+  124.169264400170725317 WETH；下一 wei 的 view quote=0、swap
+  revert `"insufficient output"`。`cap` 不是最大可成交数量（这个成功样本
+  out=124 WETH > cap 50 WETH），只是规模冲击分母 clamp。本地
+  `simulate_swap` 对 out==0 返回 `Err`，`quote_exact_in` 保持 view `Ok(0)`。
+- 300s Titan v2 WS live drift：**0 mismatch**；`snapshots=50
+  goliath_snapshots=50 quotes_applied=200 samples=28 quotes_checked=168
+  pair_dirs=8`（全部 4 对 × 双向覆盖），`swapped_logs_applied=2`。
 - live（`--ignored`，archive RPC）：**1/1** 通过；在 block 26,693,492 用
   `init_batch` 补齐 4 个池，校验 USDC/WETH `vault/engine/decimals/price/fee/
   expiry/balances` 以及 `1e6 USDC→WETH` / `1e18 WETH→USDC` 两份真实 quote。

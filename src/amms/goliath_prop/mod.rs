@@ -623,7 +623,17 @@ impl AutomatedMarketMaker for GoliathPropPool {
         if !self.quote_is_fresh() {
             return Err(AMMError::Msg("goliath: stale quote".to_string()));
         }
-        self.quote_exact_in(token_in, token_out, amount_in)
+        let out = self.quote_exact_in(token_in, token_out, amount_in)?;
+        // 链上 `GoliathAMM.swap` 在 amountOut==0 时 revert `"insufficient output"`
+        // （包括 out>vault balance 的“容量上限”、amount=0、极小金额取整为 0）。
+        // `Vault.quote`/`GoliathAMM.quote` 是 view，返回 0 —— 这里 `simulate_swap`
+        // 建模的是可执行 swap，所以零输出必须 Err，不能 Ok(0) 伪造成可成交。
+        if out.is_zero() {
+            return Err(AMMError::Msg(
+                "goliath: insufficient output (swap reverts; quote=0)".to_string(),
+            ));
+        }
+        Ok(out)
     }
 
     fn simulate_swap_mut(
@@ -798,6 +808,41 @@ mod tests {
                 .unwrap(),
             U256::from(199_999_999_600_000_000u128)
         );
+    }
+
+    #[test]
+    fn zero_output_quote_is_not_an_executable_swap() {
+        let p = snapshot_pool();
+        // 大额：公式 out > vault WETH 库存；Vault.quote 返回 0，但链上 swap
+        // 会 revert "insufficient output"（无 partial fill）。
+        assert_eq!(
+            p.quote_exact_in(
+                GOLIATH_USDC,
+                GOLIATH_WETH,
+                U256::from(100_000_000_000_000u128)
+            )
+            .unwrap(),
+            U256::ZERO
+        );
+        assert!(p
+            .simulate_swap(
+                GOLIATH_USDC,
+                GOLIATH_WETH,
+                U256::from(100_000_000_000_000u128)
+            )
+            .is_err());
+        // amount=0 与极小取整为 0 在链上 swap 同样 revert。
+        assert_eq!(
+            p.quote_exact_in(GOLIATH_USDC, GOLIATH_WETH, U256::ZERO)
+                .unwrap(),
+            U256::ZERO
+        );
+        assert!(p
+            .simulate_swap(GOLIATH_USDC, GOLIATH_WETH, U256::ZERO)
+            .is_err());
+        assert!(p
+            .simulate_swap(GOLIATH_WETH, GOLIATH_USDC, U256::from(1u128))
+            .is_err());
     }
 
     #[test]
