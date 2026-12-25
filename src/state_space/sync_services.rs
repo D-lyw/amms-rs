@@ -1618,3 +1618,113 @@ pub async fn start_elfomo_prop_sync_task<N, P>(
         };
     }
 }
+
+/// GoliathAMM propAMM 零事件价格轮询。
+///
+/// Goliath 的 `updatePrice` 没有事件，slot0 只在本块有效；`addPair` /
+/// `setPriceEngine` 也没有事件。本任务以固定间隔重读：
+///
+/// 1. 读锁只取定位元数据（`pool.clone()`；不在这里做 RPC，也不把克隆写回）；
+/// 2. **无锁**读 `getVault → vault.slot1 → engine.slot0 → balanceOf×2`（全部
+///    钉死在同一个 `BlockId::Number(head)`）；
+/// 3. 短写锁内对 **current existing** 调 `apply_snapshot`：
+///    - price/fee/expiry 按 `last_price_block` 字段水位写回；
+///    - balances 走 `GoliathVaultLedger::rebase`（保留 > snap.block 的事件条目）；
+///    - `getVault==0` 时只标 `pair_listed=false`，不删除 state 项。
+///
+/// 默认 3s（`DEFAULT_GOLIATH_SYNC_INTERVAL`）；一次快照失败不会标记 unlisted
+/// （只有明确的 `getVault==0` 才会），下轮继续重试。
+pub async fn start_goliath_prop_sync_task<N, P>(
+    state: Arc<RwLock<StateSpace>>,
+    provider: P,
+    interval: Duration,
+) where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    use crate::amms::goliath_prop::GoliathPropPool;
+
+    let mut next_sleep = startup_delay_with_jitter(interval, "goliath_prop");
+    loop {
+        sleep(next_sleep).await;
+        next_sleep = interval;
+
+        let pools: Vec<GoliathPropPool> = {
+            let read_guard = state.read().await;
+            read_guard
+                .state
+                .values()
+                .filter_map(|amm| match amm.as_ref() {
+                    AMM::GoliathPropPool(pool) => Some(pool.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        if pools.is_empty() {
+            continue;
+        }
+
+        // 本轮的链上锚点：读一个头，然后所有池都用这个块号做 eth_call/读槽。
+        let block = match provider.get_block_number().await {
+            Ok(block) => block,
+            Err(e) => {
+                warn!(error = ?e, "Goliath propAMM refresh: get_block_number failed");
+                continue;
+            }
+        };
+        let block_id = BlockId::from(block);
+
+        // 各池读取互不依赖，并发执行（4 池 × 5 次调用 -> 约单池墙钟）。
+        let provider_ref = &provider;
+        let results = futures::future::join_all(pools.iter().map(|pool| async move {
+            let result = crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
+                pool,
+                block_id,
+                provider_ref,
+            )
+            .await;
+            (pool.address(), result)
+        }))
+        .await;
+        let mut refreshed: Vec<(Address, Option<crate::amms::goliath_prop::GoliathSnapshot>)> =
+            Vec::with_capacity(results.len());
+        for (address, result) in results {
+            match result {
+                Ok(snapshot) => refreshed.push((address, snapshot)),
+                Err(e) => {
+                    warn!(
+                        address = ?address,
+                        error = ?e,
+                        "Goliath propAMM refresh failed (will retry next tick)"
+                    );
+                }
+            }
+        }
+        if refreshed.is_empty() {
+            continue;
+        }
+
+        // 短写锁：只把新快照 merge 到 current existing（不整只覆盖）。
+        let mut write_guard = state.write().await;
+        for (address, snapshot) in refreshed {
+            let Some(existing_amm) = write_guard.get_mut_cow(&address) else {
+                continue;
+            };
+            let AMM::GoliathPropPool(existing) = existing_amm else {
+                continue;
+            };
+            match snapshot {
+                Some(snapshot) => {
+                    if let Err(e) = existing.apply_snapshot(&snapshot) {
+                        warn!(address = ?address, error = ?e, "Goliath snapshot rejected");
+                    }
+                }
+                None => {
+                    // 明确的 getVault==0：pair 被 owner 删除。
+                    existing.mark_unlisted();
+                    existing.set_last_synced_block(block);
+                }
+            }
+        }
+    }
+}

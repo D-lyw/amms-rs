@@ -113,6 +113,7 @@ where
                     AMM::CaliberPropPool(_) => 1, // Caliber propAMM uses Ladder pricing, similar to CPMM
                     AMM::BinaryFiPropPool(_) => 1, // BinaryFi propAMM uses linear pricing, similar to CPMM
                     AMM::FermiPropPool(_) => 1, // Fermi propAMM uses lane pricing, similar to CPMM
+                    AMM::GoliathPropPool(_) => 1, // Goliath propAMM uses inventory-skewed integer pricing
                     AMM::StelaxisPropPool(_) => 1, // Stelaxis propAMM uses a piecewise-linear 5-level book
                     AMM::TempestPropPool(_) => 1, // Tempest propAMM uses a cumulative spread ladder
                     AMM::KipseliPropPool(_) => 1, // Kipseli propAMM uses an integrated tier discount + inventory skew

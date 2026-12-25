@@ -1,0 +1,235 @@
+# GoliathAMM 逆向 / 对拍记录（内部）
+
+> 面向维护者。只记录**可复现的链上事实**、推导过程与已确认/未确认边界；
+> 面向使用者的机制摘要见 [`protocol.md`](protocol.md)。
+
+## 1. 调研方法与来源
+
+- 链：Ethereum 主网（chainId 1）。
+- 起始调研快照：block **26,693,492**（timestamp `1798033775`，hash
+  `0xd4cda57196fe2e04f4621d572219ff722b8323642835bfc140fad1e5e5593860`）；
+  早期报告的个别样本使用 block **26,693,489**（timestamp `1798033739`）。
+- 复核 head：block **26,705,743**（2026-12-25）；与锚点的 codehash 一致。
+- 来源：
+  1. `GoliathAMM` 地址在 Sourcify 有 verified source（`Main_PropAmmV2.sol`），
+     直接读接口/事件/校验顺序；
+  2. Vault / PriceEngine / Updater 没有 verified source（Sourcify `match:null`）；
+     用 `eth_getCode` + `cast disassemble` + `debug_traceCall` 的 structLogs
+     与 `eth_call` state override 做行为标定；
+  3. 本地 Python 整数模型逐 wei 对比链上 `quote`；必要时用 state override
+     只改 slot0（活跃块 / 价格边界）以覆盖 out-of-sample 状态。
+
+### 1.1 GoliathAMM 已验证源码要点（非猜测）
+
+`contracts/propamm/Main_PropAmmV2.sol`：
+
+- `quote` 先 `require(vault!=0,"invalid pair")`，再 `require(vault.isActive(),
+  "inactive pair")`，随后 `vault.quote(tokenIn,tokenOut,msg.sender,amountIn)`；
+- `swap` 先 `block.timestamp <= deadline`、vault 存在/active、recipient==0
+  时取 msg.sender，再 `IERC20(tokenIn).safeTransfer(vault, amountIn)`（从
+  GoliathAMM 自身余额）、记 `balanceBefore`、调 `vault.swap(...)`、用
+  `balanceAfter-balanceBefore` 得 `amountOut`、`require(amountOut>=
+  minAmountOut)`、发 `Swapped`；
+- `addPair` 为 owner-only、`tokenA!=tokenB`、排序后写 `getVault`；vault==0
+  删除时把 `pairs[last]` 搬到删除位置再 pop；否则若旧 vault==0 才 push；
+- `isActive(tokenIn,tokenOut)` 排序取 vault，vault==0 返回 false，否则
+  `vault.isActive()`；
+- `OWNER` 初值 `0x48165E588eC68E724315D3E0Fe7b0f3b9B6c7a6d`；`setPendingOwner`
+  / `acceptOwnership` 两段转移；
+- event 只有 `Swapped`（定义在已验证的 `IPropAMM.sol`）；没有 addPair/update 事件。
+
+Sourcify 查询（可复现）：
+
+```bash
+curl -s 'https://sourcify.dev/server/v2/contract/1/0x4367985A63063fc970b009c6E599e9225181f551?fields=compilation,sources'
+```
+
+## 2. 地址与版本指纹
+
+分析块与 head 的 `keccak256(runtime)` 完全一致：
+
+- router `0xe3dfb475…5b3b7c`（len 8562）
+- Updater `0x0c9a87f7…a831d2`（len 936）
+- 4 vault 均为 len 4579；4 engine：WETH 系 len 4622 / 4582，WBTC 系 4630 / 4630。
+
+完整表见 [`protocol.md`](protocol.md) §1.1。复核命令：
+
+```bash
+cast code 0x4367... --rpc-url "$ETHEREUM_PROVIDER" | cast keccak
+```
+
+**WBTC/USDT 地址勘误**：早期调研把 engine 写成
+`0x1ed30d91ba249d922146ef725f723480c480dd940`（多一位）。链上
+`0x17167ac4…4285` 的 slot1 解码为
+`0x1ed30d91ba249d922146ef725f723480c480dd94`；后者 len=4630，
+codehash=`0x115a1add1fbd34376487f95435b3cb697b20b19ebd97e066b1a80a62da9b3727`。
+
+## 3. 状态与 slot0 实测
+
+`PriceEngine.isActive()` 直接读 `expiry > block.timestamp`：
+
+- expiry == ts → 0；expiry == ts+1 → 1；expiry == ts-1 → 0
+  （对 slot0 用 state override 实测）。
+- 在 block 26,693,492 用 `eth_call` 读 4 个 engine slot0：
+  - USDC/WETH：`0x…6b2bd1700000246139ca800000000000000000000000000000059be8c6e`
+    → price `1505660014`，fee `40000000000000`，expiry `1798033776`（active，
+    因为 ts=1798033775）；
+  - WETH/USDT：`…6b2bd14c00003691d6afc00000000000000000000000000059e18cc1`
+    → price `1507953857`，fee `60000000000000`，expiry `1798033740`（inactive）；
+  - WBTC/USDC：`…6b2bd14c00005af3107a4000000000000000001966346f2e523d5ea5`
+    → price `468533235378135326373`，fee `1e14`，expiry `1798033740`
+    （在 block 26,693,489 为 active，因为 ts=1798033739）；
+  - WBTC/USDT：price `468980723462676652348`，fee `8e13`，expiry `1798033740`。
+- vault 余额（block 26,693,492，直接 `balanceOf(vault)`）：
+  - USDC/WETH：USDC `49678994248`，WETH `116351530810056347640`
+  - WBTC/USDC：USDC `16414895026`，WBTC `38283975`
+  - WBTC/USDT：USDT `18995914949`，WBTC `36596754`
+  - WETH/USDT：USDT `28450677985`，WETH `46386104430967290539`
+
+### 3.1 slot0 打包 / 解包
+
+```text
+price = word & ((1<<128)-1)
+fee   = (word >> 128) & ((1<<64)-1)
+expiry= (word >> 192) & ((1<<64)-1)
+```
+
+实测与 `updatePrice` tx 的 packed 入参、`isActive` 边界一致（见报告样本 tx
+`0xf962a8cb…`），也可由 state override 逐字段改写后在 quote 结果中看到对应
+变化。
+
+### 3.2 Vault/PriceEngine ABI
+
+从 selector / verified 接口对齐（Vault/PE ABI 无源码验证，但 selector 与
+`openchain/4byte`、反汇编入口一致）：
+
+| 目标 | selector | 签名/用途 |
+|---|---|---|
+| Vault | `0x22f3e2d4` | `isActive() → bool`，转发 PE |
+| Vault | `0x08bb9367` | `quote(address tokenIn,address tokenOut,address sender,uint256 amountIn)` |
+| Vault | `0x7c6c84af` | `swap(address,address,address,uint256,uint256,address)`，仅 router |
+| PE | `0x22f3e2d4` | `isActive()` |
+| PE | `0x8d6cc56d` | `updatePrice(uint256)`，Updater 或 owner |
+| PE | `0xe61cfa2f` | owner-only mapping setter，值 < 1e17，未进 quote 路径 |
+| PE | `0xac8b0bb9` | 报价主体 6 参，quote=(0,1,0)、swap=(1,1,1)；未探明 flag 语义 |
+
+Vault slot0=owner、slot1=priceEngine；Vault 自身没有余额 storage。
+
+## 4. 精确公式与“ceil diff”修正
+
+初始调研的公式与 120 组随机对拍都使用
+
+```text
+diff = abs(bal_base - Y) // 2
+```
+
+该式只在 `abs(...)` 为偶数时正确。用 `debug_traceCall`（无 custom tracer，
+默认 structLogs）在 WBTC/USDC 的 state override 状态下跟踪，发现：
+
+- state：`bal_base=38283975`（WBTC），`bal_quote=16414895026`（USDC），
+  `p=99977560639070120653`，`B=1e14`，`cap=1e8`，`amount=1e6` USDC；
+  `Y=164185792`，`diff_floor=62950908`，`diff_ceil=62950909`。
+- `diff_floor` 得 `skew=124366040903114`，`p_adj=99989995999002434795`，
+  `p_final=99999999999802415028`，按公式 `out=10000`；
+- 链上真实结果 `out=9999`。
+- structLogs 在 PE 的 guard 前显示 `p_final=0x56c1719fc11426660 =
+  100022443019520337504`（另一个 state，p=1e20、odd diff），对应
+  `diff_ceil` 的预测；按 `diff_floor` 的预测是
+  `100022443019322672278`，不一致。
+- 在 `p=99977560639070120653` 的 guard 处，栈上的比较值是
+  `0x56bc75e2d63100001 = 1e20+1`；`diff_ceil` 算出的
+  `p_adj=99989995999200000001`、`p_final=100000000000000000001`，逐位相符。
+  这说明 guard 比较的对象是 `p_final`，也说明 skew 使用的是 ceil。
+
+**结论**：`diff = (abs(bal_base - Y) + 1) / 2`，其余顺序不变。偶数差时两种
+写法完全一致，所以初始 USDC/WETH 样本 `block 26,693,492` 仍对拍。
+
+复现要点：用 `eth_call` 的第三参 stateDiff 覆盖 engine slot0；`debug_traceCall`
+的 options 传 `{stateOverrides: ...}`，不要 custom tracer（部分 RPC 禁用）。
+在 structLogs 里搜索 `PUSH9 0x056bc75e2d63100000` / `0x878678326eac900000`
+（1e20 / 2.5e21）附近的 `GT/LT`，其栈顶就是 `p_final` 与被比较常量。
+
+## 5. 价格护栏语义（与初始报告的差异）
+
+初始报告把 `[5e8,5e9]` / `[1e20,2.5e21]` 描述成“price 超出即 revert”。精确
+实测是：
+
+1. 护栏常量确实在 engine 字节码里（WETH engine 中 `PUSH4 0x1dcd6500`、
+   `PUSH5 0x012a05f200`；WBTC engine 中 `PUSH9 0x056bc75e2d63100000`、
+   `0x878678326eac900000`）。
+2. 被比较的是**最终有效价 `p_final`**（经过 skew/规模冲击/费用），不是
+   slot0 的 `p`。比对边界时用 `p` 扫，会看到阈值随 amount、余额变化。
+3. 比较是**严格区间** `price_min < p_final < price_max`：
+   - USDC/WETH amount=1e8，`p=499987077` → `p_final=5e8` → quote revert（空）；
+     `p=499987078` → `p_final=5e8+1` → 成功。
+   - 上界 `p_final=5e9` revert；`5e9-1` 成功。
+   - WBTC/USDC：`p_final=1e20` revert，`1e20+1` 成功；`2.5e21` revert，
+     `2.5e21-1` 成功。
+4. 护栏越界发生在 `out > balance` 判断之前：WETH amount=1.5e14 时
+   `p_final≈7.4e9`（越界）→ 空 revert；amount=1e14 `p_final≈3.2e9` 在区间
+   但 `out>bal` → 返回 0。B_adj>=1e18 的更大额则是 Solidity arithmetic
+   panic（数据 `0x4e487b71…11`），不是护栏。
+5. 对照：`eth_call` state override 把 `p=1e9` 设到 USDC/WETH 时仍可 quote；
+   只有 `p_final` 越界才 revert。
+
+这些差异必须在本地模型里体现；否则大额/边界报价要么误报为 0 要么漏掉 revert。
+
+## 6. 其它边界实测
+
+| 条件 | 链上（vault.quote / router.quote） | 本地 |
+|---|---|---|
+| inactive (`expiry<=ts`) | vault.quote 返回 0；router.quote revert `"inactive pair"` | 默认最后快照数学；`is_active_at` 供严格 gate；pair_listed=false → Err |
+| `price==0` | vault.quote 0（即便 expiry 仍 >ts） | `Ok(0)` |
+| `amount==0` | vault.quote 0 | `Ok(0)` |
+| `out > bal_out` | vault.quote 0（无 partial fill） | `Ok(0)` |
+| `p_final` 越护栏 | revert 空 data | `Err` |
+| `B_adj >= 1e18` / 下溢 | panic `0x4e487b71…11` | checked → `Err` |
+| `p` 远低于 guard | 有时先 arithmetic panic（如 p=1） | checked → `Err` |
+| priceEngine 替换 | owner `setPriceEngine`（无事件） | slot1 周期读取 + init 刷新 |
+| pair 删除 | `addPair(...,vault=0)` 后 `getVault=0`、vault 不再 active | 周期 `getVault` 标 `pair_listed=false` |
+
+注：`Vault.quote` 的 inactive 早退是普通 return 0；router 的 require 是额外
+一层。本地 `simulate_swap` 以最后快照为准（protocol §8），不把 `expiry` 当硬门。
+
+### 6.1 逐位样本
+
+`block 26,693,492`（state override 不必要，USDC/WETH active）：
+
+| 输入 | 链上 quote | 本地模型 |
+|---|---:|---:|
+| `1e6` USDC → WETH | `664208136118064` | 同 |
+| `1e18` WETH → USDC | `1505419675` | 同 |
+
+`block 26,693,489` 的 WBTC/USDC（当时 active）：
+
+| 输入 | 链上 quote | 本地模型 |
+|---|---:|---:|
+| `1e6` USDC → WBTC | `2134` | 同 |
+| `1e8` WBTC → USDC | `0` | 同（out > USDC 库存） |
+
+另外在 `block 26,693,492` 对 WBTC/USDC 用 state override 把 expiry 设为
+`ts+1`（原值已过期）并对多个 amount 对拍：`1e6`→`2134`，
+`1e8`→`213412`，`1e12`→`0`；反向 `1e6` WBTC→USDC→`468479673`，`1e8`→`0`。
+更多随机/边界组合由 `src/amms/goliath_prop` 单测固化。
+
+2026-12-25 复测（同一 Python 整数模型，state override 仅改 expiry=ts+1 让
+WETH/USDT、WBTC/USDC、WBTC/USDT 的过期 slot0 可报价）：4 个 pair × 两个方向
+× amount `{1e6, 1e8, 1e12}` = **24/24** 与链上 `quote` 一致（包括 0 与
+revert 边界）。其中 WETH/USDT `1e6 quote→base` 得 `663166408488136`、
+`1e12→1507`；WBTC/USDT `1e6→2132`、反向 `1e6→468945525`。这覆盖了
+`cap=None`（WETH/USDT）与两个 WBTC pair 的 cap=1e8 路径。
+
+## 7. 尚未确认 / 不应写死的点
+
+- PriceEngine 的 `0xe61cfa2f(address,uint256)` mapping（owner-only，值
+  `<1e17`）用途；不在 quote 路径（quote 代码只读 slot0、balances、常量）。
+- `0xac8b0bb9` 的 `flags` 其它组合；已知只有 `(0,1,0)` quote、`(1,1,1)`
+  swap，后者对 balance 的修正已由 pre-swap balance 规避。
+- `0x276bf434613bd8cb5c8b3282ec6445c9370e33fa` 出现在引擎代码中的角色；
+  当前是 EOA/无代码，未用于定价。
+- `cap`/护栏常量以外的每个 engine 编译期值；目前四个 engine 的 cap/guard
+  已由字节码常量和实测边界确认（见 protocol §5.3）。
+- `priceEngine` owner/Updater 的更新频率；这决定最后快照的陈旧程度，
+  不是本地公式的一部分。
+- 本轮没有在主网 fork 上发真实 `swap` 交易（只读 eth_call 对拍）；
+  `Swapped` 事件形状由已验证源码 + 合成日志路由测试覆盖。

@@ -245,6 +245,12 @@ const DEFAULT_CALIBER_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// （价格种子）+ Router `ElfomoTrade`（金库增量），本任务只作低频纠错兜底：
 /// 45s 兼顾 RPC 限流与漂移窗口上界；显式 `with_elfomo_sync_interval` 优先。
 const DEFAULT_ELFOMO_RECONCILE_INTERVAL: Duration = Duration::from_secs(45);
+/// GoliathAMM 零事件 slot0 轮询默认间隔。
+///
+/// `updatePrice` 不发事件、快照只在本块有效；本模块以"最后 slot0"作指示
+/// 报价，3s 一次即可在 ~1 个多区块内跟随做市商刷新。显式
+/// `with_goliath_sync_interval` 优先。4 个池 × 5 次读/3s 约 6-7 RPC/s。
+const DEFAULT_GOLIATH_SYNC_INTERVAL: Duration = Duration::from_secs(3);
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2014,6 +2020,12 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.adjuster);
                     }
                 }
+                AMM::GoliathPropPool(p) => {
+                    // Swapped 由 GoliathAMM router emit；StateSpace key 是虚拟子池地址。
+                    if has_events {
+                        topic_addresses.insert(p.goliath_address);
+                    }
+                }
                 _ => {
                     if has_events {
                         topic_addresses.insert(amm.address());
@@ -2275,6 +2287,8 @@ pub struct StateSpaceBuilder<N, P> {
     /// Dedicated interval for ElfomoFi propAMM orderbook re-anchor
     /// (L1 updatePrices 事件断流时的最后兜底)。
     pub elfomo_sync_interval: Option<Duration>,
+    /// GoliathAMM 零事件 slot0/余额周期轮询间隔（默认 3s）。
+    pub goliath_sync_interval: Option<Duration>,
     pub pending_sync_worker_interval: Duration,
     pub drift_probe_interval: Duration,
     pub maintenance_interval: Option<Duration>,
@@ -2313,6 +2327,7 @@ where
             caliber_reconcile_interval: None,
             binaryfi_sync_interval: None,
             elfomo_sync_interval: None,
+            goliath_sync_interval: None,
             pending_sync_worker_interval: DEFAULT_PENDING_SYNC_WORKER_INTERVAL,
             drift_probe_interval: DEFAULT_DRIFT_PROBE_INTERVAL,
             maintenance_interval: None,
@@ -2465,6 +2480,17 @@ where
     pub fn with_elfomo_sync_interval(self, interval: Duration) -> StateSpaceBuilder<N, P> {
         StateSpaceBuilder {
             elfomo_sync_interval: Some(interval),
+            ..self
+        }
+    }
+
+    /// 设置 GoliathAMM propAMM 的零事件 slot0/余额轮询间隔（默认 3s）。
+    ///
+    /// 该任务只重读 chain state 并对 current existing 做字段水位/ledger merge；
+    /// RPC 不在 state 写锁内。`updatePrice` 没有事件，不能只依赖维护周期。
+    pub fn with_goliath_sync_interval(self, interval: Duration) -> StateSpaceBuilder<N, P> {
+        StateSpaceBuilder {
+            goliath_sync_interval: Some(interval),
             ..self
         }
     }
@@ -2916,6 +2942,27 @@ where
             );
         }
 
+        // GoliathAMM: `updatePrice` has no event; poll slot0/vault slot1/balances.
+        // Only auto-start (with the 3s default) when Goliath pools are loaded;
+        // an explicit `with_goliath_sync_interval` always starts the task.
+        let has_goliath_prop = {
+            let guard = state_space.read().await;
+            guard
+                .state
+                .values()
+                .any(|amm| matches!(amm.as_ref(), AMM::GoliathPropPool(_)))
+        };
+        if has_goliath_prop || self.goliath_sync_interval.is_some() {
+            let interval = self
+                .goliath_sync_interval
+                .unwrap_or(DEFAULT_GOLIATH_SYNC_INTERVAL);
+            tokio::spawn(sync_services::start_goliath_prop_sync_task(
+                state_space.clone(),
+                self.provider.clone(),
+                interval,
+            ));
+        }
+
         // Curve pools: StableSwap runtime refresh plus CryptoSwap oracle/runtime refresh
         if let Some(interval) = self.curve_sync_interval.or(non_event_interval) {
             tokio::spawn(sync_services::start_curve_rate_sync_task(
@@ -3342,6 +3389,46 @@ impl StateSpace {
         Some(targets)
     }
 
+    /// Resolve GoliathAMM router `Swapped` events to the matching virtual pair
+    /// pool. Goliath 的每个 pair 有独立 vault，但 `Swapped` 全部由同一个
+    /// `GoliathAMM` router emit，必须按 topic 里的 tokenIn/tokenOut 找 pool；
+    /// 不能只靠 `state.contains_key(log.address)`（key 是虚拟地址）。
+    fn resolve_goliath_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::goliath_prop::GOLIATH_SWAPPED_EVENT;
+
+        let topic0 = topics.first()?;
+        if *topic0 != GOLIATH_SWAPPED_EVENT || topics.len() < 4 {
+            return None;
+        }
+        let has_router = self.state.iter().any(|(_, amm)| {
+            matches!(amm.as_ref(), AMM::GoliathPropPool(pool) if pool.goliath_address == log_address)
+        });
+        if !has_router {
+            return None;
+        }
+        let token_in = Address::from_word(topics[2]);
+        let token_out = Address::from_word(topics[3]);
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::GoliathPropPool(pool) if pool.goliath_address == log_address => {
+                    let matches_pair = (pool.token0 == token_in && pool.token1 == token_out)
+                        || (pool.token0 == token_out && pool.token1 == token_in);
+                    matches_pair.then_some(*pool_address)
+                }
+                _ => None,
+            })
+            .collect();
+        // router 命中但本 state 没有对应 pair：消费掉该 log，避免落入通用
+        // topics[1] 解析分支（topic[1] 是 sender，不是 pool id）。
+        Some(targets)
+    }
+
     /// Resolve MetaDEX03 Basic events emitted by non-pool contracts.
     ///
     /// - `SetCustomFee` is emitted by the fee module with the pool in topic1.
@@ -3658,6 +3745,10 @@ impl StateSpace {
             let mut target_addresses: Vec<Address> = Vec::new();
             if direct_hit {
                 target_addresses.push(address);
+            } else if let Some(goliath_targets) =
+                self.resolve_goliath_targets(address, log.topics())
+            {
+                target_addresses.extend(goliath_targets);
             } else if let Some(stelaxis_targets) =
                 self.resolve_stelaxis_targets(address, log.topics())
             {

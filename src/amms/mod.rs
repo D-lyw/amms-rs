@@ -36,6 +36,7 @@ pub mod fermi_prop;
 pub mod float;
 pub mod fluid_dex;
 pub mod fot;
+pub mod goliath_prop;
 pub mod liquidity_gate;
 pub mod metadex_basic;
 pub mod metadex_slipstream_v3;

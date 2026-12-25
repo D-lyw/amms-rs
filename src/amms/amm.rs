@@ -11,6 +11,7 @@ use crate::amms::ekubo::EkuboPool;
 use crate::amms::elfomo_prop::ElfomoFiPropPool;
 use crate::amms::fermi_prop::FermiPropPool;
 use crate::amms::fluid_dex::FluidDexPool;
+use crate::amms::goliath_prop::GoliathPropPool;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use crate::amms::kipseli_prop::KipseliPropPool;
@@ -348,6 +349,7 @@ amm!(
     BinaryFiPropPool,
     FermiPropPool,
     ElfomoFiPropPool,
+    GoliathPropPool,
     MetadexBasicPool,
     MetadexSlipstreamV3Pool,
     KipseliPropPool,
