@@ -181,9 +181,9 @@ diff = abs(bal_base - Y) // 2
 | inactive (`expiry<=ts`) | vault.quote 返回 0；router.quote revert `"inactive pair"` | 无 Titan 快照 / 过期 → `quote_is_fresh` 拒绝（`Err`）；`is_active_at` 是原始判定 |
 | Titan 目标块 | `stateOverride` 给 N+1 的 slot0；`expiry > block_time(slot)` 时该块 active | `quote_block == processed_head+1` + `expiry > block_time(slot)`；否则 stale |
 | 无 Titan 快照 | 链上 latest slot0 已是过去块；是过期值 | `quote_slot=None` → `simulate_swap` `Err`（不用链上旧价充数） |
-| `price==0` | vault.quote 0（即便 expiry 仍 >ts） | `Ok(0)` |
-| `amount==0` | vault.quote 0 | `Ok(0)` |
-| `out > bal_out` | vault.quote 0（无 partial fill） | `Ok(0)` |
+| `price==0` | vault.quote 0（即便 expiry 仍 >ts） | `quote_exact_in Ok(0)`；`simulate_swap Err`（零输出） |
+| `amount==0` | vault.quote 0；swap revert `insufficient output` | `quote_exact_in Ok(0)`；`simulate_swap Err` |
+| `out > bal_out` | vault.quote 0（无 partial fill）；swap revert `insufficient output` | `quote_exact_in Ok(0)`；`simulate_swap Err` |
 | `p_final` 越护栏 | revert 空 data | `Err` |
 | `B_adj >= 1e18` / 下溢 | panic `0x4e487b71…11` | checked → `Err` |
 | `p` 远低于 guard | 有时先 arithmetic panic（如 p=1） | checked → `Err` |
@@ -279,14 +279,38 @@ revert 边界）。其中 WETH/USDT `1e6 quote→base` 得 `663166408488136`、
 - 每轮对已上链的 Titan target block 用 **同一份 stateOverride** 调
   `GoliathAMM.quote`，与本地 `simulate_swap` 比较；同时按 `Swapped` 日志 +
   目标块 `balanceOf` 对 ledger 做 `rebase`，维护 vault 库存。
-- 最终：`snapshots=74`, `goliath_snapshots=72`, `quotes_applied=288`,
+- 最终（在 zero-output `simulate_swap=Err` 修正之后重跑）：
+  `snapshots=50`, `goliath_snapshots=50`, `quotes_applied=200`,
   `sequence_drops=0`, `stale_rejected=0`, `malformed_rejected=0`,
-  `swapped_logs_applied=1`, `samples=32`, `sample_skips=0`,
-  `quotes_checked=192`, `quote_mismatches=0`, `both_reverted=0`,
-  `pair_dirs=8`（4 对 × 双向全部覆盖）；耗时 309.63s。
+  `swapped_logs_applied=2`, `samples=28`, `sample_skips=0`,
+  `quotes_checked=168`, `quote_mismatches=0`, `both_reverted=0`,
+  `pair_dirs=8`（4 对 × 双向全部覆盖）；实际耗时 395.11s（请求 300s，
+  采样超出部分由最后几轮 RPC 采样延迟造成）。
 - 说明：采样允许同一 block 内多次 Titan 更新（同一 `blockNumber` 不同
   `pairSequences`）——初版按 blockNumber 去重导致 300s 只有 4 个 sample，
-  已去掉该限制并重跑，最终为上面的 32 个 sample / 192 quote check。
+  已去掉该限制并重跑；现在每轮同时校验 view `quote_exact_in` 与链上 `quote`、
+  正输出时 `simulate_swap` 等于链上 `quote`，view=0 时 `simulate_swap` 必须 Err。
+
+### 6.5 大额 swap / 容量边界实测（2026-12-25，fork block 26,693,489）
+
+- USDC/WETH 状态：`p=1506515010`, `B=4e13`, `cap=5e19`,
+  `bal_base(WETH)=124169264400410973472`, `bal_quote(USDC)=37913558726`。
+- 用 `eth_call swap`（router 补 tokenIn 余额）加 `quote` 二分：
+  - 最大非零输入 = **187,231,702,116** USDC raw（187,231.702116 USDC），
+    `quote`/`swap` 返回 `124169264400170725317` WETH（< vault WETH 余额
+    `124169264400410973472`）。
+  - 输入 +1 wei → `quote` 返回 0；`swap` revert
+    **`"insufficient output"`**；没有 partial fill。
+  - `amount=0`、极小金额取整为 `out=0` 时 `quote` 也返回 0，但 `swap` 同样
+    revert `"insufficient output"`（`eth_call` 实测）。
+  - 1e15 USDC raw 时 `quote`/`swap` 都是 arithmetic panic（`B_adj >= 1e18`）。
+- **`cap=5e19`（50 WETH）不是最大可成交量**：上面的成功样本输出 124.169 WETH
+  > cap；它只把冲击分母 `min(bal_base+Y, cap)` 截断，对大额没有 `amount<=cap`
+  或 `out<=cap` 的限制。
+- 因此本地：`quote_exact_in` 在 view 语义下 `out>balance → Ok(0)`；
+  `simulate_swap`（可执行 swap 语义）对 `out==0` 一律 `Err`
+  `"insufficient output (swap reverts; quote=0)"`。此前版本返回 Ok(0) 只对拍
+  quote、不对拍 swap，已在 2026-12-25 修正并加入 fork 边界测试。
 
 ## 7. 尚未确认 / 不应写死的点
 

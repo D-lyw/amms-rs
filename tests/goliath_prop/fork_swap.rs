@@ -239,6 +239,50 @@ async fn test_goliath_fork_real_swap_path() -> Result<()> {
         println!("goliath fork swap {token_in}->{token_out} amount={amount} out={from_swap}");
     }
     println!("goliath fork: {} real swap cases matched", cases.len());
+
+    // 超过实际库存容量的边界：USDC→WETH 的最大非零输入为 187,231,702,116
+    // raw（187,231.7 USDC），`out=124169264400170725317` 仍 <= vault WETH
+    // 余额 124169264400410973472；下一 wei 的 quote 为 0、swap revert
+    // "insufficient output"，没有 partial fill，也不是 Ok(0)。
+    let usdc_weth = pools
+        .iter()
+        .find(|p| p.token0 == GOLIATH_USDC && p.token1 == GOLIATH_WETH)
+        .expect("USDC/WETH missing");
+    let max_ok = U256::from(187_231_702_116u128);
+    let expected_max = U256::from(124_169_264_400_170_725_317u128);
+    assert_eq!(
+        usdc_weth.simulate_swap(GOLIATH_USDC, GOLIATH_WETH, max_ok)?,
+        expected_max
+    );
+    assert_eq!(
+        quote_on_fork(&provider, start, GOLIATH_USDC, GOLIATH_WETH, max_ok).await?,
+        expected_max
+    );
+    assert_eq!(
+        swap_on_fork(&provider, start, GOLIATH_USDC, GOLIATH_WETH, max_ok).await?,
+        expected_max
+    );
+
+    let too_big = U256::from(187_231_702_117u128);
+    assert_eq!(
+        quote_on_fork(&provider, start, GOLIATH_USDC, GOLIATH_WETH, too_big).await?,
+        U256::ZERO,
+        "quote above vault capacity must be view-zero"
+    );
+    assert!(
+        usdc_weth
+            .simulate_swap(GOLIATH_USDC, GOLIATH_WETH, too_big)
+            .is_err(),
+        "simulate_swap must mirror swap revert, not Ok(0)"
+    );
+    assert!(
+        swap_on_fork(&provider, start, GOLIATH_USDC, GOLIATH_WETH, too_big)
+            .await
+            .is_err(),
+        "swap above vault capacity must revert"
+    );
+    println!("goliath fork: capacity boundary matched (max nonzero / next revert)");
+
     assert_eq!(provider.get_block_number().await?, BLOCK);
     Ok(())
 }

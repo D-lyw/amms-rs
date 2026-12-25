@@ -229,7 +229,8 @@ async fn sample_live_quotes<P: Provider + Clone>(
         for (token_in, token_out) in [(base, quote), (quote, base)] {
             let dec_in = p.token_decimals(token_in);
             for amount in amount_samples(token_in, dec_in, per_combo) {
-                let local = p.simulate_swap(token_in, token_out, amount);
+                let local_view = p.quote_exact_in(token_in, token_out, amount);
+                let local_swap = p.simulate_swap(token_in, token_out, amount);
                 let chain = chain_quote(
                     provider,
                     token_in,
@@ -239,18 +240,26 @@ async fn sample_live_quotes<P: Provider + Clone>(
                     overrides.clone(),
                 )
                 .await;
-                match (local, chain) {
-                    (Ok(l), Ok(c)) => {
+                match (local_view, chain) {
+                    (Ok(lv), Ok(cv)) => {
                         stats.quotes_checked += 1;
                         *stats
                             .pair_direction_quotes
                             .entry((p.virtual_address, token_in == base))
                             .or_insert(0) += 1;
-                        if l != c {
+                        // view 对拍 quote；view=0 时 sim 必须 Err（swap revert，
+                        // 不是 Ok(0)）；view>0 时 sim 必须等于 view。
+                        let ok = lv == cv
+                            && if cv.is_zero() {
+                                local_swap.is_err()
+                            } else {
+                                matches!(local_swap, Ok(ls) if ls == cv)
+                            };
+                        if !ok {
                             stats.quote_mismatches += 1;
                             if stats.first_failures.len() < 10 {
                                 stats.first_failures.push(format!(
-                                    "pair={} in_is_base={} amt={} block={block} slot={slot} local={l} chain={c}",
+                                    "pair={} in_is_base={} amt={} block={block} slot={slot} view={lv} chain={cv} sim={local_swap:?}",
                                     p.virtual_address,
                                     token_in == base,
                                     amount
