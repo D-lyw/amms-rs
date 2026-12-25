@@ -144,6 +144,32 @@ stage1Out = floor(raw0 * (100000 - discount) / 100000)
 0.5/1/1.95/2/3/5/10/20/50/100/200/500 ETH 的 k 实测为
 `0/0/1/1/1/2/5/7/10/14/36/138`，与上式一致。跨 token/方向的随机量对拍也一致。
 
+### 4.3 同块累计输入 `used[tokenIn]`（quoteEngine 的隐藏状态）
+
+quoteEngine 在 `0x051c09ea` 还会读取一个按 **block.number + tokenIn** 定位的
+uint256，本文记为 `used[tokenIn]`。它等于本 block 内该 tokenIn 已成交的
+`amountIn` 之和（block 26705386 有一笔 WBTC→USDC amountIn=2,585,727，随后
+WBTC 的 quote 读到 used=2,585,727）。**每个 block 重新从 0 开始**；前一 block
+的 mapping 槽不会被当前 block 读取。不同 tokenIn 的 accumulator 独立（sell 与
+buy 分别看 base token / USDC），同一 tokenIn 的连续成交累加。
+
+设 `Stage0(x; tokenIn)` 是上面没有同块用量时的整个 stage1 函数（含方向对应的
+`k`、buy 的 spread、raw0 转换及**分别的整数 floor**），则实际报价为
+
+```text
+stage1(amount, used) = Stage0(used + amount; tokenIn) - Stage0(used; tokenIn)
+```
+
+两个 `Stage0` 必须各自做除法向下取整后再相减，不能用
+`raw0(amount)*(1 - (F(used+amount)-F(used))/...)` 的合并公式——后者会差 1–2
+wei。`used=0` 时自然退化为 `Stage0(amount)`。主网实测 5 个 amount × 6 个
+used 的 sell 网格（28 个交叉点）及 2 个 amount × 4 个 used 的 buy 网格（8 个）
+全部逐位一致。
+
+因此同块顺序不可交换：一个 `Swapped` 的 `amountIn` 会推进其 tokenIn 的 used，
+后面的 quote / swap 用上面的差分公式；新的 block 自动清零。`simulate_swap_mut`
+也必须推进同一 used 缓存，否则同块第二笔模拟会错。
+
 ## 5. 第二阶段：adjustToBalance（库存/规模偏斜）
 
 第一阶段之后，`quoteWrapper` 把 **base token 的 vault 余额**传给
@@ -174,8 +200,10 @@ A  = slippageCurve(base).A
   x > T:  g(x) = +(A/1e18) * 1bp     * min(x-T, T)/T
 ```
 
-这里 `1bp=1e-4`，bad 方向系数 `2.2bp = 1bp + badPenaltyIn1M/1e10`
-（主网 `badPenaltyIn1M=1_200_000`，即 1.2bp）。`x>T` 的 **bonus 侧**把偏离量
+这里 `1bp=1e-4`，bad 方向系数 `1bp + badPenaltyIn1M/1e10`
+（主网 `badPenaltyIn1M` 是**动态参数**，由 adjuster 的 `BadPenaltySet` 事件更新；
+10k 块内观测到 500k..7m，例如 block 26705333=1.4m、26705335=1.5m，绝不能当常量）。
+`x>T` 的 **bonus 侧**把偏离量
 钳制在 `T`（100% 偏离），否则 A 稍大时优惠会无界增长；bad 侧不钳制。
 
 然后对**整条成交路径**积分，而不是只看当前余额或简单的中点：
@@ -196,7 +224,10 @@ adjusted = floor(stage1Out * (1e10 + s) / 1e10)   if avg > 0
 必须把 target 两侧的 bonus/penalty 分别积分（例如 WETH 在过高余额下的大额
 买入）。对于不跨 target 的小额，积分退化为 `g(midBalance)`。
 
-主网当前 per-token 配置（`tokenTargetBalance`, `caps`, `slippageCurve.A`）：
+主网 block 26705255 的 per-token 静态配置示例（`tokenTargetBalance`, `caps`,
+`slippageCurve.A`）。**A 是动态的**：adjuster 的 `CurveSet(token,A,B,sender)` 事件会
+频繁修改 A（WETH 曾见 1.5/2.0/2.5/5.0e18，WBTC/cbBTC 1.5/2.0/2.5/3.0e18，USDT
+未见变动）；B 观测始终为 0。`target` / `caps` 在该区间未见变动。
 
 | base | target | caps | A |
 |---|---:|---:|---:|
@@ -226,13 +257,15 @@ amountOut = min(adjusted, vault_balance(tokenOut))
   `updateTimestamp ∈ [target, target]`，target 是 block.timestamp。
 - Titan 的 `slot` → `block.timestamp = 1606824023 + 12*slot`；snapshot 的
   `stateOverride` 是下一次（head+1）块的 prestate。本地要求：
-  `lane_block == processed_head + 1`（或至少 `lane_block > processed_head`），
+  `lane_block == processed_head + 1`（实现里是严格相等），
   `lane_update_ts == block_time(slot)` 并且当前墙钟没有越过该 slot。
 - 没有 pause 开关；只有 USDC 计价对有效；`isActive` 因 listedTokens 不能作为
   所有 pair 的活性判断。
-- 当前快照里没有任何 laneFill / used 字段；quote 只读 PUR 两槽、token decimals、
-  vault 的 token balances 与 engine/config/adjuster 参数。**同块后续成交的
-  影响**来自 vault balance 变化（`Swapped` 事件更新），而不是额外 slot。
+- Titan snapshot 的 stateDiff 里没有任何 laneFill / used 字段；但 quoteEngine
+  另有链上 per-block `used[tokenIn]`（见 §4.3）。**同块后续成交的影响**除了
+  vault balance（`Swapped` 更新）外，还有该 used accumulator；`Swapped.amountIn`
+  推进它、换 block 清零。**adjuster 的 A / badPenaltyIn1M 也是动态参数**，由
+  `CurveSet` / `BadPenaltySet` 事件更新；不监听这些事件会产生明显 quote 偏差。
 - quote/swap 都在同一个 `block.timestamp` 下读取；状态被 stale 拒绝时不能“继续
   报旧价”。
 
@@ -247,6 +280,17 @@ recipient)`（topic0 `0x1eeaa4ac…c02b1d`）。因为 StateSpace 的 key 是虚
 vault 余额记账：`Swapped` 的 `amountIn` 计入 tokenIn、`amountOut` 扣 tokenOut。
 初始余额来自 `balanceOf(vault)`；不能把该账本当 lane 状态。
 
+Adjuster 还发出两个影响 quote 参数的事件（都在 `adjuster` 地址，StateSpace 必须
+单独把它加入 topic address 集合）：
+
+- `BadPenaltySet(uint256,address)`（topic0 `0xa270ea…a195e1`）：全局 new bad penalty，
+  topic1 是 sender，data[0..32] 即 `badPenaltyIn1M`；路由到所有 Kipseli 池。
+- `CurveSet(address,int256,int256,address)`（topic0 `0xab0159…c5253`）：topic1=base
+  token，data=新 A、B，topic2=sender；只路由到 `base_token()==token` 的那个池。
+
+`sync_events()` 因此返回 `[Swapped, BadPenaltySet, CurveSet]`，StateSpace 的
+query chunk address 同时包含 wrapper(venue) 和 adjuster。
+
 ## 9. 尚未公开 / 已知边界
 
 - `quoteEngine`、`quoteWrapper`、`adjuster` 未验证源码；本文所有数学来自
@@ -256,3 +300,6 @@ vault 余额记账：`Swapped` 的 `amountIn` 计入 tokenIn、`amountOut` 扣 t
 - `slippageCurve` 的 B 参数在主网四个 token 均为 0；当前实现只支持 B=0。
 - 未发现可信的周期性链上 fallback：主状态只能来自 Titan；`Swapped` 只维护
   vault 余额，不能重建 lane。断流时旧 lane 会被 freshness gate 拒绝。
+- `used[tokenIn]` 的 Solidity 存储键推导（mapping 的嵌套 keccak）未命名；我们按
+  `Swapped` amountIn 与 block.number 在本地重建语义（block 26705386、26705255
+  等已逐位验证）。引擎若有非 `Swapped` 途径修改 used 的情况尚未观测到。

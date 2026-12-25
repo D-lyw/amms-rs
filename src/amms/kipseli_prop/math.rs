@@ -181,6 +181,7 @@ pub fn adjust_to_balance(
     cap: U256,
     resolution: U256,
     bad_penalty_in_1m: U256,
+    min_slippage_in_bps: i64,
 ) -> Option<U256> {
     // The mainnet adjuster has minB=maxB=0. A non-zero B would change the
     // curve and is not modelled.
@@ -251,9 +252,20 @@ pub fn adjust_to_balance(
     if s >= U256::from(ADJUST_SCALE) {
         return Some(U256::ZERO);
     }
+    let is_bonus = pos >= neg;
+    if is_bonus && min_slippage_in_bps < 0 {
+        // minSlippageInBps is a signed floor (currently -3bp). With s in
+        // 1e-10 units, 1bp = 1e6. Exactly-the-floor is allowed; the chain
+        // reverts "slippage too low" beyond it.
+        let allowed =
+            U256::from(min_slippage_in_bps.unsigned_abs()).checked_mul(U256::from(1_000_000u64));
+        if allowed.is_some_and(|a| s > a) {
+            return None;
+        }
+    }
 
     let scale = U256::from(ADJUST_SCALE);
-    if pos >= neg {
+    if is_bonus {
         // avg >= 0: bonus. floor(stage1Out * (scale+s)/scale)
         stage1_out
             .checked_mul(scale.checked_add(s)?)?
@@ -329,6 +341,7 @@ mod tests {
             cap,
             res,
             bad,
+            -3,
         )
         .unwrap();
         assert_eq!(out, U256::from(156_247_086u64));
@@ -346,6 +359,7 @@ mod tests {
             cap,
             res,
             bad,
+            -3,
         )
         .unwrap();
         assert_eq!(out, U256::from(639_763_674_685_900_953u128));
@@ -362,6 +376,7 @@ mod tests {
             cap,
             res,
             bad,
+            -3,
         )
         .unwrap();
         assert!(out.is_zero());
@@ -388,11 +403,41 @@ mod tests {
             cap,
             res,
             bad,
+            -3,
         )
         .unwrap();
         assert_eq!(
             out,
             U256::from_str_radix("276660446688684824905", 10).unwrap()
         );
+    }
+
+    #[test]
+    fn min_slippage_floor_is_enforced() {
+        let a = U256::from(4u128) * U256::from(10u128).pow(U256::from(18u8));
+        let target = U256::from(120u128) * U256::from(10u128).pow(U256::from(18u8));
+        let cap = U256::from(250u128) * U256::from(10u128).pow(U256::from(18u8));
+        let res = U256::from(10u128).pow(U256::from(18u8));
+        let stage1 = U256::from(10u128).pow(U256::from(18u8));
+        let amount = U256::from(10u128).pow(U256::from(14u8));
+        let call = |balance: U256| {
+            adjust_to_balance(
+                stage1,
+                amount,
+                balance,
+                true,
+                a,
+                U256::ZERO,
+                target,
+                cap,
+                res,
+                U256::from(1_200_000u64),
+                -3,
+            )
+        };
+        // 3bp exactly at mid balance 30-ish -> allowed by the -3bp floor.
+        assert!(call(U256::from(30u128) * U256::from(10u128).pow(U256::from(18u8))).is_some());
+        // >3bp bonus -> chain reverts "slippage too low"; local returns None.
+        assert!(call(U256::from(29u128) * U256::from(10u128).pow(U256::from(18u8))).is_none());
     }
 }

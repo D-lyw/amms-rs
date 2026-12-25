@@ -63,7 +63,9 @@ pub fn apply_titan_snapshot(
         }
 
         let base = kipseli_lane_slot(pool.quote_engine, U256::ZERO);
-        let Some(account) = venue.accounts.get(&pool.quote_engine) else {
+        // Titan's stateOverride account is the shared PrioUpdateRegistry, not
+        // quoteEngine: quoteEngine is only the lane namespace target.
+        let Some(account) = venue.accounts.get(&pool.oracle) else {
             continue;
         };
         let Some(word0) = account.state_diff.get(&base).copied() else {
@@ -127,7 +129,7 @@ mod tests {
         state_diff.insert(base, s0);
         state_diff.insert(slot_plus_one(base), s1);
         let accounts = HashMap::from([(
-            p.quote_engine,
+            p.oracle,
             TitanAccountOverride {
                 state_diff,
                 ..Default::default()
