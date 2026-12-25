@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
-/// 账本块窗口（内存上限）。3s 轮询、短 RPC 失败窗口下远不会触达；超窗时把
+/// 账本块窗口（内存上限）。12s 快轮询 / 60s 全量对账下远不会触达；超窗时把
 /// 最老条目折叠进锚点（不丢真值），防止事件流长时间断供时内存无界。
 pub const GOLIATH_LEDGER_BLOCK_WINDOW: usize = 1024;
 

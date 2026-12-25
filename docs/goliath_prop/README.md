@@ -4,8 +4,8 @@
   slot0 打包与 `isActive`、库存偏斜/规模冲击的精确整数定价、`p_final`
   严格价格护栏、事件与新鲜度边界。
 - [`implementation.md`](implementation.md) — amms 模块设计：字段、init、
-  虚拟地址、Swapped 路由、vault 库存 ledger rebase、3s 轮询刷新与
-  StateSpace 接线。
+  虚拟地址、Swapped 路由、vault 库存 ledger rebase、12s slot0 轮询 /
+  60s 全量对账与 StateSpace 接线。
 - [`internal.md`](internal.md) — 逆向实测与对拍记录（Sourcify 验证、codehash、
   slot0/余额样本、`debug_traceCall` 证据、与初始调研的两处修正）。
 
@@ -36,7 +36,7 @@ ETHEREUM_PROVIDER=... AMMS_CODEGEN=0 cargo test --test goliath_prop live_init --
 
 当前结果（2026-12-25）：
 
-- `cargo test --lib goliath_prop`：**21/21** 通过
+- `cargo test --lib goliath_prop`：**22/22** 通过
   （slot0 编解码、虚拟地址、USDC/WETH 与 WBTC 两份链上样本、ceil-diff、
   严格价格护栏边界、溢出、ledger anchor/record/rebase、Swapped 方向、
   `simulate_swap_mut` 库存反馈、`calculate_price`）。

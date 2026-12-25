@@ -16,7 +16,10 @@ use alloy::{
     providers::Provider,
 };
 
-use super::types::{goliath_engine_config, GoliathSnapshot, IGoliathAmm, IGoliathErc20};
+use super::types::{
+    decode_goliath_slot0, goliath_engine_config, GoliathSlot0, GoliathSnapshot, IGoliathAmm,
+    IGoliathErc20,
+};
 use super::GoliathPropPool;
 
 /// 读取单个池在**钉死块**上的动态快照。
@@ -66,14 +69,7 @@ where
     }
 
     // engine.slot0 = price|fee|expiry
-    let words =
-        storage_slots_at_chunked::<N, P>(provider, price_engine_address, &[B256::ZERO], block)
-            .await?;
-    let slot0_word = words
-        .first()
-        .copied()
-        .ok_or_else(|| AMMError::Msg("goliath: missing engine slot0".to_string()))?;
-    let slot0 = super::types::decode_goliath_slot0(slot0_word);
+    let slot0 = fetch_slot0_at::<N, P>(price_engine_address, block, provider).await?;
 
     let base = IGoliathErc20::new(pool.base_token, provider.clone());
     let quote = IGoliathErc20::new(pool.quote_token, provider.clone());
@@ -100,6 +96,35 @@ where
         bal_base,
         bal_quote,
     }))
+}
+
+/// 快速路径：只读 PriceEngine slot0（一个 storage word）。
+///
+/// Goliath 的 `updatePrice` 没有事件；高频（默认 12s）轮询只需要这条静态
+/// 读。余额由 `Swapped` 事件即时更新、由慢速全量快照修正；`getVault` /
+/// `vault.slot1` 等 admin 变动也在慢速路径读。
+pub async fn fetch_slot0_at<N, P>(
+    price_engine_address: Address,
+    block: BlockId,
+    provider: &P,
+) -> Result<GoliathSlot0, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    if price_engine_address.is_zero() {
+        return Err(AMMError::Msg(
+            "goliath: cannot read slot0 of zero price engine".to_string(),
+        ));
+    }
+    let words =
+        storage_slots_at_chunked::<N, P>(provider, price_engine_address, &[B256::ZERO], block)
+            .await?;
+    let slot0_word = words
+        .first()
+        .copied()
+        .ok_or_else(|| AMMError::Msg("goliath: missing engine slot0".to_string()))?;
+    Ok(decode_goliath_slot0(slot0_word))
 }
 
 /// 初始化单个池（`block` 应是已解析的具体块）。

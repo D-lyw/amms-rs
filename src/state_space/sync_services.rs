@@ -1619,21 +1619,27 @@ pub async fn start_elfomo_prop_sync_task<N, P>(
     }
 }
 
-/// GoliathAMM propAMM 零事件价格轮询。
+/// GoliathAMM propAMM 零事件价格轮询（快 / 慢两级）。
 ///
-/// Goliath 的 `updatePrice` 没有事件，slot0 只在本块有效；`addPair` /
-/// `setPriceEngine` 也没有事件。本任务以固定间隔重读：
+/// 先分清哪些数据真的没有事件：
 ///
-/// 1. 读锁只取定位元数据（`pool.clone()`；不在这里做 RPC，也不把克隆写回）；
-/// 2. **无锁**读 `getVault → vault.slot1 → engine.slot0 → balanceOf×2`（全部
-///    钉死在同一个 `BlockId::Number(head)`）；
-/// 3. 短写锁内对 **current existing** 调 `apply_snapshot`：
-///    - price/fee/expiry 按 `last_price_block` 字段水位写回；
-///    - balances 走 `GoliathVaultLedger::rebase`（保留 > snap.block 的事件条目）；
-///    - `getVault==0` 时只标 `pair_listed=false`，不删除 state 项。
+/// - `price/fee/expiry`（PriceEngine slot0）：`updatePrice` 不发事件，只能轮询；
+///   但 slot0 是**持久槽**（`expiry` 只决定 `isActive`，过期不会擦除它），所以
+///   只需要块级频率，不需要 sub-block 高频。
+/// - vault base/quote 余额：`Swapped` 事件已即时更新（`GoliathVaultLedger`）；
+///   只有直接转账 / owner `withdrawToken` / 漏事件才需要 `balanceOf` 绝对值修正。
+/// - `vault.slot1`（priceEngine 地址）与 `getVault`（pair 列表）：管理面改动
+///   没有事件，但很低频。
+/// - `cap` / `price_min` / `price_max` 是编译期常量，decimals 是静态 ERC20 字段，
+///   都不轮询。
 ///
-/// 默认 3s（`DEFAULT_GOLIATH_SYNC_INTERVAL`）；一次快照失败不会标记 unlisted
-/// （只有明确的 `getVault==0` 才会），下轮继续重试。
+/// 因此：**快 tick 只读每个池的 engine slot0（1 个 storage word）**；每 5 个
+/// tick（默认 12s × 5 = 60s）才做一次 `getVault → slot1 → slot0 → balanceOf×2`
+/// 的全量快照，走 `apply_snapshot` 的 ledger rebase 修正余额/vault/engine；
+/// `getVault==0` 只在全量 tick 判定。事件仍然是余额的主通道。
+///
+/// 默认 `DEFAULT_GOLIATH_SYNC_INTERVAL = 12s`（≈一个 Ethereum slot）。一次读取
+/// 失败不会标记 unlisted，下轮继续重试；显式 `with_goliath_sync_interval` 可调快/慢。
 pub async fn start_goliath_prop_sync_task<N, P>(
     state: Arc<RwLock<StateSpace>>,
     provider: P,
@@ -1642,9 +1648,14 @@ pub async fn start_goliath_prop_sync_task<N, P>(
     N: Network,
     P: Provider<N> + Clone + 'static,
 {
+    use crate::amms::goliath_prop::batch::{fetch_slot0_at, fetch_snapshot_at};
     use crate::amms::goliath_prop::GoliathPropPool;
 
+    /// 每多少个快 tick 做一次全量 getVault/slot1/balanceOf 对账。
+    const FULL_RECONCILE_EVERY_TICKS: u64 = 5;
+
     let mut next_sleep = startup_delay_with_jitter(interval, "goliath_prop");
+    let mut tick: u64 = 0;
     loop {
         sleep(next_sleep).await;
         next_sleep = interval;
@@ -1673,56 +1684,95 @@ pub async fn start_goliath_prop_sync_task<N, P>(
             }
         };
         let block_id = BlockId::from(block);
+        tick = tick.wrapping_add(1);
+        let full_refresh = tick % FULL_RECONCILE_EVERY_TICKS == 0;
 
-        // 各池读取互不依赖，并发执行（4 池 × 5 次调用 -> 约单池墙钟）。
-        let provider_ref = &provider;
-        let results = futures::future::join_all(pools.iter().map(|pool| async move {
-            let result = crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
-                pool,
-                block_id,
-                provider_ref,
-            )
+        if full_refresh {
+            // 慢 tick：全量快照（getVault → slot1 → slot0 → balanceOf×2），
+            // 各池并发；锁外读取。
+            let provider_ref = &provider;
+            let results = futures::future::join_all(pools.iter().map(|pool| async move {
+                let result = fetch_snapshot_at::<N, P>(pool, block_id, provider_ref).await;
+                (pool.address(), result)
+            }))
             .await;
-            (pool.address(), result)
+            let mut refreshed: Vec<(Address, Option<crate::amms::goliath_prop::GoliathSnapshot>)> =
+                Vec::with_capacity(results.len());
+            for (address, result) in results {
+                match result {
+                    Ok(snapshot) => refreshed.push((address, snapshot)),
+                    Err(e) => {
+                        warn!(
+                            address = ?address,
+                            error = ?e,
+                            "Goliath propAMM full refresh failed (will retry next tick)"
+                        );
+                    }
+                }
+            }
+            if refreshed.is_empty() {
+                continue;
+            }
+            let mut write_guard = state.write().await;
+            for (address, snapshot) in refreshed {
+                let Some(existing_amm) = write_guard.get_mut_cow(&address) else {
+                    continue;
+                };
+                let AMM::GoliathPropPool(existing) = existing_amm else {
+                    continue;
+                };
+                match snapshot {
+                    Some(snapshot) => {
+                        if let Err(e) = existing.apply_snapshot(&snapshot) {
+                            warn!(address = ?address, error = ?e, "Goliath snapshot rejected");
+                        }
+                    }
+                    None => {
+                        // 明确的 getVault==0：pair 被 owner 删除。
+                        existing.mark_unlisted();
+                        existing.set_last_synced_block(block);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 快 tick：只读 PriceEngine slot0（一个 storage word），不动 vault/
+        // ledger。余额由 Swapped 事件即时维护，慢 tick 才做绝对值 rebase。
+        let fast_pools: Vec<&GoliathPropPool> = pools
+            .iter()
+            .filter(|pool| pool.pair_listed && !pool.price_engine_address.is_zero())
+            .collect();
+        if fast_pools.is_empty() {
+            continue;
+        }
+        let provider_ref = &provider;
+        let results = futures::future::join_all(fast_pools.into_iter().map(|pool| async move {
+            let engine = pool.price_engine_address;
+            let result = fetch_slot0_at::<N, P>(engine, block_id, provider_ref).await;
+            (pool.address(), engine, result)
         }))
         .await;
-        let mut refreshed: Vec<(Address, Option<crate::amms::goliath_prop::GoliathSnapshot>)> =
-            Vec::with_capacity(results.len());
-        for (address, result) in results {
+        let mut write_guard = state.write().await;
+        for (address, engine, result) in results {
             match result {
-                Ok(snapshot) => refreshed.push((address, snapshot)),
+                Ok(slot0) => {
+                    let Some(existing_amm) = write_guard.get_mut_cow(&address) else {
+                        continue;
+                    };
+                    let AMM::GoliathPropPool(existing) = existing_amm else {
+                        continue;
+                    };
+                    if let Err(e) = existing.apply_slot0(block, engine, &slot0) {
+                        warn!(address = ?address, error = ?e, "Goliath slot0 rejected");
+                    }
+                }
                 Err(e) => {
                     warn!(
                         address = ?address,
                         error = ?e,
-                        "Goliath propAMM refresh failed (will retry next tick)"
+                        "Goliath propAMM slot0 refresh failed (will retry next tick)"
                     );
-                }
-            }
-        }
-        if refreshed.is_empty() {
-            continue;
-        }
-
-        // 短写锁：只把新快照 merge 到 current existing（不整只覆盖）。
-        let mut write_guard = state.write().await;
-        for (address, snapshot) in refreshed {
-            let Some(existing_amm) = write_guard.get_mut_cow(&address) else {
-                continue;
-            };
-            let AMM::GoliathPropPool(existing) = existing_amm else {
-                continue;
-            };
-            match snapshot {
-                Some(snapshot) => {
-                    if let Err(e) = existing.apply_snapshot(&snapshot) {
-                        warn!(address = ?address, error = ?e, "Goliath snapshot rejected");
-                    }
-                }
-                None => {
-                    // 明确的 getVault==0：pair 被 owner 删除。
-                    existing.mark_unlisted();
-                    existing.set_last_synced_block(block);
                 }
             }
         }
