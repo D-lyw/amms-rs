@@ -16,7 +16,7 @@ propAMM 不是一类东西。至少要分成：
 
 | 维度 | 传统事件驱动 AMM | 事件/快照型 propAMM | oracle 流型 propAMM |
 |---|---|---|---|
-| 例子 | UniswapV3 | Caliber、BinaryFi、Elfomo | Fermi、Stelaxis、Tempest |
+| 例子 | UniswapV3 | Caliber、BinaryFi、Elfomo | Fermi、Stelaxis、Tempest、Kipseli |
 | 身份 key | 真实 pool address | 多为虚拟子池地址（pairId/合约派生） | 多为虚拟子池地址 |
 | 主状态源 | 合约 events | XLayer flashblocks raw-tx / events / 周期快照 | Titan v2 `stateOverride`（lane / oracle feed） |
 | 价格/流动性 | 事件完备 | 部分在 tx calldata、部分只在储备快照 | 链上看不到，只能由 Titan 流给出 |
@@ -38,6 +38,7 @@ propAMM 不是一类东西。至少要分成：
 | **Fermi** (Ethereum) | 状态驱动分段线性曲线：lane 中间价 + 金库失衡度 + c1/c2 分段插值（含 last-trade 同块校正） | Titan v2 stateOverride（lane price/meta）；Router `Swapped`（last-trade）；oracle PairActiveSet；ERC20 Transfer（vault） | lane(fairPrice,b,a,update_block)、pair_params、vault_balances、maxOutput、last_trade_word、active | `titan_consumer::reconcile_lanes`（默认 300s，可配）读 oracle lane；vault 账本由 Transfer 维护 | `lane_is_fresh`（update_block > processed_head）、PB price bounds、active、vault/容量 | `fermi_prop/design.md`、`fermi_prop/internal.md` |
 | **Stelaxis** (Ethereum) | 离散 5-level piecewise-linear book（两方向各 5 档 discount/size） | Titan v2 stateOverride（registry lane 两 slot）；venue `Paused/Unpaused` 事件；`Swapped` 事件维护同块 used | anchor/blockTag/update_ts、两方向各 5×(discount,size)、quote_slot、paused、outflow caps、pair_sequence、same_block_sell/buy_used + used_block | Titan consumer 独立 5 分钟 reconcile（读 registry 2 slot + paused + 2×outflow）；next-block 报价不做周期快照 | blockTag == processed_head+1、blockTag 低位=block、timestamp=slot time、slot deadline；paused；anchor>0；outflow cap；same-block used 仅 `quote_target==used_block` 生效 | `stelaxis_prop/design.md`、`stelaxis_prop/internal.md` |
 | **Tempest** (Ethereum) | 离散累计 spread 阶梯：`num_bands`=1..8 个 band（live 实测 7/8），每档固定价 `mid*(1±spread)`、band 用累计 token0 size 边界；**不是 x*y=k 曲线**。有 ladder 上限 + vault 库存硬容量，超限 revert，无 partial fill | Titan v2 stateOverride（venue-target 的 PrioUpdateRegistry lane 2 slot）；venue `Swapped`；`OpenTakerAccessSet(bool)`；`Paused/Unpaused`；`Upgraded`；同块 laneFill | `mid_scaled`、`num_bands`+bands[size_limit,spread]、lane_update_ts、lane_slot/block、pair_sequence、paused、open_taker_access、taker_is_allowed/blocked、vault balances、lane_fill0/1 + lane_fill_block | `init_batch` 读 laneFor + registry storage 仅做静态初始化；实时只靠 Titan 状态流；**尚未实现周期 reconcile 兜底** | lane 窗口 T−3..T+12、lane_block 对 processed_head、paused；taker gate（blocked / !open && !allowed）；ladder 上限与 vault 余额；allowedTaker 价格档位（0.999） | `tempest_prop/protocol.md`、`implementation.md`、`internal.md` |
+| **Kipseli** (Ethereum) | tier-discount 的**分段线性函数积分平均**（`k = avg ∫ g`）+ 库存路径积分偏斜；`q/2^25` 基准价，买方向加 chunk spread；**不是 ladder/CFMM**，且最终 `min(vault tokenOut)` | Titan v2 stateOverride（quoteEngine-target PUR lane 2 slot；slot1 4×64bit chunk）；wrapper `Swapped` 共享 vault 余额；adjuster `BadPenaltySet`（全局）+ `CurveSet`（per-base A/B）动态参数；`Swapped.amountIn` 推进 per-block `used[tokenIn]` | `price_q25`/`spread`/`chunk_index`、五段 A/B 与 C/D、lane_update_ts/slot/block、pair_sequence、vault balances、adjuster A/T/caps/bad_penalty（A/bad 动态）、block_used0/1 + used_block | `init_batch` 读 engine tier/adjuster；链上 lane 仅作静态初始化；实时只靠 Titan 状态流 + adjuster 事件 + Swapped/used；**通用 maintenance coverage（消费方默认360s，`Variant::sync_all_pools`→`batch::init_batch`）**；无专用 lane reconcile | `lane_update_ts == slotTime`、`lane_block == processed_head+1`；卖 base `balance+amount >= caps` →0；最终 vault cap；无 pause；`isActive` 的 listedTokens 不全，不能当 gate；used 仅同 block 有效，stage1=Stage0(used+amount)-Stage0(used) | `kipseli_prop/protocol.md`、`implementation.md`、`internal.md` |
 
 
 ### 0.1 定价模型分类（补充，不能省略）
@@ -49,6 +50,9 @@ propAMM 不是一类东西。至少要分成：
 - **离散阶梯 / 分段 ladder**：Caliber、BinaryFi、Elfomo、Stelaxis、Tempest。这些协议的内部是有限档位/段点；随金额增加会跨档，档内可用固定/线性报价。**不能当 Uniswap 曲线做连续优化**。
   Tempest 尤其如此：整数 token0 的 band 边界 + spread 均离散，容量耗尽或超出 vault 时
   链上会 revert（`InsufficientLiquidity` / `InsufficientVaultLiquidity`），不是曲线上的无穷小点。
+- **分段函数积分平均 / 库存路径积分**：Kipseli 的 tier-discount 是一个 5 点分段线性
+  函数在 `[0,amount]` 上的平均（不是 lookup 档位），adjuster 再对成交前后 vault
+  balance 路径积分；买/卖跨 target 时必须分段积分，不能只取中点或当成 Uniswap 曲线。
 - 评价本地 Aggregator / golden-section 等优化器时，必须按**实际离散函数 + 定义域/容量边界**
   建模；连续单调假设在容量边界和 `quoteExactOut` 上会给出错误结果。
 
@@ -86,12 +90,22 @@ propAMM 不是一类东西。至少要分成：
   blockedTaker→(openTakerAccess || allowedTaker)，但 open 开关只 gate，不改价格。
   同块 `laneFill` 是累计 token0 消耗的偏移（24-bit×10^exp），`simulate_swap_mut`
   必须推进它；换块/Titan snapshot 重置。容量不足必须返回 None/Err，不能截断。
+- **Kipseli 也是 oracle 流型**：wrapper 的 `quote` 只在 `block.timestamp` 与 PUR
+  `updateTimestamp` **完全相等**可用（MAX_UPDATE_AGE=LEAD=0），状态是共享 lane
+  两 slot、4 个 chunk（WETH/WBTC/USDT/cbBTC）。quote 先由 `q/2^25` 与 5 段 tier
+  积分算 stage1，再由 `adjustToBalance` 对前后余额路径积分；卖 base 的
+  `balance+amount>=caps` 直接 0，最后 `min(tokenOut.balanceOf(vault))`。
+  snapshot 里无 laneFill 字段，但 quoteEngine 另有 per-block
+  `used[tokenIn]`（`Swapped.amountIn` 推进）；此外 adjuster 的
+  `BadPenaltySet`（badPenalty 全局）和 `CurveSet`（per-base A/B）会动态改报价斜率，
+  必须同步事件，不能把 init 参数当常量。
+  不能沿用 Tempest 的 ±时间窗口；`isActive` 因 `listedTokens` 只有 WETH/WBTC 而不可信。
 - propAMM 的失效条件通常不止 `paused`：`isActive`、blockTag/timestamp 过期、
   anchor 为零、outflow cap 为零/超额、容量耗尽等，都要在 `simulate_swap*` 和
   `has_sufficient_liquidity` 一起 gate。
 - **同块 used**：Titan 快照是下一块，`used=0`。链上同块在已经有 swap 时 quote 会
-  预扣该块累计 token0 用量；如果需要同块/多笔模拟，必须像 Fermi 一样从 `Swapped`
-  维护用度，否则只能声明“next-block only”。
+  预扣该块累计 token0 用量；如果需要同块/多笔模拟，必须像 Fermi / Stelaxis /
+  Kipseli 一样从 `Swapped` 维护用度，否则只能声明“next-block only”。
 
 ## 3. 接入新 propAMM 的最小检查表
 
@@ -114,7 +128,7 @@ propAMM 不是一类东西。至少要分成：
 9. **测试**：固定块 quote 对拍、真实 swap（`debug_traceTransaction` 的 swap 返回值）、
    失效事件实测（fork/主网 trace）、长跑 WS/漂移、快照/水位回归。
 
-## 4. 当前实现状态摘要（2026-12-24）
+## 4. 当前实现状态摘要（2026-12-25）
 
 - **Fermi**：Titan v2 + 30s lane reconcile；last-trade 同块校正（`Swapped`）已实现；
   历史 1800 块漂移/长程测试通过。
@@ -131,3 +145,39 @@ propAMM 不是一类东西。至少要分成：
   laneFill 同块偏移、taker gate、ladder/vault 硬容量（超限 None/Err，无 partial fill）；
   13 个单测、block26698264 四笔真实 swap fork 逐位一致、5min live Titan WS
   （62 snapshots / 108 quotes / 0 mismatch）。**无周期性 reconcile 兜底**。
+- **Kipseli**（v1.29.0，Ethereum 主网）：quoteEngine-relative tier integral +
+  adjuster path-integrated inventory skew + vault min cap + per-block
+  `used[tokenIn]` stage-difference；Titan lane apply + 全 venue Swapped 余额 +
+  adjuster `BadPenaltySet`/`CurveSet` 动态参数事件。22 个单测；四 token 26 点
+  snapshot 对拍；10/10 fork 真实 swap；same-block used 3 点真实 quote；
+  300s live Titan WS（67 snapshots / 192 quotes / 0 mismatch）。
+  已接通用 maintenance coverage（默认360s，`sync_all_pools`→`init_batch`），
+  无专用 lane reconcile。
+
+## 5. 合约版本指纹（2026-12-25 补录）
+
+**之前的问题：文档只记了合约地址/锚点 block，没记可逐字节复核的 runtime
+codehash；而 quote 公式是对那一版 bytecode 逆向的。** 现在统一补录在
+[`propamm_versions.md`](propamm_versions.md)：记录 `keccak256(runtime bytecode)`、
+长度、anchor block、proxy → implementation；后续任一 hash 变化即触发该协议重审。
+**proxy 不能只看自身 hash**（Stelaxis venue、Tempest venue/vault、Kipseli 可选
+Router 都是 proxy）。
+
+各协议核心快速索引：
+
+| 协议 | 锚点 block | 核心 codehash（完整表/地址见指纹文档） |
+|---|---:|---|
+| Fermi | 26678637 | Oracle `0x4187f702363d2fdf0bdb41e09cbce6a80a2c1c5444f3f7dd506dd7e4cc45f0dc` |
+| Stelaxis | 26697956 | venue impl `0x3c862f988d985ad57bace1d9d1d659ec37b946f7c8decf260ae5fb8865e95c79`；oracle `0x98ac3ce95feebea3451fa8e65986ff39f2bc54f72ead8e631d3565f64982d9ff` |
+| Tempest | 26698264 | venue impl `0xe2615b7de2b13b48c200a788b779f061fadc88f624aff4a0b0a68b0b847989ce` |
+| Kipseli | 26700137/26705255/26705588 | wrapper `0x0e49b5535b70ad8efcd7c0f074e9c3bb32807d1e3b0356989153610f2442edbd`；quoteEngine `0x6e3812b45a8cea68bfc666a3bfaaff6b633c35368a57c643341d6f2427e508a3`；adjuster `0x5876cc10a8e2a9590b459805a2858324b45efcd11d8bfee3ff33be242cdd0b90` |
+| Caliber | 66309105 | engine `0x7427cb26ede13aeb491643ba904fef7386f94bbb73c56ce78ef6673f45a8a618` |
+| BinaryFi | 68366610（旧文 67302528 无 code，⚠） | router `0x4081fd24cda1ed9986beb03dca1c17725fe606b50e3c36529b9d50802997a638`；engine `0xb88879ba84a037eedccdfff9434b12c63110478784fe873665eb2e32ebf8f8ef` |
+| Elfomo | 69452472 | Router `0x77e8a37f1ac5d18f18180099db4f625971512f38fdabe54eda56e70a9d05c802`；Factory impl `0x1bbef0ded71f25302d1fe5d72ee17fb5498ccf6470e611286c4388ee7aee5b2f` |
+
+**维护动作**：升级后先比对 `docs/propamm_versions.md`；hash 变了就重跑该模块
+固定块对拍、fork swap、live。Kipseli 的源码/编译器/部署信息另见
+[`kipseli_prop/protocol.md`](kipseli_prop/protocol.md) §1.1。
+另外补录时发现 **BinaryFi 旧锚点 block 67302528 对当前 Router/Engine 地址
+eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才有 code；
+该旧 anchor 不能再作为当前验证基线（详见指纹文档 §2）。

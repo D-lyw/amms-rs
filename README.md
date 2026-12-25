@@ -45,6 +45,7 @@ Implements fully-replicated swap calculation logic for each supported protocol. 
 | **Pendle** | PT/Underlying via SY intermediate | Time-decaying yield tokenization with implied rate |
 | **Caliber propAMM** | Ladder-based market maker | Piecewise linear pricing via batchQuote (Makina Protocol) |
 | **MetaDEX03 (Aero)** | Basic (Stable/Volatile), Slipstream V3 | New-generation Aero pools; pluggable dynamic swap-fee hook ([Basic](src/amms/metadex_basic/README.md), [Slipstream V3](src/amms/metadex_slipstream_v3/README.md)) |
+| **Kipseli PropAMM** | Ethereum mainnet, USDC pairs | Titan lane tier-integral quote + inventory path skew ([docs](docs/kipseli_prop/README.md)) |
 
 ---
 
