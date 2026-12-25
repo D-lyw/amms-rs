@@ -169,10 +169,12 @@ propAMM 不是一类东西。至少要分成：
   （`maker="Goliath"`, `quoteAddress=router`；`assetPairs/pairSequences/slot/
   blockNumber` + `quote_block==processed_head+1` / `expiry>block_time(slot)`
   freshness gate）+ `Swapped` 库存 ledger（checkpoint+redo rebase）；`diff=(abs+1)/2`
-  的 ceil 修正与 `p_final` 严格护栏按链上调齐；25 个单测 + 2 个 StateSpace
-  路由测试 + Titan venue slot0/sequence/freshness 单测 + 固定 block 26,693,492
-  的 archive `init_batch`/quote 对拍通过。链上 exact-out 不存在（模块不实现）；
-  没有 Titan 快照或快照过期时拒绝报价，不用链上旧 slot0 充数。
+  的 ceil 修正与 `p_final` 严格护栏按链上调齐；25 个单测 + 3 个 StateSpace/
+  fork 测试 + Titan venue slot0/sequence/freshness 单测 + 固定 block 26,693,492
+  的 archive `init_batch`/quote 对拍；mainnet fork block 26,693,489 的
+  **8/8**（4 pair × 双向）真实 swap 返回逐位一致；300s Titan listen
+  **192 quote check / 0 mismatch / 8 pair-dirs**。链上 exact-out 不存在
+  （模块不实现）；没有 Titan 快照或快照过期时拒绝报价，不用链上旧 slot0 充数。
 
 ## 5. 合约版本指纹（2026-12-25 补录）
 

@@ -38,6 +38,15 @@ ETHEREUM_PROVIDER=... AMMS_CODEGEN=0 cargo test --test goliath_prop live_init --
 
 # 当前 Titan v2 公共流确认 Goliath venue + 4 个 engine slot0 应用（ignored）
 AMMS_CODEGEN=0 cargo test --test goliath_prop live_titan -- --ignored --nocapture
+
+# mainnet fork（anvil，fork block 26,693,489）4 对 × 双向真实 swap 对拍
+# anvil --fork-url <archive-rpc> --fork-block-number 26693489 --port 8549 --accounts 0
+GOLIATH_FORK_RPC_URL=http://127.0.0.1:8549 \
+  AMMS_CODEGEN=0 cargo test --test goliath_prop fork_swap -- --nocapture
+
+# 300s Titan v2 WS live drift（archive/mainnet RPC + 公共 Titan WS）
+ETHEREUM_PROVIDER=<mainnet-rpc> GOLIATH_LIVE_VERIFY_SECS=300 \
+  AMMS_CODEGEN=0 cargo test --test goliath_prop live_sync -- --ignored --nocapture
 ```
 
 当前结果（2026-12-25）：
@@ -46,9 +55,17 @@ AMMS_CODEGEN=0 cargo test --test goliath_prop live_titan -- --ignored --nocaptur
   （slot0 编解码、虚拟地址、USDC/WETH 与 WBTC 两份链上样本、ceil-diff、
   严格价格护栏边界、溢出、ledger anchor/record/rebase、Swapped 方向、
   `simulate_swap_mut` 库存反馈、`calculate_price`）。
-- `cargo test --test goliath_prop`：**2/2** 非 ignored 通过（StateSpace 的
-  Swapped 路由、跨 pair 隔离、未知 pair 消费）；另有 2 个 `--ignored` live：
-  archive `init_batch` 与 Titan v2 venue/slot0 应用。
+- `cargo test --test goliath_prop`：**3 passed / 3 ignored**（StateSpace 的
+  Swapped 路由、跨 pair 隔离、未知 pair 消费 + fork 测试在未设
+  `GOLIATH_FORK_RPC_URL` 时自动 skip）。ignored live：archive `init_batch`、
+  Titan v2 venue/slot0 应用、Titan WS 长程。
+- mainnet fork（anvil fork block **26,693,489**，4 对均 active）：
+  **8/8** 个真实 `GoliathAMM.swap(...)`（4 pair × 双向）返回值 == fork 上
+  `GoliathAMM.quote` == 本地 `simulate_swap`，逐 wei 一致；金额/预期样本见
+  `tests/goliath_prop/fork_swap.rs`。
+- 300s Titan v2 WS live drift：**0 mismatch**；`snapshots=74
+  goliath_snapshots=72 quotes_applied=288 samples=32 quotes_checked=192
+  pair_dirs=8`（全部 4 对 × 双向覆盖），`swapped_logs_applied=1`。
 - live（`--ignored`，archive RPC）：**1/1** 通过；在 block 26,693,492 用
   `init_batch` 补齐 4 个池，校验 USDC/WETH `vault/engine/decimals/price/fee/
   expiry/balances` 以及 `1e6 USDC→WETH` / `1e18 WETH→USDC` 两份真实 quote。
