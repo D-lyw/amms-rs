@@ -47,6 +47,16 @@
 | Kipseli | 同上 | QuoteEngine `0xC9A956B5196DFe110DEBE8781857Bc8B97d32091` | `0x6e3812b45a8cea68bfc666a3bfaaff6b633c35368a57c643341d6f2427e508a3` | 11515 |
 | Kipseli | 同上 | Adjuster `0xAF09ADC07FF86a11F22ade44565F1E2C019e8B8C` | `0x5876cc10a8e2a9590b459805a2858324b45efcd11d8bfee3ff33be242cdd0b90` | 6515 |
 | Kipseli | 同上 | Vault `0xBEEB9EEE061925CC6d2122f05a4e6536f0feb000` | `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c` | 171 |
+| Goliath | 26693492 / 26705743 | Router `0x4367985A63063fc970b009c6E599e9225181f551` | `0xe3dfb475308cc6f75387b72e95be6eb958849ca79ac6df51ba0f49f6455b3b7c` | 8562 |
+| Goliath | 26693492 / 26705743 | Updater `0x3bfd45d8b30948beea1610f8338a4076c88cba62` | `0x0c9a87f7bff09f0bd0f535cac599f31ca50d52684bdc72dbc483092bd5a831d2` | 936 |
+| Goliath | 26693492 / 26705743 | Vault USDC/WETH `0x93bf01ce743579f928d30d05695824886bd5f37a` | `0x6ebb800cea5aabdd95935c1045899a656d02f21090bd9ff774853596432e6f61` | 4579 |
+| Goliath | 同上 | Vault WETH/USDT `0x0251960c811980893bae0ae4a144cfd7c509c569` | `0xffa0f1d262e51565ca39faf358d626ef03a7b053cb3a42af832c34fe61c58a3e` | 4579 |
+| Goliath | 同上 | Vault WBTC/USDC `0x0c6282be8b475e8c13a81c32a7dae00c4f79c92a` | `0xc16eb89cacedd439b36b763d8a5111fa115bff35140141526efd873e889762d4` | 4579 |
+| Goliath | 同上 | Vault WBTC/USDT `0x17167ac4dbf5577bad9751b8a5a3c29c9ba04285` | `0x86c7dfaebf6fd0bda2e556c47f608e61916add75603adde3fdc297b64f412319` | 4579 |
+| Goliath | 同上 | Engine USDC/WETH `0x5f16633c2a621e22ca7eb3e77458fa748b14fab4` | `0xbc5f37fb3e892dce631af6fbc9e3dfdd5986d4b0282c45dc896efd2d77b6a110` | 4622 |
+| Goliath | 同上 | Engine WETH/USDT `0xb0b0c665e91c77caf6c593552392ca0de7f31c79` | `0x7302514d0ec0e85bc246578ea87d002e3e787f3a670f98492f962c43b6b72b76` | 4582 |
+| Goliath | 同上 | Engine WBTC/USDC `0xf7a7f3ddf45460ecc8d84a5b55547c8abd6656e0` | `0xc8985a3ec24035f1fd79aac896bc497028ad23613af84a402cfaf9aa135eb093` | 4630 |
+| Goliath | 同上 | Engine WBTC/USDT `0x1ed30d91ba249d922146ef725f723480c480dd94` | `0x115a1add1fbd34376487f95435b3cb697b20b19ebd97e066b1a80a62da9b3727` | 4630 |
 | shared | 26678637 / 26705588 | PrioUpdateRegistry `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` | 4085 |
 
 补充：
@@ -61,6 +71,10 @@
   块与 26705588 都一致。
 - Kipseli 的源码/元数据细节（Sourcify exact_match、solc、creation tx）见
   [`kipseli_prop/protocol.md`](kipseli_prop/protocol.md) §1.1。
+- Goliath 的 `GoliathAMM` 经 Sourcify verified source（`Main_PropAmmV2.sol`，
+  solc 0.8.37）；Vault/PriceEngine/Updater 未验证。Goliath 的 WBTC/USDT engine
+  是 `0x1ed30d91ba249d922146ef725f723480c480dd94`（早期记录的 `…dd940`
+  多一位）；地址/字节码/hash 在 26693492 与 26705743 均一致。
 
 ## 2. XLayer（chain 196）
 

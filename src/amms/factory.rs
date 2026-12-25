@@ -14,6 +14,7 @@ use crate::amms::erc_4626::ERC4626Vault;
 use crate::amms::fermi_prop::factory::FermiPropFactory;
 use crate::amms::fermi_prop::FermiPropPool;
 use crate::amms::fluid_dex::FluidDexFactory;
+use crate::amms::goliath_prop::factory::GoliathPropFactory;
 use crate::amms::kipseli_prop::factory::KipseliPropFactory;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
@@ -175,6 +176,9 @@ impl Variant {
             Variant::FermiPropPool => {
                 FermiPropPool::init_batch::<N, _>(amms, to_block, provider).await
             }
+            Variant::GoliathPropPool => {
+                crate::amms::goliath_prop::batch::init_batch::<N, _>(amms, to_block, provider).await
+            }
             Variant::StelaxisPropPool => {
                 crate::amms::stelaxis_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
@@ -288,6 +292,9 @@ impl Variant {
             }
             Variant::FermiPropPool => {
                 FermiPropPool::init_batch::<N, _>(amms, to_block, provider).await
+            }
+            Variant::GoliathPropPool => {
+                crate::amms::goliath_prop::batch::init_batch::<N, _>(amms, to_block, provider).await
             }
             Variant::StelaxisPropPool => {
                 crate::amms::stelaxis_prop::batch::init_batch::<N, _>(
@@ -427,6 +434,7 @@ factory!(
     FermiPropFactory,
     ElfomoFiPropFactory,
     KipseliPropFactory,
+    GoliathPropFactory,
     StelaxisPropFactory,
     TempestPropFactory
 );
