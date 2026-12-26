@@ -1074,3 +1074,27 @@ docs/fermi_prop/internal.md        # 本文档
   5 分钟单 pair（WETH/USDC：687 快照 / 16 lane 更新 / 17 检查点）+ 10 分钟三 pair
   （WETH/USDC + WBTC/USDC + cbBTC/USDC：297 快照 / 20 lane 更新 / 60 检查点），全部
   余额与 quote 逐位对齐，详见 §9.7。
+
+
+## 13. 2026-12-26 review：StateSpace 事件接线修复
+
+Kipseli 的“wrapper Swapped 只覆盖部分入口”事故触发横向 review，发现 Fermi 也有
+同类（更早期遗留）接线缺口：`FermiPropPool::sync_events()` 返回
+`PairActiveSet / Swapped / ERC20 Transfer`，`sync()` 单测也覆盖，但
+`StateSpaceManager::build_query_chunks` 的 `AMM::FermiPropPool` 分支缺失，落到
+`_ => amm.address()`（Fermi 的 `address()` 是虚拟子池 key，不是任何 emitter）；
+也没有 `resolve_fermi_targets`。结果是这三类日志从未进池子，`sync()` 成为死代码，
+vault 余额 / active / last_trade 只能 init/maintenance 刷新；`reconcile_lanes`
+只读 lane，文档中“ERC20 Transfer 维护 vault 账本”的说法在真实 StateSpace 里不成立。
+
+修复：
+
+- `build_query_chunks` 为 Fermi 注册 `router_address`、`oracle_address`、
+  `token_a`、`token_b`（token 合约 emit ERC20 Transfer）；
+- 新增 `resolve_fermi_targets`：Router `Swapped` → 匹配 token pair；Oracle
+  `PairActiveSet` → 匹配 pair；未知 pair 返回空集合消费 log；
+- ERC20 Transfer 由 `resolve_vault_transfer_targets` 处理，返回 Fermi + Kipseli 的
+  并集（两者共用 Transfer topic，不能在 `else if` 分发链里各自只命中一个）；
+- 回归：`tests/fermi_prop/event_routing.rs` 覆盖 Transfer → 两个共享 vault 的池、
+  Swapped 只命中对应 pair、PairActiveSet 只翻对应 pair 的 active，以及
+  `sync_events` 包含三类 topic。

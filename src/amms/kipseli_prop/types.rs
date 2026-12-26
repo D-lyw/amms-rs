@@ -38,8 +38,32 @@ pub const KIPSELI_TIER_COUNT: usize = 5;
 pub const KIPSELI_CHUNK_COUNT: usize = 4;
 
 /// `IPropAMM.Swapped` topic0，同 Tempest / Stelaxis。
+///
+/// 这是 wrapper 自己的 swap 事件，只覆盖 wrapper 入口；直接在 propAMM /
+/// quoteWrapper 上执行的 swap 不发它，因此不能作为 vault 余额 / 同块
+/// `used[tokenIn]` 的唯一账本来源。状态同步用
+/// [`KIPSELI_QUOTE_WRAPPER_SWAP_EVENT`]。
 pub const KIPSELI_SWAPPED_EVENT: B256 =
     b256!("0x1eeaa4acf3c225a4033105c2647625dbb298dec93b14e16253c4231e26c02b1d");
+
+/// `quoteWrapper` 实际执行 Kipseli swap 时发出的事件（源码未验证，名称未知）。
+///
+/// 只有 topic0、没有 indexed 参数；data 的前 4 个 word 依次是
+/// `tokenIn, tokenOut, amountIn, amountOut`（后面还有 timestamp、recipient 等）。
+/// 全部 swap 入口（wrapper、直接 propAMM、直接 quoteWrapper）都会发这条事件；
+/// 它只用于推进同块 `used[tokenIn]`；vault 余额的权威实时来源是 ERC20
+/// `Transfer`（见 [`KIPSELI_ERC20_TRANSFER_EVENT`]）。
+pub const KIPSELI_QUOTE_WRAPPER_SWAP_EVENT: B256 =
+    b256!("0xa441699ef46589494a7167a03b4dc78a5adfb1dbf33323acd42fbdd30a27c5b0");
+
+/// ERC20 `Transfer(address,address,uint256)` topic（token 合约 emit）。
+///
+/// Kipseli vault 的 token0/token1 余额以 `from == vault || to == vault` 的
+/// Transfer 为权威账本：它同时覆盖 swap 结算（wrapper/直接入口）与非 swap 的
+/// 直接转账。quoteWrapper swap 事件只负责同块 `used[tokenIn]`，两条事件不能
+/// 都改余额（会双计）。
+pub const KIPSELI_ERC20_TRANSFER_EVENT: B256 =
+    b256!("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
 
 /// adjuster `BadPenaltySet(uint256,address)` (address indexed in topic1):
 /// global bad-side penalty parameter. It changes frequently on mainnet.

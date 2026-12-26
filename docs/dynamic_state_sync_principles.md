@@ -167,6 +167,8 @@ Caliber 2026-09-10 才补齐）。
 | 2026-09-11 | caliber 发单后 Resync 与 maintenance 覆盖对账被**无限推迟**：日志每 ~5s 一条 `WARN Pending sync task deferred: local state newer than target block ... deferred_to_block=…`，两个实例发现同一机会时，涉及 caliber 池（较新实例）执行失败、落后实例反而成功 | 根因：caliber `batchUpdateParameters` 是 raw-tx 更新，`apply_batch_update` / `apply_chain_swap` 把 `last_synced_block` 顶到 flashblock 乐观头；而 Resync 的 `required_block` 取自请求时的 canonical head（落后乐观头 ≥1 块）→ 通用块级水位闸门 `last_synced_block() > target_block` 健康期恒真，任务被 `postpone` 无限后移、纠错通道永久饿死（**规则 2 反模式**，与 Elfomo 同形，Elfomo 已有特判而 caliber 漏了）。修复：`resync_skips_block_watermark_gate` 把「raw-tx 每块推进水位」的池型（Caliber/Elfomo）判为必须绕过闸门；Resync/AsyncUpdate 统一走 `execute_caliber_snapshot_reconcile`（锁外按目标块 `fetch_exact_snapshot` → 写锁内对 current existing `apply_snapshot_merged`），既不整只覆盖丢增量、也不被水位挡死；`BlockNotAvailable` 保持 `RetryLater` 不降级读旧块 |
 | 2026-09-10 | caliber `pos`（`cfg+7`）跨块无限累加 | 链上 `cfg+7` 是**块门控**的（实测 70255494 的 low96 == 当块 3 笔 `amountOut` 之和，不含上一块），本地必须新块先清零；`pos_block` 字段复刻该语义 |
 | `v1.21.8` | Elfomo 金库增量被**账本自建的日志级去重**静默丢弃：`VaultDeltaLedger` 用 `(block, log_index)` 去重，而 flashblocks 通道喂进来的 `log_index` 是 **receipt-local**（`xlayer_flashblocks.rs:764` 按每笔 receipt `enumerate()`），同块不同 tx 会重号 → 同块第二笔 `ElfomoTrade` 被当"重放"丢弃（`debug!`，生产不可见）。事故窗口 70372400..70373100 实测 **151 笔成交、13 处撞号（8.6%）**，其中 70372894/70372895 就在幻影块 70372904 前 9~10 块 | **日志身份必须含 `tx_hash`**：`(block, log_index)` 在 receipt-local 口径下不唯一；日志级去重只应由上游含 `tx_hash` 的 `AppliedLogDedupCache` 承担，池内不得自建，只保留 `block <= base_block` 锚点守卫 |
+| 2026-12-26 | Kipseli vault 余额缓存停在旧值，大额 USDC→cbBTC quote 偏高 425 bps；同块 `used[tokenIn]` 也漏计 | wrapper 的 `Swapped` 只覆盖 wrapper 入口：26710000..26712244 内 27.4% 的 quoteWrapper swap 交易绕过 wrapper、只发 quoteWrapper 事件（topic0 `0xa441699e…`），`sync_events`/resolver/query address 都没订阅它。初修用 quoteWrapper 事件同时维护 vault 余额 + used；review 后最终改为：**vault 余额以 ERC20 `Transfer` 账本为准**（token 合约，from/to==vault，覆盖 swap 结算与非 swap 直接转账），**quoteWrapper swap 事件只推进同块 used、不再改余额**（防双计）；wrapper `Swapped` 不订阅。query address 含 token0/token1 + quote_wrapper；Transfer 走 `resolve_vault_transfer_targets` 并集（Fermi/Kipseli），resolver 按 `pool.quote_wrapper` fan-out used。教训：**必须枚举字段的全部写入入口**，"名字最像 swap 的事件"不等于全覆盖；共享 vault 的余额事件要路由到所有共享池；余额字段优先直接听 ERC20 Transfer |
+| 2026-12-26 | Fermi 的 `sync_events()` 有 PairActiveSet/Swapped/ERC20 Transfer，`sync()` 也有单测，但真实 StateSpace 里 vault 余额/active/last_trade 从不更新 | 横向 review 发现 `build_query_chunks` 缺 `AMM::FermiPropPool` 分支，落到 `_ => amm.address()`（虚拟子池 key），且没有 Fermi resolver → 三类日志从未进池；`reconcile_lanes` 只读 lane。修复：query 地址补 router/oracle/token_a/token_b；`resolve_fermi_targets` + 与 Kipseli 并集的 `resolve_vault_transfer_targets`（共用 Transfer topic 不能在 `else if` 链里只命中一个）。教训：**`sync_events` ≠ 接入**，还必须 query address + resolver + 真正落地的 `sync()`；单测直接调 `pool.sync` 不能证明 StateSpace 接线 |
 
 ---
 
@@ -179,6 +181,9 @@ Caliber 2026-09-10 才补齐）。
 5. RPC 是否在写锁内？是 → 改三段式。
 6. 实时通道有损吗？有损 → 必须能检测缺口，并能用规范块/快照补回来。
 7. 有回归测试吗？至少要覆盖：旧快照不回卷、重复事件幂等、缺口可补账。
+8. 事件完整接线了吗？`sync_events` + `build_query_chunks` 的 emitter 地址 +
+   `StateSpace` resolver（共享池 fan-out）+ `sync()` 真更新字段，四件套缺一不可；
+   回归必须经过 `StateSpace::sync`，只直接调 `pool.sync` 证明不了接线。
 
 ---
 

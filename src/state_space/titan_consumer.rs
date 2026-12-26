@@ -8,7 +8,8 @@
 //! - lane 报价：以 Titan v2 流为准（链上 latest 过时），slot 单调守卫在上游，
 //!   per-pair `pairSequences` + `update_block` 守卫在应用层兜底；
 //! - vault ERC20 余额：不来自 Titan 流（快照 balance 为原生 ETH），
-//!   由链上事件账本 + 本任务 reconcile 校准；
+//!   由链上事件账本（ERC20 Transfer）+ 通用 maintenance 快照校准；
+//!   本任务只校准 lane（`reconcile_lanes`）；
 //! - 变化检测：快照应用后 `hooks.notify(affected)`（与 realtime 路径一致）。
 
 use std::sync::Arc;
@@ -190,7 +191,8 @@ async fn apply_snapshot_to_state(
 }
 
 /// 链上校准：读当前 Oracle lane 槽位（price/meta），链上比本地新则刷新
-///（断流/漏消息兜底）。vault ERC20 余额不来自 Titan，仍走事件账本 + 周期校准。
+///（断流/漏消息兜底）。vault ERC20 余额不来自 Titan，走事件账本（ERC20 Transfer）
+/// + 通用 maintenance 的 init_batch 快照；本函数只校准 lane。
 async fn reconcile_lanes<N, P>(state: &Arc<RwLock<StateSpace>>, provider: &P)
 where
     N: Network,

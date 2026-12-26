@@ -5,3 +5,6 @@ mod live_helpers;
 mod mainnet_sync_drift;
 #[path = "fermi_prop/ws_live_verify.rs"]
 mod ws_live_verify;
+
+#[path = "fermi_prop/event_routing.rs"]
+mod event_routing;

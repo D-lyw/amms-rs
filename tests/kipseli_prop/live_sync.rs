@@ -39,7 +39,8 @@ use amms::{
             titan::apply_titan_snapshot,
             types::{IKipseliToken, IKipseliWrapper},
             KipseliPropPool, KIPSELI_ADJUSTER_ADDRESS, KIPSELI_QUOTE_ENGINE_ADDRESS,
-            KIPSELI_SWAPPED_EVENT, KIPSELI_USDC, KIPSELI_VENUE_ADDRESS,
+            KIPSELI_QUOTE_WRAPPER_ADDRESS, KIPSELI_QUOTE_WRAPPER_SWAP_EVENT, KIPSELI_USDC,
+            KIPSELI_VENUE_ADDRESS,
         },
     },
     state_space::titan_stream::{subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue},
@@ -219,11 +220,14 @@ async fn sample_live_quotes<P: Provider + Clone>(
         }
         stats.adjuster_logs_applied += logs.len() as u64;
 
-        // Same-block cumulative input (quoteEngine used[tokenIn]) is driven by
-        // Swapped.amountIn. Sync it in addition to vault balances.
+        // quoteWrapper swap event drives same-block used[tokenIn] (covers
+        // swaps that bypass the wrapper and emit no `Swapped`; wrapper
+        // `Swapped` is intentionally not synced). Vault balances in this live
+        // sampler are pinned from `balanceOf(vault)` below; production uses the
+        // ERC20 Transfer ledger.
         let swap_filter = Filter::new()
-            .address(KIPSELI_VENUE_ADDRESS)
-            .event_signature(KIPSELI_SWAPPED_EVENT)
+            .address(KIPSELI_QUOTE_WRAPPER_ADDRESS)
+            .event_signature(KIPSELI_QUOTE_WRAPPER_SWAP_EVENT)
             .from_block(from)
             .to_block(block);
         let swap_logs = provider.get_logs(&swap_filter).await?;

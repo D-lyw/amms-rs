@@ -15,7 +15,7 @@
 ## 验证命令
 
 ```bash
-# 22 个定向单测（纯本地）
+# 28 个定向单测（纯本地）
 AMMS_CODEGEN=0 cargo test --lib kipseli_prop
 
 # StateSpace 事件路由测试（2 个）
@@ -38,12 +38,32 @@ ETHEREUM_PROVIDER=https://ethereum-rpc.publicnode.com \
 
 ## 已通过的结果（2026-12-25）
 
-### 本地单元测试：22/22
+### 2026-12-26 修复：vault 余额改用 ERC20 Transfer 账本，quoteWrapper 事件只维护 used
+
+绕过 wrapper 的 swap 只发 quoteWrapper 事件（topic0 `0xa441699e…c5b0`）而不发
+wrapper `Swapped`。第一版修复曾用 quoteWrapper 事件同时更新 vault 余额 + used；
+review 后又改成更完整的模式：
+
+- **vault 余额**以 token 合约的 ERC20 `Transfer` 账本为准（`from==vault || to==vault`）：
+  覆盖全部 swap 结算（wrapper / 直接 propAMM / 直接 quoteWrapper）与非 swap 的直接
+  转账；
+- **同块 `used[tokenIn]`** 由 quoteWrapper swap 事件的 `amountIn` 推进（只保留这个用途，
+  事件不再改 vault 余额，避免和 Transfer 双计）；
+- wrapper 自己的 `Swapped` 不订阅；`sync_events` = `[quoteWrapperSwap, ERC20Transfer,
+  BadPenaltySet, CurveSet]`，query address 增加 `token0`/`token1`，Transfer 走
+  `resolve_vault_transfer_targets`（Fermi/Kipseli 并集）。
+- 回归覆盖 block 26712241 的真实 quoteWrapper-only swap（vault cbBTC 191,991,137 →
+  183,822,695）、非 swap vault 转账、quoteWrapper 事件不改余额、双事件只记一次。
+
+详见 [`../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md) §11。
+
+### 本地单元测试：28/28
 
 覆盖 chunk 顺序 / lane slot / 虚拟地址 / freshness / pairSequences 幂等、
 stage-1 tier discount、跨 target 的 adjuster 路径积分、vault cap、exact-out
 最大最小反解、`minSlippageInBps=-3` 边界、Titan registry account key、
-`Swapped` / `CurveSet` / `BadPenaltySet` 的参数更新、同块 `used[tokenIn]` 逐位对拍。
+ERC20 Transfer / quoteWrapper used / `CurveSet` / `BadPenaltySet` 的参数更新、
+同块 `used[tokenIn]` 逐位对拍。
 
 ### 四 token snapshot 对拍
 
@@ -92,6 +112,7 @@ block `26705386` 先有真实 WBTC→USDC swap（amountIn=2,585,727），随后 
   周期重读 vault/engine/adjuster。详见 `protocol.md` §10。
 - `quoteEngine` / quoteWrapper / adjuster 无已验证源码，数学来自 trace + 逐位对拍。
 - `slippageCurve.B` 非零未支持（当前四个 token B 恒 0）；`used` mapping 的
-  Solidity 槽键推导未命名（实现按 block + Swapped amountIn 重建语义）。
+  Solidity 槽键推导未命名（实现按 block + quoteWrapper swap 事件的 `amountIn`
+  重建语义）。
 - Titan snapshot 的 stateDiff 无 vault balances / used / adjuster 动态参数；这些
-  分别来自 balanceOf、Swapped、adjuster 事件。
+  分别来自 balanceOf、ERC20 Transfer、quoteWrapper swap 事件、adjuster 事件。
