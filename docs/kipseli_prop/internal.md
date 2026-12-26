@@ -252,3 +252,12 @@ lanes_applied=192, swapped_logs=2, adjuster_logs=0, samples=32,
 quotes_checked=192, quote_mismatches=0, pair_dirs=8`；其中 2 条真实 Swapped
 确实进入了 used 计算。该 300s 区间没有 adjuster 事件；adjuster 动态参数的
 链路由两轮早期 live 暴露、真实主网日志样本和 22 个单测覆盖。
+
+**2026-12-26 更新**：以上关于 wrapper `Swapped` 的记账描述是当时的研究记录。
+后来发现 `Swapped` 只覆盖 wrapper 入口，绕过 wrapper 的 direct
+propAMM/quoteWrapper swap 只发 quoteWrapper 事件（topic0 `0xa441699e…c5b0`）。
+最终设计：**vault 余额改用 ERC20 `Transfer` 账本**（token 合约，覆盖全部 swap 结算
+与非 swap 直接转账）；quoteWrapper swap 事件只推进同块 `used[tokenIn]`；wrapper
+`Swapped` 不订阅。live 测试也改拉 quoteWrapper 事件（used），余额仍由采样时的
+`balanceOf` 对齐。详见
+[`../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md)。

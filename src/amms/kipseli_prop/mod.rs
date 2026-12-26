@@ -36,9 +36,10 @@ pub use types::{
     kipseli_virtual_address, IKipseliAdjuster, IKipseliQuoteEngine, IKipseliToken, IKipseliWrapper,
     KipseliChunk, KipseliLaneState, KipseliTierConfig, KIPSELI_ADJUSTER_ADDRESS,
     KIPSELI_BAD_PENALTY_SET_EVENT, KIPSELI_BEACON_GENESIS_TS, KIPSELI_CHAIN_ID,
-    KIPSELI_CHUNK_COUNT, KIPSELI_CREATION_BLOCK, KIPSELI_CURVE_SET_EVENT, KIPSELI_KNOWN_BASES,
-    KIPSELI_LANE_INDEX, KIPSELI_PROP_AMM_ADDRESS, KIPSELI_QUOTE_ENGINE_ADDRESS,
-    KIPSELI_QUOTE_WRAPPER_ADDRESS, KIPSELI_REGISTRY_ADDRESS, KIPSELI_ROUTER_ADDRESS,
+    KIPSELI_CHUNK_COUNT, KIPSELI_CREATION_BLOCK, KIPSELI_CURVE_SET_EVENT,
+    KIPSELI_ERC20_TRANSFER_EVENT, KIPSELI_KNOWN_BASES, KIPSELI_LANE_INDEX,
+    KIPSELI_PROP_AMM_ADDRESS, KIPSELI_QUOTE_ENGINE_ADDRESS, KIPSELI_QUOTE_WRAPPER_ADDRESS,
+    KIPSELI_QUOTE_WRAPPER_SWAP_EVENT, KIPSELI_REGISTRY_ADDRESS, KIPSELI_ROUTER_ADDRESS,
     KIPSELI_SECS_PER_SLOT, KIPSELI_SWAPPED_EVENT, KIPSELI_TIER_COUNT, KIPSELI_USDC,
     KIPSELI_VAULT_ADDRESS, KIPSELI_VENUE_ADDRESS,
 };
@@ -125,6 +126,13 @@ pub struct KipseliPropPool {
     /// Vault balances, keyed by token0/token1.
     pub vault_balance0: U256,
     pub vault_balance1: U256,
+    /// Block of the last `balanceOf(vault)` snapshot used to set
+    /// `vault_balance0/1`. Transfers at or before this block are already
+    /// included in that snapshot and must not be applied again (same-block
+    /// late logs / maintenance race). The Transfer ledger is
+    /// `snapshot(S) + Σ Transit(block > S)`.
+    #[serde(default)]
+    pub vault_snapshot_block: u64,
     /// StateSpace key, aligned with dex-arbitrage pools_index.
     pub virtual_address: Address,
     pub chain_id: u64,
@@ -179,6 +187,7 @@ impl KipseliPropPool {
             min_slippage_in_bps: -3,
             vault_balance0: U256::ZERO,
             vault_balance1: U256::ZERO,
+            vault_snapshot_block: 0,
             virtual_address: kipseli_virtual_address(KIPSELI_QUOTE_ENGINE_ADDRESS, token0, token1),
             chain_id: KIPSELI_CHAIN_ID,
             created_block: 0,
@@ -533,38 +542,72 @@ impl KipseliPropPool {
         Ok(if out.is_finite() { out } else { 0.0 })
     }
 
-    /// Update the shared-vault balance cache from a `Swapped` log. The event
-    /// is emitted by the wrapper, and the resolver routes it to the pair pool.
-    fn apply_swapped_log(&mut self, log: &Log) {
-        let topics = log.topics();
-        if topics.len() < 4 {
-            return;
-        }
+    /// Apply a `quoteWrapper` swap event (same-block `used[tokenIn]` only).
+    ///
+    /// The event has no indexed fields; data words 0..4 are
+    /// `tokenIn, tokenOut, amountIn, amountOut`. It is emitted for every
+    /// executed Kipseli swap, including swaps that bypass the wrapper and never
+    /// emit `Swapped`; the wrapper path emits both, so the wrapper event must
+    /// not be applied to the ledger a second time. Vault balances are NOT
+    /// changed here: the authoritative source is the ERC20 `Transfer` log.
+    fn apply_quote_wrapper_swap_log(&mut self, log: &Log) {
         let data = log.data().data.as_ref();
-        if data.len() < 64 {
+        if data.len() < 128 {
             return;
         }
-        let token_in = Address::from_word(topics[2]);
-        let token_out = Address::from_word(topics[3]);
+        let token_in = Address::from_slice(&data[12..32]);
+        let token_out = Address::from_slice(&data[44..64]);
+        let amount_in = U256::from_be_slice(&data[64..96]);
         if token_in == token_out {
             return;
-        }
-        let amount_in = U256::from_be_slice(&data[..32]);
-        let amount_out = U256::from_be_slice(&data[32..64]);
-        if token_in == self.token0 {
-            self.vault_balance0 = self.vault_balance0.saturating_add(amount_in);
-        } else if token_in == self.token1 {
-            self.vault_balance1 = self.vault_balance1.saturating_add(amount_in);
-        }
-        if token_out == self.token0 {
-            self.vault_balance0 = self.vault_balance0.saturating_sub(amount_out);
-        } else if token_out == self.token1 {
-            self.vault_balance1 = self.vault_balance1.saturating_sub(amount_out);
         }
         if let Some(block) = log.block_number {
             if token_in == self.token0 || token_in == self.token1 {
                 self.record_block_used(token_in, amount_in, block);
             }
+        }
+    }
+
+    /// Apply an ERC20 `Transfer` that touches the shared vault.
+    ///
+    /// The log address is the token contract; `from`/`to` are topic1/topic2 and
+    /// the amount is data[0..32]. This covers swap settlement through every
+    /// entrypoint and non-swap transfers alike, so it is the vault balance
+    /// ledger. A vault→vault transfer is a no-op; neither direction is ignored.
+    fn apply_vault_transfer_log(&mut self, log: &Log) {
+        let topics = log.topics();
+        if topics.len() < 3 {
+            return;
+        }
+        let data = log.data().data.as_ref();
+        if data.len() < 32 {
+            return;
+        }
+        let from = Address::from_word(topics[1]);
+        let to = Address::from_word(topics[2]);
+        let from_vault = from == self.vault;
+        let to_vault = to == self.vault;
+        if from_vault == to_vault {
+            return;
+        }
+        let amount = U256::from_be_slice(&data[..32]);
+        let token = log.address();
+        if let Some(block) = log.block_number {
+            if block <= self.vault_snapshot_block {
+                return;
+            }
+        }
+        let balance = if token == self.token0 {
+            &mut self.vault_balance0
+        } else if token == self.token1 {
+            &mut self.vault_balance1
+        } else {
+            return;
+        };
+        if to_vault {
+            *balance = balance.saturating_add(amount);
+        } else {
+            *balance = balance.saturating_sub(amount);
         }
     }
 
@@ -622,7 +665,8 @@ impl AutomatedMarketMaker for KipseliPropPool {
 
     fn sync_events(&self) -> Vec<B256> {
         vec![
-            KIPSELI_SWAPPED_EVENT,
+            KIPSELI_QUOTE_WRAPPER_SWAP_EVENT,
+            KIPSELI_ERC20_TRANSFER_EVENT,
             KIPSELI_BAD_PENALTY_SET_EVENT,
             KIPSELI_CURVE_SET_EVENT,
         ]
@@ -630,8 +674,12 @@ impl AutomatedMarketMaker for KipseliPropPool {
 
     fn sync(&mut self, log: &Log) -> Result<SyncAction, AMMError> {
         let topic0 = log.topics().first().copied();
-        if log.address() == self.venue && topic0 == Some(KIPSELI_SWAPPED_EVENT) {
-            self.apply_swapped_log(log);
+        if topic0 == Some(KIPSELI_ERC20_TRANSFER_EVENT) {
+            self.apply_vault_transfer_log(log);
+        } else if log.address() == self.quote_wrapper
+            && topic0 == Some(KIPSELI_QUOTE_WRAPPER_SWAP_EVENT)
+        {
+            self.apply_quote_wrapper_swap_log(log);
         } else if log.address() == self.adjuster {
             if topic0 == Some(KIPSELI_BAD_PENALTY_SET_EVENT) {
                 self.apply_bad_penalty_log(log);
@@ -1064,11 +1112,43 @@ mod tests {
         }
     }
 
-    fn snapshot_swapped_log(
+    fn quote_wrapper_swap_log(
         token_in: Address,
         token_out: Address,
         amount_in: U256,
         amount_out: U256,
+        block: u64,
+    ) -> Log {
+        // Same 10-word layout as the real quoteWrapper event (only topic0,
+        // no indexed fields): tokenIn, tokenOut, amountIn, amountOut,
+        // timestamp, recipient, timestamp, offset, empty bytes.
+        let mut data = Vec::new();
+        data.extend_from_slice(address_topic(token_in).as_slice());
+        data.extend_from_slice(address_topic(token_out).as_slice());
+        data.extend_from_slice(&amount_in.to_be_bytes::<32>());
+        data.extend_from_slice(&amount_out.to_be_bytes::<32>());
+        data.extend_from_slice(&[0u8; 32]); // block timestamp
+        data.extend_from_slice(address_topic(Address::from([0x47u8; 20])).as_slice());
+        data.extend_from_slice(&[0u8; 32]); // deadline/timestamp
+        data.extend_from_slice(&U256::from(288u64).to_be_bytes::<32>());
+        data.extend_from_slice(&[0u8; 64]); // empty trailing bytes
+        Log {
+            inner: alloy::primitives::Log {
+                address: KIPSELI_QUOTE_WRAPPER_ADDRESS,
+                data: LogData::new_unchecked(vec![KIPSELI_QUOTE_WRAPPER_SWAP_EVENT], data.into()),
+            },
+            block_number: Some(block),
+            log_index: Some(1072),
+            ..Default::default()
+        }
+    }
+
+    fn wrapper_swapped_log(
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+        amount_out: U256,
+        block: u64,
     ) -> Log {
         let topics = vec![
             KIPSELI_SWAPPED_EVENT,
@@ -1077,46 +1157,101 @@ mod tests {
             address_topic(token_out),
         ];
         let mut data = Vec::new();
-        data.extend_from_slice(&U256::from(amount_in).to_be_bytes::<32>());
-        data.extend_from_slice(&U256::from(amount_out).to_be_bytes::<32>());
+        data.extend_from_slice(&amount_in.to_be_bytes::<32>());
+        data.extend_from_slice(&amount_out.to_be_bytes::<32>());
         data.extend_from_slice(&[0u8; 32]);
         Log {
             inner: alloy::primitives::Log {
                 address: KIPSELI_VENUE_ADDRESS,
                 data: LogData::new_unchecked(topics, data.into()),
             },
-            block_number: Some(26_705_255),
+            block_number: Some(block),
             log_index: Some(1072),
             ..Default::default()
         }
     }
 
+    fn vault_transfer_log(
+        token: Address,
+        from: Address,
+        to: Address,
+        amount: U256,
+        block: u64,
+    ) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address: token,
+                data: LogData::new_unchecked(
+                    vec![
+                        KIPSELI_ERC20_TRANSFER_EVENT,
+                        address_topic(from),
+                        address_topic(to),
+                    ],
+                    amount.to_be_bytes::<32>().to_vec().into(),
+                ),
+            },
+            block_number: Some(block),
+            log_index: Some(1),
+            ..Default::default()
+        }
+    }
+
+    /// Apply the ERC20 settlement transfers + the quoteWrapper swap event for
+    /// one swap, in on-chain order.
+    fn apply_swap_logs(
+        p: &mut KipseliPropPool,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+        amount_out: U256,
+        block: u64,
+    ) {
+        let vault = p.vault;
+        let sender = Address::from([0x11u8; 20]);
+        let recipient = Address::from([0x47u8; 20]);
+        p.sync(&vault_transfer_log(
+            token_in, sender, vault, amount_in, block,
+        ))
+        .unwrap();
+        p.sync(&vault_transfer_log(
+            token_out, vault, recipient, amount_out, block,
+        ))
+        .unwrap();
+        p.sync(&quote_wrapper_swap_log(
+            token_in, token_out, amount_in, amount_out, block,
+        ))
+        .unwrap();
+    }
+
     #[test]
     fn real_block_26705255_swaps_match_in_sequence() {
-        // Two real Swapped events in block 26705255, logIndex 1072 then 1129.
-        // The first is cbBTC->USDC; the second is WBTC->USDC and its quote must
-        // see the USDC vault balance already reduced by the first.
+        // Two real Kipseli swaps in block 26705255 (quoteWrapper events at
+        // logIndex 1072 then 1129). The first is cbBTC->USDC; the second is
+        // WBTC->USDC and its quote must see the USDC vault balance already
+        // reduced by the first.
         let mut cb = current_snapshot_fixture(CBBTC);
         assert_eq!(
             cb.quote_exact_in(CBBTC, USDC, U256::from(9_175_764u64)),
             Some(U256::from(4_557_183_750u64))
         );
-        cb.sync(&snapshot_swapped_log(
+        apply_swap_logs(
+            &mut cb,
             CBBTC,
             USDC,
             U256::from(9_175_764u64),
             U256::from(4_557_183_750u64),
-        ))
-        .unwrap();
+            26_705_255,
+        );
 
         let mut wbtc = current_snapshot_fixture(WBTC);
-        wbtc.sync(&snapshot_swapped_log(
+        apply_swap_logs(
+            &mut wbtc,
             CBBTC,
             USDC,
             U256::from(9_175_764u64),
             U256::from(4_557_183_750u64),
-        ))
-        .unwrap();
+            26_705_255,
+        );
         assert_eq!(
             wbtc.quote_exact_in(WBTC, USDC, U256::from(794_813u64)),
             Some(U256::from(394_727_199u64))
@@ -1155,33 +1290,148 @@ mod tests {
     }
 
     #[test]
-    fn swapped_updates_vault_balances() {
+    fn swap_transfers_and_quote_wrapper_event_update_vault_and_used() {
         let mut p = fixture();
         let before0 = p.vault_balance0;
         let before1 = p.vault_balance1;
-        let topics = vec![
-            KIPSELI_SWAPPED_EVENT,
-            address_topic(Address::from([1u8; 20])),
-            address_topic(WETH),
-            address_topic(USDC),
-        ];
-        let mut data = Vec::new();
-        data.extend_from_slice(&U256::from(10u8).to_be_bytes::<32>());
-        data.extend_from_slice(&U256::from(20u8).to_be_bytes::<32>());
-        data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
-        let log = Log {
-            inner: alloy::primitives::Log {
-                address: KIPSELI_VENUE_ADDRESS,
-                data: LogData::new_unchecked(topics, data.into()),
-            },
-            block_number: Some(26_700_137),
-            ..Default::default()
-        };
-        p.sync(&log).unwrap();
+        apply_swap_logs(
+            &mut p,
+            WETH,
+            USDC,
+            U256::from(10u8),
+            U256::from(20u8),
+            26_700_137,
+        );
         // token0=USDC, token1=WETH. tokenIn WETH adds to token1; tokenOut USDC
-        // subtracts from token0.
+        // subtracts from token0. WETH is this fixture's token1, so used[WETH]
+        // lives in block_used1.
         assert_eq!(p.vault_balance0, before0 - U256::from(20u8));
         assert_eq!(p.vault_balance1, before1 + U256::from(10u8));
+        assert_eq!(p.used_block, Some(26_700_137));
+        assert_eq!(p.block_used1, U256::from(10u8));
+    }
+
+    #[test]
+    fn quote_wrapper_swap_event_alone_only_updates_used_not_vault_balance() {
+        let mut p = current_snapshot_fixture(CBBTC);
+        let before0 = p.vault_balance0;
+        let before1 = p.vault_balance1;
+        p.sync(&quote_wrapper_swap_log(
+            USDC,
+            CBBTC,
+            U256::from(3_995_343_743u64),
+            U256::from(8_168_442u64),
+            26_712_241,
+        ))
+        .unwrap();
+        assert_eq!(p.vault_balance0, before0);
+        assert_eq!(p.vault_balance1, before1);
+        assert_eq!(p.used_block, Some(26_712_241));
+        assert_eq!(p.block_used0, U256::from(3_995_343_743u64));
+    }
+
+    #[test]
+    fn transfer_at_or_before_vault_snapshot_block_is_not_replayed() {
+        let mut p = current_snapshot_fixture(CBBTC);
+        p.vault_snapshot_block = 100;
+        let before = p.vault_balance0;
+        let recipient = Address::from([0x55u8; 20]);
+        // Block 100 is already included in the snapshot → must be ignored.
+        p.sync(&vault_transfer_log(
+            USDC,
+            p.vault,
+            recipient,
+            U256::from(5u64),
+            100,
+        ))
+        .unwrap();
+        assert_eq!(p.vault_balance0, before);
+        // Block 101 happened after the snapshot → applied once.
+        p.sync(&vault_transfer_log(
+            USDC,
+            p.vault,
+            recipient,
+            U256::from(5u64),
+            101,
+        ))
+        .unwrap();
+        assert_eq!(p.vault_balance0, before - U256::from(5u64));
+    }
+
+    #[test]
+    fn non_swap_vault_transfer_updates_balance_without_touching_used() {
+        let mut p = current_snapshot_fixture(CBBTC);
+        let before0 = p.vault_balance0;
+        let before1 = p.vault_balance1;
+        p.sync(&vault_transfer_log(
+            USDC,
+            p.vault,
+            Address::from([0x55u8; 20]),
+            U256::from(123u64),
+            26_712_241,
+        ))
+        .unwrap();
+        assert_eq!(p.vault_balance0, before0 - U256::from(123u64));
+        assert_eq!(p.vault_balance1, before1);
+        assert_eq!(p.block_used0, U256::ZERO);
+        assert_eq!(p.block_used1, U256::ZERO);
+        assert_eq!(p.used_block, None);
+    }
+
+    #[test]
+    fn quote_wrapper_only_swap_updates_vault_balance_and_same_block_used() {
+        // Real quoteWrapper event from block 26712241: USDC 3,995,343,743 ->
+        // cbBTC 8,168,442. This swap bypassed KipseliPropAMMWrapper and has no
+        // wrapper `Swapped`; the vault cbBTC balance fell from 191,991,137 at
+        // block 26712230 to 183,822,695 at block 26712244.
+        let mut p = current_snapshot_fixture(CBBTC);
+        p.lane_block = Some(26_712_241);
+        p.vault_balance1 = U256::from(191_991_137u64);
+        let before_usdc = p.vault_balance0;
+        apply_swap_logs(
+            &mut p,
+            USDC,
+            CBBTC,
+            U256::from(3_995_343_743u64),
+            U256::from(8_168_442u64),
+            26_712_241,
+        );
+        assert_eq!(p.vault_balance1, U256::from(183_822_695u64));
+        assert_eq!(p.vault_balance0, before_usdc + U256::from(3_995_343_743u64));
+        assert_eq!(p.used_block, Some(26_712_241));
+        assert_eq!(p.block_used0, U256::from(3_995_343_743u64));
+
+        // The quote's vault cap now uses the refreshed cbBTC balance.
+        let amount = U256::from(100_000_000_000u64); // 100,000 USDC
+        assert!(p.quote_exact_in_pre_cap(USDC, CBBTC, amount).unwrap() > p.vault_balance1);
+        assert_eq!(
+            p.quote_exact_in(USDC, CBBTC, amount),
+            Some(U256::from(183_822_695u64))
+        );
+    }
+
+    #[test]
+    fn wrapper_swapped_event_does_not_double_count_quote_wrapper_ledger() {
+        let mut p = current_snapshot_fixture(CBBTC);
+        p.vault_balance1 = U256::from(191_991_137u64);
+        let before_usdc = p.vault_balance0;
+        let amount_in = U256::from(3_995_343_743u64);
+        let amount_out = U256::from(8_168_442u64);
+        apply_swap_logs(&mut p, USDC, CBBTC, amount_in, amount_out, 26_712_241);
+        let after_usdc = p.vault_balance0;
+        let after_cbbtc = p.vault_balance1;
+        assert_eq!(after_cbbtc, U256::from(183_822_695u64));
+
+        // The wrapper path emits both events; the wrapper `Swapped` must only
+        // be a duplicate and must not debit the vault a second time.
+        p.sync(&wrapper_swapped_log(
+            USDC, CBBTC, amount_in, amount_out, 26_712_241,
+        ))
+        .unwrap();
+        assert_eq!(p.vault_balance0, after_usdc);
+        assert_eq!(p.vault_balance1, after_cbbtc);
+        assert_eq!(p.block_used0, amount_in);
+        assert_eq!(before_usdc + amount_in, after_usdc);
     }
 
     fn adjuster_log(topic0: B256, extra_topics: Vec<B256>, data: Vec<u8>) -> Log {
@@ -1209,6 +1459,15 @@ mod tests {
         );
         p.sync(&log).unwrap();
         assert_eq!(p.bad_penalty_in_1m, U256::from(1_400_000u64));
+    }
+
+    #[test]
+    fn sync_events_use_quote_wrapper_swap_not_wrapper_swapped() {
+        let events = fixture().sync_events();
+        assert_eq!(events.len(), 4);
+        assert!(events.contains(&KIPSELI_QUOTE_WRAPPER_SWAP_EVENT));
+        assert!(events.contains(&KIPSELI_ERC20_TRANSFER_EVENT));
+        assert!(!events.contains(&KIPSELI_SWAPPED_EVENT));
     }
 
     #[test]

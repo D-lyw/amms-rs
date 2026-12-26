@@ -47,7 +47,7 @@ virtual_address = keccak256(abi.encode("KipseliProp", quoteEngine, sorted(token0
 
 | 字段 | 来源/用途 |
 |---|---|
-| `venue: Address` | wrapper（`Swapped` emitter、`quote`/`getPairs`） |
+| `venue: Address` | wrapper（`quote`/`swap`/`getPairs`；`Swapped` emitter，但不是完整账本源） |
 | `quote_wrapper`, `quote_engine`, `adjuster`, `prop_amm`, `vault`, `oracle` | 部署地址；init 读可配置项并校验常量 |
 | `token0`, `token1`, `decimals0`, `decimals1` | 排序 token + ERC20 decimals |
 | `chunk_index: u8` | engine `getListedTokens()` 中的下标 |
@@ -62,8 +62,9 @@ virtual_address = keccak256(abi.encode("KipseliProp", quoteEngine, sorted(token0
 | `curve_resolution: U256` | `adjuster.CURVE_RESOLUTION()`（当前 1e18） |
 | `bad_penalty_in_1m: U256` | init 读 `badPenaltyIn1M()`；**动态**，`BadPenaltySet` 事件更新；用于 bad 方向斜率 |
 | `min_slippage_in_bps: i64` | `minSlippageInBps()`（当前 -3）；bonus 超过该 bps 上限时链上 revert |
-| `vault_balance0/1` | vault 的 token0/token1 余额；init 读，Swapped 增量、simulate_mut 更新 |
-| `block_used0/1: U256`, `used_block: Option<u64>` | quoteEngine 的 per-block `used[tokenIn]`；`Swapped.amountIn`/`simulate_swap_mut` 累加，`used_block==lane_block` 时才用于报价，否则视为 0（新 block 清零） |
+| `vault_balance0/1` | vault 的 token0/token1 余额；init 读，ERC20 `Transfer` 账本增量、simulate_mut 更新 |
+| `vault_snapshot_block: u64` | 最近一次 `balanceOf(vault)` 快照块 S（init_batch 写入）；`block <= S` 的 Transfer 已含在快照内必须跳过，防同块晚到日志/维护竞态重放。账本 = `snapshot(S) + Σ Transfer(block > S)` |
+| `block_used0/1: U256`, `used_block: Option<u64>` | quoteEngine 的 per-block `used[tokenIn]`；quoteWrapper swap 事件的 `amountIn` / `simulate_swap_mut` 累加，`used_block==lane_block` 时才用于报价，否则视为 0（新 block 清零） |
 | `virtual_address`, `chain_id`, `created_block`, `last_synced_block` | StateSpace 身份与水位 |
 | `processed_head: Option<Arc<AtomicU64>>`, `target_block: Arc<AtomicU64>` | 与其它 Titan 池相同，serde skip |
 
@@ -167,21 +168,39 @@ freshness + 两边 vault 余额非零。
 
 ## 7. 事件 / 缓存
 
-- wrapper `Swapped`：`topics[2]=tokenIn`、`topics[3]=tokenOut`；
-  `data.low[0..32]=amountIn`，`data[32..64]=amountOut`；更新 vault 两个余额。
-  因为 shared vault，每池维护自己两 token 的余额副本（同 Tempest）；resolver
-  将 Swapped **路由到该 venue 的全部四个 Kipseli 池**（USDC 是共享的，只路由
-  本 pair 会让另外三个池的 cap 余额过期）。
+- **ERC20 `Transfer`**（topic0 `ddf252ad…23b3ef`，token 合约 emit）是 vault
+  余额的**权威实时账本**：`sync` 在 `topic0 == Transfer` 时按
+  `from == vault || to == vault` 更新对应 token 余额（`from==vault` 减，
+  `to==vault` 加；vault→vault 是 no-op）。它覆盖全部 swap 结算（wrapper、直接
+  propAMM、直接 quoteWrapper）与非 swap 的直接转账。`init_batch` 记
+  `vault_snapshot_block = S`；`block <= S` 的 Transfer 已含在 `balanceOf` 快照内，
+  直接跳过（快照 anchor 守卫），避免快照与同块晚到日志重放双计。
+  因为 shared vault，每池维护自己两 token 的余额副本；`resolve_vault_transfer_targets`
+  按 `log.address == token0|token1` + from/to==vault 路由到所有相关 Kipseli 池
+  （共享 vault 的 USDC 变更要 fan-out 到全部四个池）。
+- **quoteWrapper swap 事件**（topic0 `0xa441699e…c5b0`，无 indexed 参数，
+  `data` 的前 4 个 word 依次是 `tokenIn, tokenOut, amountIn, amountOut`）：
+  全部 Kipseli swap 入口都会发它，**只用于推进同块 `used[tokenIn]`**（按
+  `amountIn`、命中 tokenIn 的池才记账）。`sync` 在
+  `log.address() == quote_wrapper` 时读它；**不再改 vault 余额**（余额已由
+  Transfer 更新，否则双计）。resolver `resolve_kipseli_targets` 按
+  `pool.quote_wrapper == log.address` fan-out 到共享该 wrapper 的全部池。
+- wrapper `Swapped`（`topics[2]=tokenIn`、`topics[3]=tokenOut`，`data[0..32]=
+  amountIn`、`data[32..64]=amountOut`）：**只覆盖 wrapper 入口**，直接 propAMM /
+  quoteWrapper swap 不发它。`sync_events` / query address / resolver 都不再订阅
+  它；wrapper 路径会同时发两条，若都记账会双扣。
 - adjuster `BadPenaltySet(uint256,address)`（`0xa270…`）：全局 parameter，路由到
   同 adjuster 的全部池，`sync` 把 `bad_penalty_in_1m` 写入 data[0..32]。
 - adjuster `CurveSet(address,int256,int256,address)`（`0xab01…`）：topic1=base，
   data=A,B，路由到 `base_token()==topic1` 的单池，更新 `slippage_a/b`。
 - 没有 paused 事件；没有 lane update 事件（PUR `updateState` 无 log）。
-- resolver `resolve_kipseli_targets` 同时处理 wrapper(Swapped) 和 adjuster 两个
-  动态参数事件；**不能只按 address 直接命中后分流**（key 是虚拟地址）。
+- resolver `resolve_kipseli_targets` 处理 quoteWrapper swap 和 adjuster 两个
+  动态参数事件；ERC20 Transfer 走共享的 `resolve_vault_transfer_targets`
+  （与 Fermi 并集，因为共用 Transfer topic）。**不能只按 address 直接命中
+  后分流**（key 是虚拟地址）。
 - `SyncAction::Resync` 不在普通事件上触发；无状态事件。
-- 同块除了 `Swapped` 的 vault 余额更新，还必须用 `amountIn` 推进 tokenIn 的
-  `block_used`。quoteEngine 的 stage1 变为
+- 同块除了 ERC20 Transfer 的 vault 余额更新，还必须用 quoteWrapper swap 事件的
+  `amountIn` 推进 tokenIn 的 `block_used`。quoteEngine 的 stage1 变为
   `Stage0(used+amount) - Stage0(used)`（两次整数 floor 后相减），所以同块顺序
   不能交换。`simulate_swap_mut` 也要推进 used；新 block 用 `used_block != lane_block`
   自动回到 0。Titan snapshot 的 stateDiff 里没有该字段，但链上 engine 会读它
@@ -190,9 +209,10 @@ freshness + 两边 vault 余额非零。
 ## 8. StateSpace 接线
 
 - `insert_amm` 和 `attach_fermi_processed_head`：为 Kipseli 绑定 `realtime_head`。
-- `build_query_chunks`：`AMM::KipseliPropPool(p)` 同时加入 `p.venue` 与
-  `p.adjuster` 到 `topic_addresses`；`sync_events` 返回 Swapped、BadPenaltySet、
-  CurveSet 三个 topic。
+- `build_query_chunks`：`AMM::KipseliPropPool(p)` 同时加入 `p.quote_wrapper`、
+  `p.token0`、`p.token1` 与 `p.adjuster` 到 `topic_addresses`；`sync_events`
+  返回 quoteWrapper swap、ERC20 Transfer、BadPenaltySet、CurveSet 四个 topic
+  （不订阅 wrapper `Swapped`）。
 - `resolve_log` 分支：在 Stelaxis/Tempest 分支附近加
   `resolve_kipseli_targets`。
 - `titan_consumer`：`pool_requires_titan_stream`、`titan_pool_addresses`、
@@ -203,21 +223,25 @@ freshness + 两边 vault 余额非零。
   会周期重读 chain tier/adjuster/vault/decimals/PUR 并 init。**不是专用的 lane
   reconcile**；reinit 会清 `lane_slot/lane_block` 等下一份 Titan 快照。详见
   protocol §10。
-- 同时别把兜底理解成“只靠 Titan 流”：vault 余额/used 来自 Swapped，A/badPenalty
-  来自 adjuster 事件；target/caps/min/tier 由上述通用 maintenance reinit 重读。
+- 同时别把兜底理解成“只靠 Titan 流”：vault 余额来自 ERC20 Transfer，used 来自
+  quoteWrapper swap 事件，A/badPenalty 来自 adjuster 事件；target/caps/min/tier
+  由上述通用 maintenance reinit 重读。
 
 ## 9. 验收结果（2026-12-25）
 
-1. `cargo test --lib kipseli_prop`：**22/22**。覆盖 types、lane/虚拟地址、
+1. `cargo test --lib kipseli_prop`：**28/28**。覆盖 types、lane/虚拟地址、
    freshness、Titan pairSequences、tier/adjuster 数学、minSlippage、动态事件、
-   same-block used、Swapped 账本、exact-out、真实 block 回归。
+   same-block used、ERC20 Transfer vault 账本、quoteWrapper used 账本、
+   exact-out、真实 block 回归，以及 block 26712241 quoteWrapper-only swap 与
+   双事件不重复记账。
 2. 四 token 对拍（block 26705255，26 个卖/买点）逐位一致。
 3. `tests/kipseli_prop/fork_swap.rs`：mainnet fork 上真实 `swap(...)` 10/10
    逐位一致（4 pair × 双向 + block 26705255 两个真实 Swapped）。
 4. `tests/kipseli_prop/used_volume.rs`：block 26705386 的 used=2,585,727
    三个真实 quote 逐位一致。
 5. `tests/kipseli_prop/event_routing.rs`：2 个 StateSpace 路由测试通过
-   （shared vault 的 Swapped；全局 BadPenaltySet / 单 base CurveSet）。
+   （shared vault 的 ERC20 Transfer 与 quoteWrapper used；全局 BadPenaltySet /
+   单 base CurveSet；并验证 wrapper `Swapped` 不再被路由，避免双计数）。
 6. `tests/kipseli_prop/live_sync.rs`：300s Titan v2 WS（ignored）最终
     `snapshots=67, kipseli_snapshots=48, lanes_applied=192, swapped_logs=2,
    samples=32, quotes_checked=192, quote_mismatches=0, pair_dirs=8`;
@@ -228,8 +252,9 @@ freshness + 两边 vault 余额非零。
 - 只支持 Ethereum 主网；没有 Base 签名路径。
 - `quoteEngine`、`quoteWrapper`、`adjuster` 字节码未验证；升级后需重测。
 - 当前 B=0；若 admin 设置非零 B 未解释（当前 B 上下限均 0）。
-- 同块 `used[tokenIn]` 以 `Swapped.amountIn` 重建（block 26705386/26705255 实测）；
-  未观测到非 Swapped 途径修改它。不监听动态参数事件则 A/badPenalty 会过期。
+- vault 余额以 ERC20 `Transfer` 为准（含非 swap 直接转账）；同块 `used[tokenIn]`
+  以 quoteWrapper swap 事件的 `amountIn` 重建（block 26705386/26705255 实测），
+  未观测到非 swap 事件途径修改它。不监听动态参数事件则 A/badPenalty 会过期。
 - 无专用 lane reconcile；已接通用 maintenance coverage（默认360s，`sync_all_pools`
   →`batch::init_batch`），可覆盖 vault 直接转账、admin 改 target/caps/tier 等
   chain-readable drift。但它会暂时清 lane 等下个 Titan snapshot，且无法重读

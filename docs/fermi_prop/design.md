@@ -96,10 +96,21 @@ src/amms/fermi_prop/
 3. **PairActiveSet**：更新 active。
 4. **ERC20 Transfer**：维护 vault_balances 台账；`vault` 的余额是 swap 模拟/容量
    的关键输入。
+   **StateSpace 接线（2026-12-26 review 修复）**：Fermi 的 key 是虚拟子池地址，
+   而 Transfer 由 token 合约 emit、`Swapped` 由 Router emit、`PairActiveSet` 由
+   Oracle emit。必须同时在 `build_query_chunks` 注册
+   `token_a/token_b/router_address/oracle_address`，并有 `resolve_fermi_targets`
+   （Swapped/PairActiveSet）与共享的 `resolve_vault_transfer_targets`
+   （Fermi + Kipseli 并集，`else if` 链不能只命中一个）。此前只有 `sync_events`、
+   地址与 resolver 都缺失 → 三类事件从未到达池子，vault/active/last_trade 只能靠
+   init/maintenance（`reconcile_lanes` 只读 lane）。回归见
+   `tests/fermi_prop/event_routing.rs`。
 5. **链上 reconcile**：`titan_consumer::reconcile_lanes` 每 `reconcile_interval`
    (默认现在 300s，可配) 读每个 Fermi pair 的 price/meta 2 个 storage slot；
    `lane.update_block > local` 才 `apply_titan_lane`。它只是状态一致性兜底；
-   Titan 流缺失时 freshness gate 会拒绝旧报价。
+   Titan 流缺失时 freshness gate 会拒绝旧报价。它**不读 vault 余额 / active /
+   last_trade**，这些靠上面的 Transfer / Swapped / PairActiveSet 事件账本与
+   maintenance 的 `init_batch` 快照。
 6. **hooks**：snapshot 应用后 `hooks.notify(affected)` 与实时路径一致。
 
 ### 已实现验证

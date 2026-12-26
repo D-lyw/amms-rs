@@ -2006,11 +2006,28 @@ impl<N, P> StateSpaceManager<N, P> {
                     }
                 }
                 AMM::KipseliPropPool(p) => {
-                    // Swapped is emitted by KipseliPropAMMWrapper, and the
-                    // dynamic badPenalty/curve updates by adjuster.
+                    // quoteWrapper 的 swap 事件只推进 same-block used（覆盖全部
+                    // swap 入口）；vault 余额以 ERC20 Transfer（token 合约）为
+                    // 权威账本（含非 swap 直接转账），所以 token 地址也要注册。
+                    // adjuster 负责 badPenalty/curve 动态参数。
                     if has_events {
-                        topic_addresses.insert(p.venue);
+                        topic_addresses.insert(p.quote_wrapper);
                         topic_addresses.insert(p.adjuster);
+                        topic_addresses.insert(p.token0);
+                        topic_addresses.insert(p.token1);
+                    }
+                }
+                AMM::FermiPropPool(p) => {
+                    // Fermi 的 lane 来自 Titan，但 vault 余额由 ERC20
+                    // Transfer 账本维护（token 合约 emit）、同块 last-trade 由
+                    // Router Swapped 维护、active 由 Oracle PairActiveSet 维护。
+                    // 这些 emitter 都不是 StateSpace key（key 是虚拟子池地址），
+                    // 只加 sync_events 不够，地址必须进 query chunk。
+                    if has_events {
+                        topic_addresses.insert(p.router_address);
+                        topic_addresses.insert(p.oracle_address);
+                        topic_addresses.insert(p.token_a);
+                        topic_addresses.insert(p.token_b);
                     }
                 }
                 AMM::GoliathPropPool(p) => {
@@ -3284,29 +3301,34 @@ impl StateSpace {
         (!targets.is_empty()).then_some(targets)
     }
 
-    /// Kipseli wrapper emits `Swapped` for every USDC pair, while all pools
-    /// share one vault. Route it to all Kipseli pools of that venue: each pool
-    /// updates whichever of its two token balances the event touches (USDC is
-    /// common, so a WETH/USDC swap must also refresh USDT/USDC's USDC cache).
+    /// Kipseli `quoteWrapper` emits its swap event for every USDC pair, while
+    /// all pools share one vault. Route it to all Kipseli pools using that
+    /// quoteWrapper so the pool(s) holding `tokenIn` record the same-block
+    /// `used[tokenIn]` (USDC-swap events also reach the other pairs, which
+    /// ignore them for used). Vault balances themselves come from ERC20
+    /// `Transfer` (`resolve_vault_transfer_targets`), not from this event.
+    /// The wrapper `Swapped` event is NOT routed: it misses direct
+    /// propAMM/quoteWrapper swaps and would double-count alongside the
+    /// quoteWrapper event / Transfer ledger.
     fn resolve_kipseli_targets(
         &self,
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
         use crate::amms::kipseli_prop::{
-            KIPSELI_BAD_PENALTY_SET_EVENT, KIPSELI_CURVE_SET_EVENT, KIPSELI_SWAPPED_EVENT,
+            KIPSELI_BAD_PENALTY_SET_EVENT, KIPSELI_CURVE_SET_EVENT,
+            KIPSELI_QUOTE_WRAPPER_SWAP_EVENT,
         };
 
         let topic0 = *topics.first()?;
-        if topic0 == KIPSELI_SWAPPED_EVENT {
-            if topics.len() < 4 {
-                return None;
-            }
+        if topic0 == KIPSELI_QUOTE_WRAPPER_SWAP_EVENT {
             let targets: Vec<Address> = self
                 .state
                 .iter()
                 .filter_map(|(pool_address, amm)| match amm.as_ref() {
-                    AMM::KipseliPropPool(pool) if pool.venue == log_address => Some(*pool_address),
+                    AMM::KipseliPropPool(pool) if pool.quote_wrapper == log_address => {
+                        Some(*pool_address)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -3389,6 +3411,119 @@ impl StateSpace {
         // router 命中但本 state 没有对应 pair：消费掉该 log，避免落入通用
         // topics[1] 解析分支（topic[1] 是 sender，不是 pool id）。
         Some(targets)
+    }
+
+    /// Resume Fermi Router `Swapped` / Oracle `PairActiveSet` logs to virtual
+    /// pair pools. The emitters are router/oracle, never the StateSpace key.
+    fn resolve_fermi_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::fermi_prop::{FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_SWAPPED_EVENT};
+
+        let topic0 = *topics.first()?;
+        if topic0 == FERMI_SWAPPED_EVENT {
+            if topics.len() < 4 {
+                return None;
+            }
+            let token_in = Address::from_word(topics[2]);
+            let token_out = Address::from_word(topics[3]);
+            let has_router = self.state.iter().any(|(_, amm)| {
+                matches!(amm.as_ref(), AMM::FermiPropPool(pool) if pool.router_address == log_address)
+            });
+            if !has_router {
+                return None;
+            }
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                    AMM::FermiPropPool(pool)
+                        if pool.router_address == log_address
+                            && ((pool.token_a == token_in && pool.token_b == token_out)
+                                || (pool.token_a == token_out && pool.token_b == token_in)) =>
+                    {
+                        Some(*pool_address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            // 识别到所有 pool 的 router 就消费掉该 log（pair 不在本地也要
+            // 终止分发，不能落到通用 topic[1] 解析分支）。
+            return Some(targets);
+        }
+
+        if topic0 == FERMI_PAIR_ACTIVE_SET_EVENT {
+            if topics.len() < 3 {
+                return None;
+            }
+            let base = Address::from_word(topics[1]);
+            let quote = Address::from_word(topics[2]);
+            let has_oracle = self.state.iter().any(|(_, amm)| {
+                matches!(amm.as_ref(), AMM::FermiPropPool(pool) if pool.oracle_address == log_address)
+            });
+            if !has_oracle {
+                return None;
+            }
+            let targets: Vec<Address> = self
+                .state
+                .iter()
+                .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                    AMM::FermiPropPool(pool)
+                        if pool.oracle_address == log_address
+                            && ((pool.token_a == base && pool.token_b == quote)
+                                || (pool.token_a == quote && pool.token_b == base)) =>
+                    {
+                        Some(*pool_address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            return Some(targets);
+        }
+
+        None
+    }
+
+    /// Vault token balances of Fermi / Kipseli are ERC20 balances; a Transfer is
+    /// emitted by a token contract and can touch every pool containing that
+    /// token whose vault is the from/to address. Both protocols share the
+    /// Transfer topic, so one resolver must return the union of their targets
+    /// (the dispatch chain is `else if`, not additive).
+    fn resolve_vault_transfer_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        if *topics.first()? != crate::amms::fermi_prop::ERC20_TRANSFER_EVENT {
+            return None;
+        }
+        if topics.len() < 3 {
+            return None;
+        }
+        let from = Address::from_word(topics[1]);
+        let to = Address::from_word(topics[2]);
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::FermiPropPool(pool)
+                    if (pool.token_a == log_address || pool.token_b == log_address)
+                        && (from == pool.vault_address || to == pool.vault_address) =>
+                {
+                    Some(*pool_address)
+                }
+                AMM::KipseliPropPool(pool)
+                    if (pool.token0 == log_address || pool.token1 == log_address)
+                        && (from == pool.vault || to == pool.vault) =>
+                {
+                    Some(*pool_address)
+                }
+                _ => None,
+            })
+            .collect();
+        (!targets.is_empty()).then_some(targets)
     }
 
     /// Resolve MetaDEX03 Basic events emitted by non-pool contracts.
@@ -3724,6 +3859,12 @@ impl StateSpace {
                 self.resolve_kipseli_targets(address, log.topics())
             {
                 target_addresses.extend(kipseli_targets);
+            } else if let Some(fermi_targets) = self.resolve_fermi_targets(address, log.topics()) {
+                target_addresses.extend(fermi_targets);
+            } else if let Some(vault_transfer_targets) =
+                self.resolve_vault_transfer_targets(address, log.topics())
+            {
+                target_addresses.extend(vault_transfer_targets);
             } else if let Some(metadex_basic_targets) =
                 self.resolve_metadex_basic_targets(address, log.topics())
             {
