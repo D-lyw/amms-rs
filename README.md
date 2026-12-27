@@ -47,6 +47,7 @@ Implements fully-replicated swap calculation logic for each supported protocol. 
 | **Goliath propAMM** | Ethereum per-pair Vault + PriceEngine | Inventory-skewed integer pricing, Titan v2 stateOverride quotes + Swapped vault ledger ([docs](docs/goliath_prop/README.md)) |
 | **MetaDEX03 (Aero)** | Basic (Stable/Volatile), Slipstream V3 | New-generation Aero pools; pluggable dynamic swap-fee hook ([Basic](src/amms/metadex_basic/README.md), [Slipstream V3](src/amms/metadex_slipstream_v3/README.md)) |
 | **Kipseli PropAMM** | Ethereum mainnet, USDC pairs | Titan lane tier-integral quote + inventory path skew ([docs](docs/kipseli_prop/README.md)) |
+| **bopAMM PropAMM** | Ethereum mainnet, asset/USDC direct pairs | Multi-maker discrete ladder (storage FIFO + k-way merge, per-maker minLots); Titan stateOverride + MakerFill same-block deduction ([docs](docs/bopamm_prop/README.md)) |
 
 ---
 

@@ -2017,6 +2017,14 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.token1);
                     }
                 }
+                AMM::BopAmmPropPool(p) => {
+                    // MakerFill/Paused/Unpaused are emitted by BopAmm (venue);
+                    // StateSpace keys are virtual pair addresses, so the venue
+                    // itself must be in the topic query set.
+                    if has_events {
+                        topic_addresses.insert(p.venue);
+                    }
+                }
                 AMM::FermiPropPool(p) => {
                     // Fermi 的 lane 来自 Titan，但 vault 余额由 ERC20
                     // Transfer 账本维护（token 合约 emit）、同块 last-trade 由
@@ -3052,6 +3060,9 @@ impl StateSpace {
         if let AMM::KipseliPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::BopAmmPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         if let AMM::GoliathPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
@@ -3075,6 +3086,9 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::KipseliPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
+            if let AMM::BopAmmPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::GoliathPropPool(pool) = Arc::make_mut(amm) {
@@ -3265,6 +3279,56 @@ impl StateSpace {
             .collect();
         // swap 已识别但本地无对应 pair 时返回空 targets（消费掉这条 log，不再
         // 落进通用的 topic[1] 解析分支）。
+        Some(targets)
+    }
+
+    /// BopAmm emits `MakerFill` (per maker, per USDC leg) and
+    /// `Paused`/`Unpaused` at the BopAmm venue; StateSpace keys are virtual
+    /// direct-pair addresses.  Fan out to every BopAmm pool sharing the venue;
+    /// each pool's `sync` filters by its own base token.
+    fn resolve_bopamm_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::bopamm_prop::{
+            BOPAMM_MAKER_FILL_EVENT, BOPAMM_PAUSED_EVENT, BOPAMM_UNPAUSED_EVENT,
+        };
+        let topic0 = topics.first()?;
+        if *topic0 != BOPAMM_MAKER_FILL_EVENT
+            && *topic0 != BOPAMM_PAUSED_EVENT
+            && *topic0 != BOPAMM_UNPAUSED_EVENT
+        {
+            return None;
+        }
+        let has_venue = self.state.values().any(|amm| {
+            matches!(amm.as_ref(), AMM::BopAmmPropPool(pool) if pool.venue == log_address)
+        });
+        if !has_venue {
+            return None;
+        }
+        let is_maker_fill = *topic0 == BOPAMM_MAKER_FILL_EVENT && topics.len() >= 4;
+        let (token_in, token_out) = if is_maker_fill {
+            (Address::from_word(topics[2]), Address::from_word(topics[3]))
+        } else {
+            (Address::ZERO, Address::ZERO)
+        };
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::BopAmmPropPool(pool) if pool.venue == log_address => {
+                    if is_maker_fill {
+                        let covers = (pool.token0 == token_in && pool.token1 == token_out)
+                            || (pool.token0 == token_out && pool.token1 == token_in);
+                        covers.then_some(*pool_address)
+                    } else {
+                        Some(*pool_address)
+                    }
+                }
+                _ => None,
+            })
+            .collect();
         Some(targets)
     }
 
@@ -3842,6 +3906,10 @@ impl StateSpace {
             let mut target_addresses: Vec<Address> = Vec::new();
             if direct_hit {
                 target_addresses.push(address);
+            } else if let Some(bopamm_targets) =
+                self.resolve_bopamm_targets(address, log.topics())
+            {
+                target_addresses.extend(bopamm_targets);
             } else if let Some(goliath_targets) =
                 self.resolve_goliath_targets(address, log.topics())
             {
@@ -5615,5 +5683,130 @@ mod stelaxis_event_routing_tests {
             panic!("not Stelaxis");
         };
         assert_eq!(other.same_block_sell_used, U256::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod bopamm_event_routing_tests {
+    use super::*;
+    use crate::amms::bopamm_prop::{
+        BopAmmBook, BopAmmLevel, BopAmmMaker, BopAmmPropPool, BOPAMM_MAKER_FILL_EVENT,
+        BOPAMM_PAUSED_EVENT, BOPAMM_UNPAUSED_EVENT, BOPAMM_USDC_ADDRESS,
+        BOPAMM_VENUE_ADDRESS,
+    };
+    use alloy::primitives::{address, Bytes, LogData, U256};
+    use alloy::rpc::types::eth::Log;
+
+    const BLOCK: u64 = 1_001;
+
+    fn address_topic(a: Address) -> B256 {
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(a.as_slice());
+        B256::from(w)
+    }
+
+    fn maker() -> BopAmmMaker {
+        let mut m = BopAmmMaker::default();
+        m.maker_id = 1;
+        m.base_price_ticks = 100_000;
+        m.lot_size_like();
+        m
+    }
+
+    impl BopAmmMaker {
+        fn lot_size_like(&mut self) {
+            self.asks[0] = BopAmmLevel { offset_ticks: 0, lots: 100 };
+            self.bids[0] = BopAmmLevel { offset_ticks: 0, lots: 100 };
+        }
+    }
+
+    fn pool(base: Address, asset_id: u8) -> BopAmmPropPool {
+        let mut p = BopAmmPropPool::new(BOPAMM_VENUE_ADDRESS, base, BOPAMM_USDC_ADDRESS);
+        p.asset_id = asset_id;
+        p.decimals0 = 6;
+        p.decimals1 = 18;
+        p.tick_size = 10_000;
+        p.lot_size = U256::from(1_000_000_000_000_000u64);
+        p.book = Some(BopAmmBook {
+            update_timestamp: 0,
+            num_slots: 2,
+            makers: vec![maker()],
+        });
+        p.lane_block = Some(BLOCK);
+        p
+    }
+
+    #[test]
+    fn maker_fill_routes_and_deducts_only_matching_asset_pool() {
+        let usdc = BOPAMM_USDC_ADDRESS;
+        let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let wbtc = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+        let mut state = StateSpace::default();
+        let p1 = pool(weth, 1);
+        let p2 = pool(wbtc, 2);
+        let a1 = p1.address();
+        let a2 = p2.address();
+        state.insert_amm(AMM::BopAmmPropPool(p1));
+        state.insert_amm(AMM::BopAmmPropPool(p2));
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&U256::from(1_000_000u64).to_be_bytes::<32>());
+        data.extend_from_slice(&U256::from(1_000_000_000_000_000u128).to_be_bytes::<32>());
+        let topics = vec![
+            BOPAMM_MAKER_FILL_EVENT,
+            B256::from(U256::from(1u64)),
+            address_topic(usdc),
+            address_topic(weth),
+        ];
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: BOPAMM_VENUE_ADDRESS,
+                data: LogData::new_unchecked(topics, Bytes::from(data)),
+            },
+            block_number: Some(BLOCK),
+            ..Default::default()
+        };
+
+        let targets = state
+            .resolve_bopamm_targets(BOPAMM_VENUE_ADDRESS, log.topics())
+            .expect("MakerFill must fan out to BopAmm virtual pools");
+        assert_eq!(targets, vec![a1]);
+
+        let (affected, _, _) = state.sync(&[log]).unwrap();
+        assert_eq!(affected, vec![a1]);
+        let AMM::BopAmmPropPool(p) = state.get(&a1).unwrap() else {
+            panic!("not BopAmm");
+        };
+        assert_eq!(p.book.as_ref().unwrap().makers[0].asks[0].lots, 99);
+        let AMM::BopAmmPropPool(other) = state.get(&a2).unwrap() else {
+            panic!("not BopAmm");
+        };
+        assert_eq!(other.book.as_ref().unwrap().makers[0].asks[0].lots, 100);
+
+        let pause = Log {
+            inner: alloy::primitives::Log {
+                address: BOPAMM_VENUE_ADDRESS,
+                data: LogData::new_unchecked(vec![BOPAMM_PAUSED_EVENT], Bytes::from(vec![0u8; 32])),
+            },
+            block_number: Some(BLOCK),
+            ..Default::default()
+        };
+        assert!(state.resolve_bopamm_targets(BOPAMM_VENUE_ADDRESS, pause.topics()).unwrap().len() == 2);
+        state.sync(&[pause]).unwrap();
+        let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else { panic!() };
+        let AMM::BopAmmPropPool(p2) = state.get(&a2).unwrap() else { panic!() };
+        assert!(p1.paused && p2.paused);
+
+        let unpause = Log {
+            inner: alloy::primitives::Log {
+                address: BOPAMM_VENUE_ADDRESS,
+                data: LogData::new_unchecked(vec![BOPAMM_UNPAUSED_EVENT], Bytes::from(vec![0u8; 32])),
+            },
+            block_number: Some(BLOCK),
+            ..Default::default()
+        };
+        state.sync(&[unpause]).unwrap();
+        let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else { panic!() };
+        assert!(!p1.paused);
     }
 }

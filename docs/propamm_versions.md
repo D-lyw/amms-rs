@@ -57,9 +57,13 @@
 | Goliath | 同上 | Engine WETH/USDT `0xb0b0c665e91c77caf6c593552392ca0de7f31c79` | `0x7302514d0ec0e85bc246578ea87d002e3e787f3a670f98492f962c43b6b72b76` | 4582 |
 | Goliath | 同上 | Engine WBTC/USDC `0xf7a7f3ddf45460ecc8d84a5b55547c8abd6656e0` | `0xc8985a3ec24035f1fd79aac896bc497028ad23613af84a402cfaf9aa135eb093` | 4630 |
 | Goliath | 同上 | Engine WBTC/USDT `0x1ed30d91ba249d922146ef725f723480c480dd94` | `0x115a1add1fbd34376487f95435b3cb697b20b19ebd97e066b1a80a62da9b3727` | 4630 |
+| bopAMM | 26700465 / 26713627 | BopAmm `0xB09AAA8933626d7E4C48D65dAd2D77021CFBCA9a` | `0xbae2a8ec2d449ec965078332fda882eec8d2097ea034a177cc2860a7b43e46d0` | 7453 |
+| bopAMM | 同上 | BopAmmRouter `0xB098881c587f623FAC85eAe60809bEE7A174CeE7` | `0xde103bb02cee9fe6e60ead1a1d9d7d079d4ff0ba751afbd817fa74dd92da6417` | 5404 |
+| bopAMM | 同上 | Pricing `0xb09999a44e3240193193be9dd99cc73c8cc945a6` | `0xbb16459ebfa29a02df6e294c624a56a5081e170a7f91c90650f04ca5b56b3dba` | 16621 |
 | shared | 26678637 / 26705588 | PrioUpdateRegistry `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` | 4085 |
 
 补充：
+- bopAMM 是 2026-12-26 补齐并已实现（`src/amms/bopamm_prop/`）：BopAmm Sourcify exact_match (matchId 51111361, solc 0.8.24 viaIR cancun)；Pricing/Router 未 verified。旧一代地址 `0xB09AaA…Dd76`/`0xB099…D03C` 不要用（codehash 不同）。当前 WETH lane 是多 maker（numSlots 4/5），不是前期文档的单 maker numSlots=2；详见 `bopamm_prop/protocol.md`。
 - Kipseli 的核心逻辑合约没有 EIP-1967 implementation slot（wrapper/propAMM/
   quoteWrapper/quoteEngine/adjuster/vault 均为 direct）。共享可选 `PropAMMRouter`
   (`0x4ddf...75e1`) 是 proxy：proxy hash `0x14d841456cb8f422abd2cda024e6cc2c50e08831e4a28564966ed5fabdbc1b9c`

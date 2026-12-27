@@ -12,6 +12,7 @@
 //!   本任务只校准 lane（`reconcile_lanes`）；
 //! - 变化检测：快照应用后 `hooks.notify(affected)`（与 realtime 路径一致）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,11 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::amms::amm::AMM;
+use crate::amms::bopamm_prop::titan::{
+    apply_titan_snapshot as apply_bopamm_titan_snapshot,
+    apply_titan_snapshot_with_parent_words as apply_bopamm_titan_snapshot_with_parent_words,
+};
+use crate::amms::bopamm_prop::{bopamm_lane_base, bopamm_slot_plus, BOPAMM_VENUE_ADDRESS};
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
 use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
 use crate::amms::goliath_prop::titan::apply_titan_snapshot as apply_goliath_titan_snapshot;
@@ -58,6 +64,8 @@ pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
             | AMM::StelaxisPropPool(_)
             | AMM::TempestPropPool(_)
             | AMM::KipseliPropPool(_)
+            | AMM::BopAmmPropPool(_)
+
             | AMM::GoliathPropPool(_)
     )
 }
@@ -73,16 +81,145 @@ async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
             | AMM::StelaxisPropPool(_)
             | AMM::TempestPropPool(_)
             | AMM::KipseliPropPool(_)
+            | AMM::BopAmmPropPool(_)
+
             | AMM::GoliathPropPool(_) => Some(*addr),
             _ => None,
         })
         .collect()
 }
 
-/// 将单个 overrides 快照应用到全部 Fermi pools，返回实际变化的地址。
+async fn bopamm_parent_word_map<N, P>(
+    state: &Arc<RwLock<StateSpace>>,
+    snapshot: &TitanOverridesSnapshot,
+    provider: &P,
+) -> HashMap<Address, Vec<U256>>
+where
+    N: Network,
+    P: Provider<N>,
+{
+    type Info = (
+        Address,
+        Address,
+        Address,
+        Address,
+        u8,
+        Address,
+        Address,
+        Option<u64>,
+        Option<Vec<U256>>,
+    );
+    let infos: Vec<Info> = {
+        let guard = state.read().await;
+        guard
+            .state
+            .iter()
+            .filter_map(|(addr, amm)| match amm.as_ref() {
+                AMM::BopAmmPropPool(pool) => Some((
+                    *addr,
+                    pool.venue,
+                    pool.pricing,
+                    pool.registry,
+                    pool.asset_id,
+                    pool.token0,
+                    pool.token1,
+                    pool.lane_block,
+                    pool.lane_base_words.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut parents = HashMap::new();
+    // Group cache misses by (registry, parent block) so all assets of one block
+    // share one bulk-SLOAD eth_call instead of 4-6 sequential getStorageAt calls.
+    let mut groups: HashMap<(Address, u64), Vec<(Address, Address, u8)>> = HashMap::new();
+    for (addr, venue, pricing, registry, asset_id, token0, token1, lane_block, cached) in infos {
+        let Some(venue_snapshot) = snapshot.venues.iter().find(|v| v.quote_address == venue) else {
+            continue;
+        };
+        let relevant = venue_snapshot.asset_pairs.iter().any(|p| {
+            (p.token_1 == token0 && p.token_2 == token1)
+                || (p.token_1 == token1 && p.token_2 == token0)
+        });
+        if !relevant {
+            continue;
+        }
+        let Some(target) = venue_snapshot.block_number.or(snapshot.block_number) else {
+            continue;
+        };
+        if lane_block == Some(target) {
+            if let Some(words) = cached {
+                parents.insert(addr, words);
+            }
+            continue;
+        }
+        let Some(parent) = target.checked_sub(1) else {
+            continue;
+        };
+        groups
+            .entry((registry, parent))
+            .or_default()
+            .push((addr, pricing, asset_id));
+    }
+
+    for ((registry, parent), group) in groups {
+        let mut slots = Vec::with_capacity(group.len() * 6);
+        for (_, pricing, asset_id) in &group {
+            let base = bopamm_lane_base(*pricing, *asset_id);
+            for i in 0..6u8 {
+                slots.push(bopamm_slot_plus(base, i));
+            }
+        }
+        let words = match super::super::amms::evm_storage::storage_slots_at::<N, P>(
+            provider,
+            registry,
+            &slots,
+            BlockId::from(parent),
+        )
+        .await
+        {
+            Ok(words) => words,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    parent,
+                    registry = %registry,
+                    "bopamm parent lane bulk read failed; keep fallback baseline"
+                );
+                continue;
+            }
+        };
+        for (i, (addr, _, _)) in group.iter().enumerate() {
+            let slice = &words[i * 6..i * 6 + 6];
+            let num_slots = ((slice[0] >> 216usize) & U256::from(0xffu64)).to::<u64>();
+            if (2..=6).contains(&num_slots) {
+                parents.insert(*addr, slice[..num_slots as usize].to_vec());
+            }
+        }
+    }
+    parents
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BopAmmPass {
+    All,
+    NonBopAmmOnly,
+    BopAmmOnly,
+}
+
 async fn apply_snapshot_to_state(
     state: &Arc<RwLock<StateSpace>>,
     snapshot: &Arc<TitanOverridesSnapshot>,
+) -> Vec<Address> {
+    apply_snapshot_to_state_with_parents(state, snapshot, None, BopAmmPass::All).await
+}
+
+async fn apply_snapshot_to_state_with_parents(
+    state: &Arc<RwLock<StateSpace>>,
+    snapshot: &Arc<TitanOverridesSnapshot>,
+    bopamm_parents: Option<&HashMap<Address, Vec<U256>>>,
+    bopamm_pass: BopAmmPass,
 ) -> Vec<Address> {
     let addresses = titan_pool_addresses(state).await;
     if addresses.is_empty() {
@@ -109,12 +246,22 @@ async fn apply_snapshot_to_state(
     let mut goliath_sequence_drops = 0usize;
     let mut goliath_stale_rejected = 0usize;
     let mut goliath_malformed_rejected = 0usize;
+    let mut bopamm_lanes = 0usize;
+    let mut bopamm_sequence_drops = 0usize;
+    let mut bopamm_stale_rejected = 0usize;
+    let mut bopamm_malformed_rejected = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
             let Some(amm) = guard.get_mut_cow(&addr) else {
                 continue;
             };
+            let is_bopamm = matches!(amm, AMM::BopAmmPropPool(_));
+            if (bopamm_pass == BopAmmPass::NonBopAmmOnly && is_bopamm)
+                || (bopamm_pass == BopAmmPass::BopAmmOnly && !is_bopamm)
+            {
+                continue;
+            }
             match amm {
                 AMM::FermiPropPool(pool) => {
                     let outcome = apply_titan_snapshot(pool, snapshot);
@@ -155,6 +302,18 @@ async fn apply_snapshot_to_state(
                     goliath_malformed_rejected += outcome.malformed_rejected;
                     affected.extend(outcome.affected_pools);
                 }
+                AMM::BopAmmPropPool(pool) => {
+                    let parent = bopamm_parents
+                        .and_then(|parents| parents.get(&addr))
+                        .map(Vec::as_slice);
+                    let outcome =
+                        apply_bopamm_titan_snapshot_with_parent_words(pool, snapshot, parent);
+                    bopamm_lanes += outcome.lanes_applied;
+                    bopamm_sequence_drops += outcome.sequence_drops;
+                    bopamm_stale_rejected += outcome.stale_rejected;
+                    bopamm_malformed_rejected += outcome.malformed_rejected;
+                    affected.extend(outcome.affected_pools);
+                }
                 _ => {}
             }
         }
@@ -183,6 +342,10 @@ async fn apply_snapshot_to_state(
             goliath_sequence_drops,
             goliath_stale_rejected,
             goliath_malformed_rejected,
+            bopamm_lanes,
+            bopamm_sequence_drops,
+            bopamm_stale_rejected,
+            bopamm_malformed_rejected,
             affected = affected.len(),
             "titan overrides applied to propamm pools"
         );
@@ -454,9 +617,41 @@ pub async fn run_titan_pamm_stream_task<N, P>(
             item = stream.next() => {
                 match item {
                     Some(Ok(snapshot)) => {
-                        let affected = apply_snapshot_to_state(&state, &snapshot).await;
-                        if !affected.is_empty() {
-                            hooks.notify(&affected).await;
+                        let has_bopamm = snapshot
+                            .venues
+                            .iter()
+                            .any(|v| v.quote_address == BOPAMM_VENUE_ADDRESS);
+                        if has_bopamm {
+                            // Apply other propAMM venues first: BopAmm needs an
+                            // async parent-baseline state read, and it must not
+                            // delay the sibling protocols in this snapshot.
+                            let affected = apply_snapshot_to_state_with_parents(
+                                &state,
+                                &snapshot,
+                                None,
+                                BopAmmPass::NonBopAmmOnly,
+                            )
+                            .await;
+                            if !affected.is_empty() {
+                                hooks.notify(&affected).await;
+                            }
+                            let parents =
+                                bopamm_parent_word_map(&state, &snapshot, &provider).await;
+                            let affected = apply_snapshot_to_state_with_parents(
+                                &state,
+                                &snapshot,
+                                Some(&parents),
+                                BopAmmPass::BopAmmOnly,
+                            )
+                            .await;
+                            if !affected.is_empty() {
+                                hooks.notify(&affected).await;
+                            }
+                        } else {
+                            let affected = apply_snapshot_to_state(&state, &snapshot).await;
+                            if !affected.is_empty() {
+                                hooks.notify(&affected).await;
+                            }
                         }
                     }
                     Some(Err(e)) => {

@@ -1,5 +1,9 @@
 # Ethereum PropAMM 协议调研(2026-08-23)
 
+> 注意（2026-12-26）：本文里 bopAMM/Bebop 的地址是旧一代部署；当前 BopAmm、
+> Pricing、多 maker lane 布局与 quote 规则见 [`bopamm_prop/`](bopamm_prop/README.md)。
+
+
 > 目的:评估在 amms-rs 中集成 Ethereum PropAMM(Proprietary AMM)的协议格局、接口与实施方案。
 > 所有主网地址均已通过 `eth_getCode` 核验在线;Titan state-overrides RPC 已验证有实时返回。
 

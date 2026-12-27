@@ -22,6 +22,7 @@ pub mod amm;
 pub mod balancer_v2;
 pub mod balancer_v3;
 pub mod binaryfi_prop;
+pub mod bopamm_prop;
 pub mod caliber_prop;
 pub mod consts;
 pub mod curve_legacy;

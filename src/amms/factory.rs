@@ -2,6 +2,7 @@ use crate::amms::aerodrome_slipstream::AerodromeSlipstreamFactory;
 use crate::amms::aerodrome_v2::AerodromeV2Factory;
 use crate::amms::algebra_integral::AlgebraIntegralFactory;
 use crate::amms::binaryfi_prop::factory::BinaryFiPropFactory;
+use crate::amms::bopamm_prop::factory::BopAmmPropFactory;
 use crate::amms::binaryfi_prop::BinaryFiPropPool;
 use crate::amms::caliber_prop::factory::CaliberPropFactory;
 use crate::amms::caliber_prop::CaliberPropPool;
@@ -170,6 +171,12 @@ impl Variant {
             Variant::BinaryFiPropPool => {
                 BinaryFiPropPool::init_batch::<N, _>(amms, to_block, provider).await
             }
+            Variant::BopAmmPropPool => {
+                crate::amms::bopamm_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
             Variant::ElfomoFiPropPool => {
                 ElfomoFiPropPool::init_batch::<N, _>(amms, to_block, provider).await
             }
@@ -286,6 +293,12 @@ impl Variant {
             }
             Variant::BinaryFiPropPool => {
                 BinaryFiPropPool::init_batch::<N, _>(amms, to_block, provider).await
+            }
+            Variant::BopAmmPropPool => {
+                crate::amms::bopamm_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
             }
             Variant::ElfomoFiPropPool => {
                 ElfomoFiPropPool::init_batch::<N, _>(amms, to_block, provider).await
@@ -431,6 +444,7 @@ factory!(
     AerodromeSlipstreamFactory,
     CaliberPropFactory,
     BinaryFiPropFactory,
+    BopAmmPropFactory,
     FermiPropFactory,
     ElfomoFiPropFactory,
     KipseliPropFactory,
