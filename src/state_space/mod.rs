@@ -2025,6 +2025,14 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.venue);
                     }
                 }
+                AMM::JoltPropPool(p) => {
+                    // Jolt vault balances are ERC20 balances; Transfer logs are
+                    // emitted by the token contracts, not by the venue.
+                    if has_events {
+                        topic_addresses.insert(p.token0);
+                        topic_addresses.insert(p.token1);
+                    }
+                }
                 AMM::FermiPropPool(p) => {
                     // Fermi 的 lane 来自 Titan，但 vault 余额由 ERC20
                     // Transfer 账本维护（token 合约 emit）、同块 last-trade 由
@@ -3061,6 +3069,7 @@ impl StateSpace {
             pool.attach_processed_head(self.realtime_head.clone());
         }
         if let AMM::BopAmmPropPool(pool) = &mut amm {
+        if let AMM::JoltPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
         if let AMM::GoliathPropPool(pool) = &mut amm {
@@ -3089,6 +3098,7 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::BopAmmPropPool(pool) = Arc::make_mut(amm) {
+            if let AMM::JoltPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::GoliathPropPool(pool) = Arc::make_mut(amm) {
@@ -3581,6 +3591,12 @@ impl StateSpace {
                 AMM::KipseliPropPool(pool)
                     if (pool.token0 == log_address || pool.token1 == log_address)
                         && (from == pool.vault || to == pool.vault) =>
+                {
+                    Some(*pool_address)
+                }
+                AMM::JoltPropPool(pool)
+                    if (pool.token0 == log_address || pool.token1 == log_address)
+                        && (from == pool.vault_address || to == pool.vault_address) =>
                 {
                     Some(*pool_address)
                 }

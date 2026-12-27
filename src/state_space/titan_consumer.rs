@@ -33,6 +33,7 @@ use crate::amms::bopamm_prop::{bopamm_lane_base, bopamm_slot_plus, BOPAMM_VENUE_
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
 use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
 use crate::amms::goliath_prop::titan::apply_titan_snapshot as apply_goliath_titan_snapshot;
+use crate::amms::jolt_prop::titan::apply_titan_snapshot as apply_jolt_titan_snapshot;
 use crate::amms::kipseli_prop::titan::apply_titan_snapshot as apply_kipseli_titan_snapshot;
 use crate::amms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
 use crate::amms::stelaxis_prop::types::{
@@ -65,7 +66,7 @@ pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
             | AMM::TempestPropPool(_)
             | AMM::KipseliPropPool(_)
             | AMM::BopAmmPropPool(_)
-
+            | AMM::JoltPropPool(_)
             | AMM::GoliathPropPool(_)
     )
 }
@@ -82,7 +83,7 @@ async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
             | AMM::TempestPropPool(_)
             | AMM::KipseliPropPool(_)
             | AMM::BopAmmPropPool(_)
-
+            | AMM::JoltPropPool(_)
             | AMM::GoliathPropPool(_) => Some(*addr),
             _ => None,
         })
@@ -292,6 +293,10 @@ async fn apply_snapshot_to_state_with_parents(
                     kipseli_sequence_drops += outcome.sequence_drops;
                     kipseli_stale_rejected += outcome.stale_rejected;
                     kipseli_malformed_rejected += outcome.malformed_rejected;
+                    affected.extend(outcome.affected_pools);
+                }
+                AMM::JoltPropPool(pool) => {
+                    let outcome = apply_jolt_titan_snapshot(pool, snapshot);
                     affected.extend(outcome.affected_pools);
                 }
                 AMM::GoliathPropPool(pool) => {

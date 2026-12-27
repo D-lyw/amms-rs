@@ -17,6 +17,7 @@ use crate::amms::fermi_prop::FermiPropPool;
 use crate::amms::fluid_dex::FluidDexFactory;
 use crate::amms::goliath_prop::factory::GoliathPropFactory;
 use crate::amms::kipseli_prop::factory::KipseliPropFactory;
+use crate::amms::jolt_prop::factory::JoltPropFactory;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use crate::amms::pancake_infinity::factory::PancakeInfinityFactory;
@@ -204,6 +205,9 @@ impl Variant {
                 )
                 .await
             }
+            Variant::JoltPropPool => {
+                crate::amms::jolt_prop::batch::init_batch::<N, _>(amms, to_block, provider).await
+            }
             Variant::MetadexBasicPool => {
                 MetadexBasicPool::init_batch::<N, _>(amms, to_block, provider).await
             }
@@ -327,6 +331,9 @@ impl Variant {
                 )
                 .await
             }
+            Variant::JoltPropPool => {
+                crate::amms::jolt_prop::batch::init_batch::<N, _>(amms, to_block, provider).await
+            }
             Variant::MetadexBasicPool => {
                 MetadexBasicPool::sync_all_pools::<N, _>(amms, to_block, provider).await
             }
@@ -448,6 +455,7 @@ factory!(
     FermiPropFactory,
     ElfomoFiPropFactory,
     KipseliPropFactory,
+    JoltPropFactory,
     GoliathPropFactory,
     StelaxisPropFactory,
     TempestPropFactory
