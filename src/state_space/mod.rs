@@ -2000,6 +2000,15 @@ impl<N, P> StateSpaceManager<N, P> {
                         topic_addresses.insert(p.venue);
                     }
                 }
+                AMM::TaurusFiPropPool(p) => {
+                    // Swapped 由 venue emit；vault 余额用 ERC20 Transfer 账本
+                    // （token 合约 emit），所以 venue 与两个 token 都要订阅。
+                    if has_events {
+                        topic_addresses.insert(p.venue);
+                        topic_addresses.insert(p.token_base);
+                        topic_addresses.insert(p.token_quote);
+                    }
+                }
                 AMM::TempestPropPool(p) => {
                     if has_events {
                         topic_addresses.insert(p.venue);
@@ -3062,6 +3071,9 @@ impl StateSpace {
         if let AMM::StelaxisPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::TaurusFiPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         if let AMM::TempestPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
@@ -3069,6 +3081,8 @@ impl StateSpace {
             pool.attach_processed_head(self.realtime_head.clone());
         }
         if let AMM::BopAmmPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         if let AMM::JoltPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
@@ -3091,6 +3105,9 @@ impl StateSpace {
             if let AMM::StelaxisPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
+            if let AMM::TaurusFiPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
             if let AMM::TempestPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
@@ -3098,6 +3115,8 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::BopAmmPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
             if let AMM::JoltPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
@@ -3241,6 +3260,44 @@ impl StateSpace {
         // 命中已知 Router（即使本笔没有匹配的 pair）就终结分发链，
         // 避免落到通用分支把 `topics[1]` 当成 pool_id 做无意义查询。
         has_router_match.then_some(targets)
+    }
+
+    /// TaurusFi venue `Swapped` → 匹配 token 对的那个虚拟子池。
+    ///
+    /// venue 是 log emitter，StateSpace key 是虚拟地址；不显式路由会被静默丢弃。
+    /// vault 余额的 ERC20 Transfer 由通用 `resolve_vault_transfer_targets` 处理。
+    fn resolve_taurusfi_targets(
+        &self,
+        log_address: Address,
+        topics: &[FixedBytes<32>],
+    ) -> Option<Vec<Address>> {
+        use crate::amms::taurusfi_prop::TAURUSFI_SWAPPED_EVENT;
+
+        let topic0 = topics.first()?;
+        if *topic0 != TAURUSFI_SWAPPED_EVENT || topics.len() < 4 {
+            return None;
+        }
+        let has_venue = self.state.iter().any(|(_, amm)| {
+            matches!(amm.as_ref(), AMM::TaurusFiPropPool(pool) if pool.venue == log_address)
+        });
+        if !has_venue {
+            return None;
+        }
+        let token_in = Address::from_word(topics[2]);
+        let token_out = Address::from_word(topics[3]);
+        let targets: Vec<Address> = self
+            .state
+            .iter()
+            .filter_map(|(pool_address, amm)| match amm.as_ref() {
+                AMM::TaurusFiPropPool(pool) if pool.venue == log_address => {
+                    let covers = (pool.token_base == token_in && pool.token_quote == token_out)
+                        || (pool.token_base == token_out && pool.token_quote == token_in);
+                    covers.then_some(*pool_address)
+                }
+                _ => None,
+            })
+            .collect();
+        Some(targets)
     }
 
     /// Resolve Stelaxis venue `Paused` / `Unpaused` events to all pairs sharing
@@ -3600,6 +3657,12 @@ impl StateSpace {
                 {
                     Some(*pool_address)
                 }
+                AMM::TaurusFiPropPool(pool)
+                    if (pool.token_base == log_address || pool.token_quote == log_address)
+                        && (from == pool.vault || to == pool.vault) =>
+                {
+                    Some(*pool_address)
+                }
                 _ => None,
             })
             .collect();
@@ -3930,6 +3993,10 @@ impl StateSpace {
                 self.resolve_goliath_targets(address, log.topics())
             {
                 target_addresses.extend(goliath_targets);
+            } else if let Some(taurusfi_targets) =
+                self.resolve_taurusfi_targets(address, log.topics())
+            {
+                target_addresses.extend(taurusfi_targets);
             } else if let Some(stelaxis_targets) =
                 self.resolve_stelaxis_targets(address, log.topics())
             {
@@ -5824,5 +5891,123 @@ mod bopamm_event_routing_tests {
         state.sync(&[unpause]).unwrap();
         let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else { panic!() };
         assert!(!p1.paused);
+    }
+}
+
+#[cfg(test)]
+mod taurusfi_event_routing_tests {
+    use super::*;
+    use crate::amms::amm::AMM;
+    use crate::amms::taurusfi_prop::{
+        TaurusFiPropPool, TAURUSFI_SWAPPED_EVENT, TAURUSFI_TRANSFER_EVENT,
+        TAURUSFI_VAULT_ADDRESS, TAURUSFI_VENUE_ADDRESS,
+    };
+    use alloy::primitives::{address, Bytes, LogData, U256};
+    use alloy::rpc::types::eth::Log;
+
+    fn address_topic(a: Address) -> B256 {
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(a.as_slice());
+        B256::from(w)
+    }
+
+    fn swapped_log(token_in: Address, token_out: Address, amount_in: u64) -> Log {
+        let mut data = Vec::new();
+        data.extend_from_slice(&U256::from(amount_in).to_be_bytes::<32>());
+        data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+        data.extend_from_slice(&[0u8; 32]);
+        Log {
+            inner: alloy::primitives::Log {
+                address: TAURUSFI_VENUE_ADDRESS,
+                data: LogData::new_unchecked(
+                    vec![
+                        TAURUSFI_SWAPPED_EVENT,
+                        address_topic(Address::ZERO),
+                        address_topic(token_in),
+                        address_topic(token_out),
+                    ],
+                    Bytes::from(data),
+                ),
+            },
+            block_number: Some(1001),
+            ..Default::default()
+        }
+    }
+
+    fn transfer_log(token: Address, from: Address, to: Address, amount: u64) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address: token,
+                data: LogData::new_unchecked(
+                    vec![
+                        TAURUSFI_TRANSFER_EVENT,
+                        address_topic(from),
+                        address_topic(to),
+                    ],
+                    Bytes::from(U256::from(amount).to_be_bytes::<32>().to_vec()),
+                ),
+            },
+            block_number: Some(1001),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn swapped_event_routes_from_venue_to_matching_virtual_pool() {
+        let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let usdt = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+
+        let mut state = StateSpace::default();
+        let p1 = TaurusFiPropPool::new(TAURUSFI_VENUE_ADDRESS, weth, usdc);
+        let p2 = TaurusFiPropPool::new(TAURUSFI_VENUE_ADDRESS, usdc, usdt);
+        let a1 = p1.address();
+        let a2 = p2.address();
+        state.insert_amm(AMM::TaurusFiPropPool(p1));
+        state.insert_amm(AMM::TaurusFiPropPool(p2));
+
+        let log = swapped_log(weth, usdc, 12345);
+        let targets = state
+            .resolve_taurusfi_targets(TAURUSFI_VENUE_ADDRESS, log.topics())
+            .expect("TaurusFi Swapped must resolve");
+        assert_eq!(targets, vec![a1]);
+
+        let (affected, _, _) = state.sync(&[log]).unwrap();
+        assert!(affected.contains(&a1));
+        assert!(!affected.contains(&a2));
+        let AMM::TaurusFiPropPool(pool1) = state.get(&a1).unwrap() else {
+            panic!("not TaurusFi");
+        };
+        let AMM::TaurusFiPropPool(pool2) = state.get(&a2).unwrap() else {
+            panic!("not TaurusFi");
+        };
+        assert_eq!(pool1.consumed[0], U256::from(12345u64));
+        assert_eq!(pool1.consumed_block, 1001);
+        assert_eq!(pool2.consumed, [U256::ZERO, U256::ZERO]);
+    }
+
+    #[test]
+    fn vault_transfer_routes_to_taurusfi_pools_and_updates_balance() {
+        let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+
+        let mut state = StateSpace::default();
+        let mut p = TaurusFiPropPool::new(TAURUSFI_VENUE_ADDRESS, weth, usdc);
+        p.vault_balance_base = U256::from(1000u64);
+        let a = p.address();
+        state.insert_amm(AMM::TaurusFiPropPool(p));
+
+        let to = address!("0x00000000000000000000000000000000000000AA");
+        let log = transfer_log(weth, TAURUSFI_VAULT_ADDRESS, to, 123);
+        let targets = state
+            .resolve_vault_transfer_targets(weth, log.topics())
+            .expect("vault Transfer must route");
+        assert!(targets.contains(&a));
+
+        state.sync(&[log]).unwrap();
+        let AMM::TaurusFiPropPool(pool) = state.get(&a).unwrap() else {
+            panic!("not TaurusFi");
+        };
+        assert_eq!(pool.vault_balance_base, U256::from(877u64));
     }
 }

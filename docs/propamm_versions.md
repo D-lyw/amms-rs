@@ -60,9 +60,19 @@
 | bopAMM | 26700465 / 26713627 | BopAmm `0xB09AAA8933626d7E4C48D65dAd2D77021CFBCA9a` | `0xbae2a8ec2d449ec965078332fda882eec8d2097ea034a177cc2860a7b43e46d0` | 7453 |
 | bopAMM | 同上 | BopAmmRouter `0xB098881c587f623FAC85eAe60809bEE7A174CeE7` | `0xde103bb02cee9fe6e60ead1a1d9d7d079d4ff0ba751afbd817fa74dd92da6417` | 5404 |
 | bopAMM | 同上 | Pricing `0xb09999a44e3240193193be9dd99cc73c8cc945a6` | `0xbb16459ebfa29a02df6e294c624a56a5081e170a7f91c90650f04ca5b56b3dba` | 16621 |
+| TaurusFi (Tokka) | 26714510 | Venue proxy `0x20861433D9119B866EEB398cb1AD46652A3cF953` | `0x8f3b705f4016cb6924af63ed5c876a120e1657a5f1c3e5124f5d1a4b538baee9` | 141 |
+| TaurusFi (Tokka) | 同上 | Venue impl `0xd38dcbd8d6bf595aabb07351c5e4e26167a2e649` | `0xf20a1748e9f4495c50dd02e55d9d143137090913e62ce6dc77b91470896f729a` | 17641 |
+| TaurusFi (Tokka) | 同上 | PricingEngine `0xda757fcb5c2bb22a2ff88f2b50c3792f26c702d2` | `0xe084d4874be4d5c4482faa94a5d890c8b68a8cfd5b9064b0b7a0f7fe30897cef` | 13087 |
+| TaurusFi (Tokka) | 同上 | Vault `0x8b2833425d751c1fbfb5c6d43d209ff9b366439e` | `0x78500c165e6e18afc4cafa9f2117fb4af567273c265a390e8bf28f1200d7f12e` | 4052 |
 | shared | 26678637 / 26705588 | PrioUpdateRegistry `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81` | `0xcc6b013888e9bc9bb487c5301fff645b5d91007cf88053d145963921f6e2d026` | 4085 |
 
 补充：
+- TaurusFi（Tokka）锚点 block 26714510：Venue 是 EIP-1967 proxy（impl slot =
+  `0xd38d…e649`，与 2026-12-25 的 0xd38d 记录一致）；venue impl、PricingEngine、
+  Vault **都未 verified**（Sourcify 无 match），因此 codehash 是唯一的升级信号。
+  `getPool/getLiquidity/getParams` 来自 PricingEngine；`0x794dfa50` 返回的
+  `0x335b5ed40240e407fb610e63df899d26eede7f7b` 尚未解释（code size 相同于
+  PricingEngine，但 `getPool` revert）。只检查 proxy hash 不足以发现升级。
 - bopAMM 是 2026-12-26 补齐并已实现（`src/amms/bopamm_prop/`）：BopAmm Sourcify exact_match (matchId 51111361, solc 0.8.24 viaIR cancun)；Pricing/Router 未 verified。旧一代地址 `0xB09AaA…Dd76`/`0xB099…D03C` 不要用（codehash 不同）。当前 WETH lane 是多 maker（numSlots 4/5），不是前期文档的单 maker numSlots=2；详见 `bopamm_prop/protocol.md`。
 - Kipseli 的核心逻辑合约没有 EIP-1967 implementation slot（wrapper/propAMM/
   quoteWrapper/quoteEngine/adjuster/vault 均为 direct）。共享可选 `PropAMMRouter`

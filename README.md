@@ -48,6 +48,7 @@ Implements fully-replicated swap calculation logic for each supported protocol. 
 | **MetaDEX03 (Aero)** | Basic (Stable/Volatile), Slipstream V3 | New-generation Aero pools; pluggable dynamic swap-fee hook ([Basic](src/amms/metadex_basic/README.md), [Slipstream V3](src/amms/metadex_slipstream_v3/README.md)) |
 | **Kipseli PropAMM** | Ethereum mainnet, USDC pairs | Titan lane tier-integral quote + inventory path skew ([docs](docs/kipseli_prop/README.md)) |
 | **bopAMM PropAMM** | Ethereum mainnet, asset/USDC direct pairs | Multi-maker discrete ladder (storage FIFO + k-way merge, per-maker minLots); Titan stateOverride + MakerFill same-block deduction ([docs](docs/bopamm_prop/README.md)) |
+| **TaurusFi (Tokka) propAMM** | Ethereum mainnet, getPool base/quote pairs | 5-level integer ladder; Titan lane word (buy8/sell8 capacity bytes); vault balance via ERC20 Transfer; same-block consumed from Swapped ([docs](docs/taurusfi_prop/README.md)) |
 
 ---
 

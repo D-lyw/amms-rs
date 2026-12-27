@@ -27,6 +27,7 @@ use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
 use crate::amms::sky::SkyConverter;
 use crate::amms::stelaxis_prop::factory::StelaxisPropFactory;
+use crate::amms::taurusfi_prop::factory::TaurusFiPropFactory;
 use crate::amms::tempest_prop::factory::TempestPropFactory;
 use crate::amms::sushi_v2::SushiV2Factory;
 use crate::amms::uniswap_v4::UniswapV4Factory;
@@ -193,6 +194,12 @@ impl Variant {
                 )
                 .await
             }
+            Variant::TaurusFiPropPool => {
+                crate::amms::taurusfi_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
             Variant::TempestPropPool => {
                 crate::amms::tempest_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
@@ -315,6 +322,12 @@ impl Variant {
             }
             Variant::StelaxisPropPool => {
                 crate::amms::stelaxis_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
+            Variant::TaurusFiPropPool => {
+                crate::amms::taurusfi_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
                 )
                 .await
@@ -458,6 +471,7 @@ factory!(
     JoltPropFactory,
     GoliathPropFactory,
     StelaxisPropFactory,
+    TaurusFiPropFactory,
     TempestPropFactory
 );
 

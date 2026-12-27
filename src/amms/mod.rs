@@ -44,6 +44,7 @@ pub mod metadex_slipstream_v3;
 pub mod kipseli_prop;
 pub mod jolt_prop;
 pub mod stelaxis_prop;
+pub mod taurusfi_prop;
 pub mod tempest_prop;
 pub mod pancake_infinity;
 pub mod pancake_v2;

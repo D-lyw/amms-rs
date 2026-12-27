@@ -40,6 +40,7 @@ use crate::amms::stelaxis_prop::types::{
     decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisVenue, STELAXIS_BEACON_GENESIS_TS,
     STELAXIS_SECS_PER_SLOT,
 };
+use crate::amms::taurusfi_prop::titan::apply_titan_snapshot as apply_taurusfi_titan_snapshot;
 use crate::amms::tempest_prop::titan::apply_titan_snapshot as apply_tempest_titan_snapshot;
 
 use super::hooks::HookRegistry;
@@ -67,6 +68,7 @@ pub(crate) fn pool_requires_titan_stream(amm: &AMM) -> bool {
             | AMM::KipseliPropPool(_)
             | AMM::BopAmmPropPool(_)
             | AMM::JoltPropPool(_)
+            | AMM::TaurusFiPropPool(_)
             | AMM::GoliathPropPool(_)
     )
 }
@@ -84,6 +86,7 @@ async fn titan_pool_addresses(state: &Arc<RwLock<StateSpace>>) -> Vec<Address> {
             | AMM::KipseliPropPool(_)
             | AMM::BopAmmPropPool(_)
             | AMM::JoltPropPool(_)
+            | AMM::TaurusFiPropPool(_)
             | AMM::GoliathPropPool(_) => Some(*addr),
             _ => None,
         })
@@ -251,6 +254,10 @@ async fn apply_snapshot_to_state_with_parents(
     let mut bopamm_sequence_drops = 0usize;
     let mut bopamm_stale_rejected = 0usize;
     let mut bopamm_malformed_rejected = 0usize;
+    let mut taurusfi_lanes = 0usize;
+    let mut taurusfi_sequence_drops = 0usize;
+    let mut taurusfi_stale_rejected = 0usize;
+    let mut taurusfi_malformed_rejected = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
@@ -319,6 +326,14 @@ async fn apply_snapshot_to_state_with_parents(
                     bopamm_malformed_rejected += outcome.malformed_rejected;
                     affected.extend(outcome.affected_pools);
                 }
+                AMM::TaurusFiPropPool(pool) => {
+                    let outcome = apply_taurusfi_titan_snapshot(pool, snapshot);
+                    taurusfi_lanes += outcome.lanes_applied;
+                    taurusfi_sequence_drops += outcome.sequence_drops;
+                    taurusfi_stale_rejected += outcome.stale_rejected;
+                    taurusfi_malformed_rejected += outcome.malformed_rejected;
+                    affected.extend(outcome.affected_pools);
+                }
                 _ => {}
             }
         }
@@ -351,6 +366,10 @@ async fn apply_snapshot_to_state_with_parents(
             bopamm_sequence_drops,
             bopamm_stale_rejected,
             bopamm_malformed_rejected,
+            taurusfi_lanes,
+            taurusfi_sequence_drops,
+            taurusfi_stale_rejected,
+            taurusfi_malformed_rejected,
             affected = affected.len(),
             "titan overrides applied to propamm pools"
         );
