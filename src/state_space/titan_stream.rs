@@ -493,7 +493,10 @@ pub struct TitanPammStreamConfig {
     pub rpc_url: String,
     pub idle_timeout: Duration,
     pub reconnect_delay: Duration,
-    /// 链上校准周期（`eth_getStorageAt` 读 registry lane 槽位交叉验证）。
+    /// 兼容字段：过去用于 Titan consumer 内的 Fermi lane 校准。
+    ///
+    /// 链上校准已迁到统一 `propamm_reconcile` 任务；未显式设置
+    /// `PropAmmReconcileConfig` 时，此值作为 Fermi 的默认周期。
     pub reconcile_interval: Duration,
 }
 

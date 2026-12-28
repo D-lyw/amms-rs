@@ -14,6 +14,7 @@ mod flashblocks;
 pub mod hooks;
 mod logs_push;
 mod maintenance;
+pub mod propamm_reconcile;
 pub mod sync_services;
 pub mod titan_consumer;
 pub mod titan_stream;
@@ -59,6 +60,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::{future::Future, marker::PhantomData, sync::Arc};
+pub use propamm_reconcile::PropAmmReconcileConfig;
 use titan_stream::TitanPammStreamConfig;
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -144,6 +146,7 @@ pub struct StateSpaceManager<N, P> {
     maintenance_interval: Option<Duration>,
     realtime_source: RealtimeSyncSource,
     titan_stream_config: Option<TitanPammStreamConfig>,
+    propamm_reconcile_config: Option<PropAmmReconcileConfig>,
     hooks: HookRegistry<Vec<Address>>,
     phantom: PhantomData<N>,
 }
@@ -811,28 +814,71 @@ impl<N, P> StateSpaceManager<N, P> {
         //   以 `TitanPammStreamConfig::default()`（eu 区域）自动启用；
         // 与 realtime 日志路径解耦：独立 slot 守卫/重连/校准，快照经
         // `apply_titan_snapshot` 应用到 Fermi pools 后触发 hooks 通知。
+        let has_titan_pamm = {
+            let state = self.state.read().await;
+            state
+                .state
+                .values()
+                .any(|amm| titan_consumer::pool_requires_titan_stream(amm.as_ref()))
+        };
         let titan_config = match self.titan_stream_config.clone() {
             Some(config) => Some(config),
-            None => {
-                let has_titan_pamm = {
-                    let state = self.state.read().await;
-                    state
-                        .state
-                        .values()
-                        .any(|amm| titan_consumer::pool_requires_titan_stream(amm.as_ref()))
-                };
-                if has_titan_pamm {
-                    info!(
-                        target: "state_space::titan_consumer",
-                        "detected PropAMM pools requiring Titan stream, auto-enabling with default config"
-                    );
-                    Some(TitanPammStreamConfig::default())
-                } else {
-                    None
-                }
+            None if has_titan_pamm => {
+                info!(
+                    target: "state_space::titan_consumer",
+                    "detected PropAMM pools requiring Titan stream, auto-enabling with default config"
+                );
+                Some(TitanPammStreamConfig::default())
             }
+            None => None,
         };
         if chain_id == ETHEREUM_MAINNET_CHAIN_ID {
+            let reconcile_config = self
+                .propamm_reconcile_config
+                .clone()
+                .unwrap_or_else(|| {
+                    let mut config = PropAmmReconcileConfig::default();
+                    // Preserve the historical TitanPammStreamConfig knob for
+                    // Fermi's chain-lane fallback when no explicit PropAMM
+                    // policy was supplied.
+                    if let Some(titan) = &titan_config {
+                        config.set_interval(
+                            crate::amms::amm::Variant::FermiPropPool,
+                            titan.reconcile_interval,
+                        );
+                    }
+                    config
+                });
+            if has_titan_pamm || self.propamm_reconcile_config.is_some() {
+                let state = self.state.clone();
+                let hooks = self.hooks.clone();
+                let provider = self.provider.clone();
+                info!(
+                    target: "state_space::propamm_reconcile",
+                    fermi_s = reconcile_config
+                        .interval_for(crate::amms::amm::Variant::FermiPropPool)
+                        .as_secs(),
+                    stelaxis_s = reconcile_config
+                        .interval_for(crate::amms::amm::Variant::StelaxisPropPool)
+                        .as_secs(),
+                    kipseli_s = reconcile_config
+                        .interval_for(crate::amms::amm::Variant::KipseliPropPool)
+                        .as_secs(),
+                    tempest_s = reconcile_config
+                        .interval_for(crate::amms::amm::Variant::TempestPropPool)
+                        .as_secs(),
+                    "shared PropAMM reconcile enabled"
+                );
+                tokio::spawn(async move {
+                    propamm_reconcile::run_propamm_reconcile_task::<N, P>(
+                        reconcile_config,
+                        state,
+                        provider,
+                        hooks,
+                    )
+                    .await;
+                });
+            }
             if let Some(titan_config) = titan_config {
                 let state = self.state.clone();
                 let hooks = self.hooks.clone();
@@ -841,7 +887,6 @@ impl<N, P> StateSpaceManager<N, P> {
                     target: "state_space::titan_consumer",
                     ws = %titan_config.ws_url,
                     rpc = %titan_config.rpc_url,
-                    reconcile_s = titan_config.reconcile_interval.as_secs(),
                     "Titan pAMM stream consumer enabled"
                 );
                 tokio::spawn(async move {
@@ -2333,6 +2378,11 @@ pub struct StateSpaceBuilder<N, P> {
     pub init_http_endpoint: Option<String>,
     /// Titan pAMM 流消费配置（M4；Ethereum 主网 + Fermi 时启用）。
     pub titan_stream_config: Option<TitanPammStreamConfig>,
+    /// Ethereum Titan-v2 PropAMM 的非 Titan 字段周期对账配置。
+    ///
+    /// `None`（默认）时在 Ethereum 上检测到 8 个受管 PropAMM 变体即自动启用；
+    /// 每个 variant 有独立周期（见 [`PropAmmReconcileConfig::default`]）。
+    pub propamm_reconcile_config: Option<PropAmmReconcileConfig>,
     phantom: PhantomData<N>,
 }
 
@@ -2367,6 +2417,7 @@ where
             realtime_ws_endpoints: None,
             init_http_endpoint: None,
             titan_stream_config: None,
+            propamm_reconcile_config: None,
             hooks: vec![],
         }
     }
@@ -2571,6 +2622,20 @@ where
         config: Option<TitanPammStreamConfig>,
     ) -> StateSpaceBuilder<N, P> {
         self.titan_stream_config = config;
+        self
+    }
+
+    /// Configure the shared Ethereum PropAMM periodic-reconcile policy.
+    ///
+    /// `None` keeps the built-in per-variant defaults. The task is started
+    /// automatically on Ethereum when one of the eight Titan-v2 PropAMM
+    /// variants is present; an explicit config can override intervals per
+    /// variant without splitting the scheduler.
+    pub fn with_propamm_reconcile_config(
+        mut self,
+        config: Option<PropAmmReconcileConfig>,
+    ) -> StateSpaceBuilder<N, P> {
+        self.propamm_reconcile_config = config;
         self
     }
 
@@ -3031,6 +3096,7 @@ where
             drift_probe_interval: self.drift_probe_interval,
             maintenance_interval: self.maintenance_interval,
             titan_stream_config: self.titan_stream_config,
+            propamm_reconcile_config: self.propamm_reconcile_config,
             phantom: PhantomData,
             hooks: HookRegistry::new(self.hooks),
         })

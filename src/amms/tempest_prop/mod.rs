@@ -90,6 +90,10 @@ pub struct TempestPropPool {
     /// vault token balances (cached; updated by Swapped events and init).
     pub vault_balance0: U256,
     pub vault_balance1: U256,
+    /// 最近一次以 `balanceOf(vault)` 快照覆盖余额的块；快照块 S 已包含
+    /// `block <= S` 的 Swapped 结算，迟到的同块日志不能再叠加余额。
+    #[serde(default)]
+    pub vault_snapshot_block: u64,
     /// Cumulative token0 amount filled in the current block on this lane,
     /// already decoded from laneFill (direction 0: token0->token1).
     #[serde(default)]
@@ -141,6 +145,7 @@ impl TempestPropPool {
             taker_is_blocked: false,
             vault_balance0: U256::ZERO,
             vault_balance1: U256::ZERO,
+            vault_snapshot_block: 0,
             lane_fill0: U256::ZERO,
             lane_fill1: U256::ZERO,
             lane_fill_block: None,
@@ -164,36 +169,59 @@ impl TempestPropPool {
     /// lane_slot/lane_block/pair_sequence/lane_fill*` are preserved.
     /// Without a live lane (or after lane identity changed) chain lane data is
     /// only bootstrap (`lane_slot/lane_block` stay None).
-    pub fn apply_chain_refresh(&mut self, refreshed: &TempestPropPool) {
+    pub fn apply_chain_refresh(&mut self, refreshed: &TempestPropPool) -> bool {
         let identity_changed =
             self.oracle != refreshed.oracle || self.lane_index != refreshed.lane_index;
         let has_live_lane = self.lane_slot.is_some() && self.lane_block.is_some();
+        let mut changed = false;
 
-        self.vault = refreshed.vault;
-        self.oracle = refreshed.oracle;
-        self.lane_index = refreshed.lane_index;
-        self.decimals0 = refreshed.decimals0;
-        self.decimals1 = refreshed.decimals1;
-        self.paused = refreshed.paused;
-        self.open_taker_access = refreshed.open_taker_access;
-        self.vault_balance0 = refreshed.vault_balance0;
-        self.vault_balance1 = refreshed.vault_balance1;
+        macro_rules! assign_if_changed {
+            ($field:ident) => {
+                if self.$field != refreshed.$field {
+                    self.$field = refreshed.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+
+        assign_if_changed!(vault);
+        assign_if_changed!(oracle);
+        assign_if_changed!(lane_index);
+        assign_if_changed!(decimals0);
+        assign_if_changed!(decimals1);
+        assign_if_changed!(paused);
+        assign_if_changed!(open_taker_access);
+        assign_if_changed!(vault_balance0);
+        assign_if_changed!(vault_balance1);
+        self.vault_snapshot_block = self
+            .vault_snapshot_block
+            .max(refreshed.vault_snapshot_block);
         self.refresh_virtual_address();
 
         if identity_changed || !has_live_lane {
-            self.mid_scaled = refreshed.mid_scaled;
-            self.num_bands = refreshed.num_bands;
-            self.bands = refreshed.bands;
-            self.lane_update_ts = refreshed.lane_update_ts;
+            assign_if_changed!(mid_scaled);
+            assign_if_changed!(num_bands);
+            assign_if_changed!(bands);
+            assign_if_changed!(lane_update_ts);
+            if self.lane_slot.is_some() || self.lane_block.is_some() {
+                changed = true;
+            }
             self.lane_slot = None;
             self.lane_block = None;
+            if self.lane_fill0 != U256::ZERO || self.lane_fill1 != U256::ZERO {
+                changed = true;
+            }
             self.lane_fill0 = U256::ZERO;
             self.lane_fill1 = U256::ZERO;
             self.lane_fill_block = None;
             if identity_changed {
+                if self.pair_sequence != U256::ZERO {
+                    changed = true;
+                }
                 self.pair_sequence = U256::ZERO;
             }
         }
+        changed
     }
 
     pub fn attach_processed_head(&mut self, head: Arc<AtomicU64>) {
@@ -741,15 +769,22 @@ impl AutomatedMarketMaker for TempestPropPool {
 
                 // Every pool sharing the venue keeps its own copy of the shared
                 // vault's two token balances (same standard as Fermi's vault ledger).
-                if token_in == self.token0 {
-                    self.vault_balance0 = self.vault_balance0.saturating_add(amount_in);
-                } else if token_in == self.token1 {
-                    self.vault_balance1 = self.vault_balance1.saturating_add(amount_in);
-                }
-                if token_out == self.token0 {
-                    self.vault_balance0 = self.vault_balance0.saturating_sub(amount_out);
-                } else if token_out == self.token1 {
-                    self.vault_balance1 = self.vault_balance1.saturating_sub(amount_out);
+                // A snapshot at block S already contains block <= S transfers;
+                // late logs must not double-count them.
+                let balance_block_ok = log
+                    .block_number
+                    .is_none_or(|block| block > self.vault_snapshot_block);
+                if balance_block_ok {
+                    if token_in == self.token0 {
+                        self.vault_balance0 = self.vault_balance0.saturating_add(amount_in);
+                    } else if token_in == self.token1 {
+                        self.vault_balance1 = self.vault_balance1.saturating_add(amount_in);
+                    }
+                    if token_out == self.token0 {
+                        self.vault_balance0 = self.vault_balance0.saturating_sub(amount_out);
+                    } else if token_out == self.token1 {
+                        self.vault_balance1 = self.vault_balance1.saturating_sub(amount_out);
+                    }
                 }
             }
         }
@@ -1327,6 +1362,18 @@ mod tests {
         };
         p.sync(&pause).unwrap();
         assert!(p.paused);
+    }
+
+    #[test]
+    fn swapped_at_vault_snapshot_block_is_not_double_counted() {
+        let mut p = fixture();
+        p.vault_snapshot_block = 26_698_504;
+        let b0 = p.vault_balance0;
+        let b1 = p.vault_balance1;
+        p.sync(&swapped_log(USDC, WETH, 1_000_000, 646_000_000_000_000))
+            .unwrap();
+        assert_eq!(p.vault_balance0, b0);
+        assert_eq!(p.vault_balance1, b1);
     }
     #[test]
     fn open_taker_access_event_and_gate() {

@@ -168,6 +168,9 @@ where
     pool.apply_lane_state(&lane, None, None);
     pool.consumed = [U256::ZERO; 2];
     pool.consumed_block = 0;
+    if let Some(block_num) = block.as_u64() {
+        pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
+    }
 
     Ok(())
 }

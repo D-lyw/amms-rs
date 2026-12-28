@@ -174,7 +174,12 @@ where
             "kipseli: non-zero slippageCurve B is not modelled".to_string(),
         ));
     }
-    pool.curve_supported = true;
+    // The adjuster's getter returns A as uint256 while CurveSet carries int256.
+    // A negative A is stored as a two's-complement word; treat its sign bit
+    // exactly like the event path (fail closed) instead of enabling a quote
+    // with a nonsensical huge unsigned A.
+    let sign_bit = U256::from(1u8) << 255usize;
+    pool.curve_supported = (pool.slippage_a & sign_bit) == U256::ZERO;
 
     pool.decimals0 = IERC20::new(pool.token0, provider.clone())
         .decimals()

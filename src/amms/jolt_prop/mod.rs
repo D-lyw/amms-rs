@@ -330,6 +330,83 @@ impl JoltPropPool {
         }
         Ok(out_f * scale)
     }
+
+    /// Merge a pinned chain snapshot refresh into this pool.
+    ///
+    /// The Titan lane (`slot0` / `quote_*` / `pair_sequence`) is preserved.
+    /// `maxBalance`, vault balances and the pair-active flag are the periodic
+    /// fields. A valid chain lane from the refresh can reactivate a pair that
+    /// was initially unlisted, which Titan snapshots alone cannot do because
+    /// they do not own `pair_listed`.
+    pub fn merge_reconcile_snapshot(
+        &mut self,
+        refreshed: &Self,
+        snapshot_block: u64,
+    ) -> bool {
+        let mut changed = false;
+        let identity_changed = self.venue_address != refreshed.venue_address
+            || self.vault_address != refreshed.vault_address
+            || self.token0 != refreshed.token0
+            || self.token1 != refreshed.token1;
+
+        macro_rules! assign_if_changed {
+            ($field:ident) => {
+                if self.$field != refreshed.$field {
+                    self.$field = refreshed.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+
+        assign_if_changed!(venue_address);
+        assign_if_changed!(vault_address);
+        assign_if_changed!(token0);
+        assign_if_changed!(token1);
+        assign_if_changed!(decimals0);
+        assign_if_changed!(decimals1);
+        assign_if_changed!(max_balance0);
+        assign_if_changed!(max_balance1);
+
+        // The ledger rebase keeps transfers newer than `snapshot_block`.
+        let apply = if identity_changed {
+            self.balance_ledger = JoltVaultLedger::new();
+            JoltLedgerApply::Anchored
+        } else {
+            self.balance_ledger
+                .rebase(snapshot_block, refreshed.bal0(), refreshed.bal1())
+        };
+        if !matches!(apply, JoltLedgerApply::SkippedStale | JoltLedgerApply::SkippedNoBlock) {
+            changed = true;
+        }
+
+        // A chain lane present at the pinned block proves the pair is active.
+        // If the chain lane is absent, only clear the flag when there is no
+        // already-fresh Titan quote to preserve.
+        if refreshed.pair_listed {
+            if !self.pair_listed {
+                self.pair_listed = true;
+                changed = true;
+            }
+        } else if self.pair_listed && !self.quote_is_fresh() {
+            self.pair_listed = false;
+            changed = true;
+        }
+
+        if identity_changed {
+            if self.quote_slot.is_some()
+                || self.quote_block.is_some()
+                || self.pair_sequence != U256::ZERO
+            {
+                changed = true;
+            }
+            self.quote_slot = None;
+            self.quote_block = None;
+            self.pair_sequence = U256::ZERO;
+        }
+
+        self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        changed
+    }
 }
 
 impl Default for JoltPropPool {

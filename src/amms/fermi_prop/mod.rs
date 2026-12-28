@@ -101,6 +101,13 @@ pub struct FermiPropPool {
     pub active: bool,
     /// 共享金库余额（token 地址 → 余额；全部 pair 共用同一金库）
     pub vault_balances: HashMap<Address, U256>,
+    /// 最近一次以 `balanceOf(vault)` 快照覆盖余额的块。
+    ///
+    /// 快照块 S 的余额已经包含 `block <= S` 的全部 Transfer；迟到的同块日志
+    /// 不能再叠加一次，否则会把余额重复计入。非零时才生效（旧快照反序列化
+    /// 缺省为 0，保持兼容）。
+    #[serde(default)]
+    pub vault_snapshot_block: u64,
     /// 当前 Oracle 全局 `maxOutput[token_a]`（slot 10：`keccak(token_a, 10)`）。
     /// IL 检查：正向 `vault(token_a) + amountIn > max_output` → revert `IL`。
     /// 0 = 未初始化/跳过。
@@ -345,6 +352,7 @@ impl Default for FermiPropPool {
             pair_sequence: U256::ZERO,
             active: false,
             vault_balances: HashMap::new(),
+            vault_snapshot_block: 0,
             max_output: U256::ZERO,
             max_output_b: U256::ZERO,
             last_trade_word: U256::ZERO,
@@ -801,6 +809,53 @@ fn c2_delta(m: i128, c2: &[FermiCurveSegment]) -> Option<i128> {
     segment_delta(seg, m)
 }
 
+impl FermiPropPool {
+    /// Merge one chain-anchored periodic reconcile snapshot into this live pool.
+    ///
+    /// The periodic reconcile owns chain-derived non-Titan fields: pair params,
+    /// maxOutput, active-state fallback, vault balances and last-trade repair.
+    /// The Titan lane (`lane`, `pair_sequence`) is deliberately left untouched
+    /// so a periodic refresh never invalidates a fresh next-block quote.
+    /// Event-owned state is only taken when the local event watermark has not
+    /// moved past `snapshot_block`; otherwise the newer event state wins.
+    pub fn merge_reconcile_snapshot(
+        &mut self,
+        refreshed: &Self,
+        snapshot_block: u64,
+    ) -> bool {
+        let mut changed = false;
+
+        macro_rules! assign_if_changed {
+            ($field:ident) => {
+                if self.$field != refreshed.$field {
+                    self.$field = refreshed.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+
+        assign_if_changed!(pair_params);
+        assign_if_changed!(decimals_a);
+        assign_if_changed!(decimals_b);
+        assign_if_changed!(max_output);
+        assign_if_changed!(max_output_b);
+        assign_if_changed!(vault_address);
+
+        // active / last-trade / vault are also maintained by events. A snapshot
+        // anchored before newer local events must not roll them back.
+        if self.last_synced_block <= snapshot_block {
+            assign_if_changed!(active);
+            assign_if_changed!(last_trade_word);
+            assign_if_changed!(last_trade_rev_word);
+            assign_if_changed!(vault_balances);
+            self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+        }
+
+        self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        changed
+    }
+}
+
 // ============================================================================
 // AutomatedMarketMaker
 // ============================================================================
@@ -914,6 +969,11 @@ impl AutomatedMarketMaker for FermiPropPool {
                 let data = log.data().data.as_ref();
                 if data.len() < 32 {
                     return Ok(SyncAction::Resync);
+                }
+                if let Some(block) = log.block_number {
+                    if block <= self.vault_snapshot_block {
+                        return Ok(SyncAction::None);
+                    }
                 }
                 let amount = U256::from_be_slice(&data[..32]);
                 let token = log.address();
@@ -1831,6 +1891,20 @@ mod tests {
             .sync(&transfer_log(weth, user, other, amount))
             .unwrap();
         assert_eq!(pool.vault_balances[&weth], before_weth);
+    }
+
+    #[test]
+    fn transfer_at_vault_snapshot_block_is_not_double_counted() {
+        let mut pool = weth_usdt_pool();
+        let (weth, _usdt) = (pool.token_a, pool.token_b);
+        let vault = pool.vault_address;
+        let user = address!("0x00000000000000000000000000000000000000aa");
+        pool.vault_snapshot_block = BLOCK;
+        let before = pool.vault_balances[&weth];
+        let _ = pool
+            .sync(&transfer_log(weth, user, vault, U256::from(123u64)))
+            .unwrap();
+        assert_eq!(pool.vault_balances[&weth], before);
     }
 
     #[test]

@@ -321,6 +321,76 @@ impl BopAmmPropPool {
     }
 }
 
+impl BopAmmPropPool {
+    /// Merge a pinned config/paused snapshot into the live pool.
+    ///
+    /// The Titan book is the quote source, so it is never copied from this
+    /// chain refresh. If the asset config/AST identity changes, the old book is
+    /// no longer interpretable and is dropped until the next Titan snapshot;
+    /// otherwise the live lane and same-block fill mutation are preserved.
+    pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
+        let mut changed = false;
+        let config_changed = self.venue != refreshed.venue
+            || self.pricing != refreshed.pricing
+            || self.registry != refreshed.registry
+            || self.usdc != refreshed.usdc
+            || self.token0 != refreshed.token0
+            || self.token1 != refreshed.token1
+            || self.base_token != refreshed.base_token
+            || self.asset_id != refreshed.asset_id
+            || self.decimals0 != refreshed.decimals0
+            || self.decimals1 != refreshed.decimals1
+            || self.tick_size != refreshed.tick_size
+            || self.lot_size != refreshed.lot_size
+            || self.asset_min_base != refreshed.asset_min_base;
+
+        macro_rules! assign_if_changed {
+            ($field:ident) => {
+                if self.$field != refreshed.$field {
+                    self.$field = refreshed.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+
+        assign_if_changed!(venue);
+        assign_if_changed!(pricing);
+        assign_if_changed!(registry);
+        assign_if_changed!(usdc);
+        assign_if_changed!(token0);
+        assign_if_changed!(token1);
+        assign_if_changed!(base_token);
+        assign_if_changed!(asset_id);
+        assign_if_changed!(decimals0);
+        assign_if_changed!(decimals1);
+        assign_if_changed!(tick_size);
+        assign_if_changed!(lot_size);
+        assign_if_changed!(asset_min_base);
+        assign_if_changed!(paused);
+
+        if config_changed {
+            if self.book.is_some()
+                || self.lane_slot.is_some()
+                || self.lane_block.is_some()
+                || self.pair_sequence != U256::ZERO
+                || self.dirty_block.is_some()
+                || self.lane_base_words.is_some()
+            {
+                changed = true;
+            }
+            self.book = None;
+            self.lane_slot = None;
+            self.lane_block = None;
+            self.pair_sequence = U256::ZERO;
+            self.dirty_block = None;
+            self.lane_base_words = None;
+        }
+
+        self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        changed
+    }
+}
+
 impl Default for BopAmmPropPool {
     fn default() -> Self {
         Self::new(BOPAMM_VENUE_ADDRESS, BOPAMM_USDC_ADDRESS, Address::ZERO)

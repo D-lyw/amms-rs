@@ -114,6 +114,10 @@ pub struct TaurusFiPropPool {
     pub vault_balance_base: U256,
     /// Vault 中 quote token 余额
     pub vault_balance_quote: U256,
+    /// 最近一次以 `balanceOf(vault)` 快照覆盖余额的块；`block <= S` 的迟到
+    /// Transfer 已包含在快照里，不能再叠加。
+    #[serde(default)]
+    pub vault_snapshot_block: u64,
 
     /// 同块已消耗 input raw：`[sell_base, buy_base]`（每块清零）。
     pub consumed: [U256; 2],
@@ -189,6 +193,7 @@ impl TaurusFiPropPool {
             pair_sequence: U256::ZERO,
             vault_balance_base: U256::ZERO,
             vault_balance_quote: U256::ZERO,
+            vault_snapshot_block: 0,
             consumed: [U256::ZERO; 2],
             consumed_block: 0,
             virtual_address: taurusfi_virtual_address(venue, token_a, token_b),
@@ -643,6 +648,61 @@ fn ceil_div(n: U256, d: U256) -> Option<U256> {
         .checked_add(U256::from(1u8))
 }
 
+impl TaurusFiPropPool {
+    /// Merge a pinned chain snapshot into this live pool without touching the
+    /// Titan quote identity or per-block consumed overlay.
+    ///
+    /// The reconcile owns configuration (weights/params/price scale/decimals),
+    /// oracle/registry/vault address refresh and vault balance repair. If the
+    /// token orientation changed, parameter arrays from the refreshed snapshot
+    /// are not applied to the old virtual pool.
+    pub fn merge_reconcile_snapshot(
+        &mut self,
+        refreshed: &Self,
+        snapshot_block: u64,
+    ) -> bool {
+        let mut changed = false;
+        let same_tokens = self.token_base == refreshed.token_base
+            && self.token_quote == refreshed.token_quote;
+
+        macro_rules! assign_if_changed {
+            ($field:ident) => {
+                if self.$field != refreshed.$field {
+                    self.$field = refreshed.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+
+        assign_if_changed!(oracle);
+        assign_if_changed!(registry);
+        assign_if_changed!(vault);
+
+        if same_tokens {
+            assign_if_changed!(decimals_base);
+            assign_if_changed!(decimals_quote);
+            assign_if_changed!(price_scale);
+            assign_if_changed!(sell_weights);
+            assign_if_changed!(buy_weights);
+            assign_if_changed!(sell_weight_sum);
+            assign_if_changed!(buy_weight_sum);
+            assign_if_changed!(params);
+            assign_if_changed!(default_step);
+        }
+
+        // Vault balances are event-ledgered. Do not let an older snapshot
+        // overwrite a transfer that arrived while the RPC was in flight.
+        if self.last_synced_block <= snapshot_block {
+            assign_if_changed!(vault_balance_base);
+            assign_if_changed!(vault_balance_quote);
+            self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+        }
+
+        self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        changed
+    }
+}
+
 impl Default for TaurusFiPropPool {
     fn default() -> Self {
         Self::new(TAURUSFI_VENUE_ADDRESS, Address::ZERO, Address::ZERO)
@@ -702,6 +762,11 @@ impl AutomatedMarketMaker for TaurusFiPropPool {
                 let data = log.data().data.as_ref();
                 if data.len() < 32 {
                     return Ok(SyncAction::Resync);
+                }
+                if let Some(block) = log.block_number {
+                    if block <= self.vault_snapshot_block {
+                        return Ok(SyncAction::None);
+                    }
                 }
                 let amount = U256::from_be_slice(&data[..32]);
                 let token = log.address();

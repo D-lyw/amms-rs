@@ -688,6 +688,101 @@ impl KipseliPropPool {
     }
 }
 
+impl KipseliPropPool {
+    /// Merge a pinned chain metadata/balance snapshot into the live pool.
+    ///
+    /// This is the periodic-reconcile counterpart of the event paths:
+    /// - identity/config metadata is refreshed;
+    /// - a live Titan lane and per-block `used` are preserved when the lane
+    ///   identity (`quote_engine`/`oracle`/tokens/chunk) is unchanged;
+    /// - `listedTokens` reorder or a wrapper/propAMM change invalidates the old
+    ///   lane/used so the pool must wait for the next Titan snapshot;
+    /// - vault balances are only replaced when no newer local event exists, and
+    ///   `vault_snapshot_block` blocks late same-block Transfer replay.
+    pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
+        let mut changed = false;
+        let identity_changed = self.venue != refreshed.venue
+            || self.prop_amm != refreshed.prop_amm
+            || self.quote_wrapper != refreshed.quote_wrapper
+            || self.quote_engine != refreshed.quote_engine
+            || self.adjuster != refreshed.adjuster
+            || self.vault != refreshed.vault
+            || self.oracle != refreshed.oracle
+            || self.token0 != refreshed.token0
+            || self.token1 != refreshed.token1
+            || self.chunk_index != refreshed.chunk_index;
+
+        macro_rules! assign_if_changed {
+            ($field:ident) => {
+                if self.$field != refreshed.$field {
+                    self.$field = refreshed.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+
+        // Metadata and adjuster config: no per-block event overlay, overwrite
+        // with the pinned snapshot whenever it differs.
+        assign_if_changed!(venue);
+        assign_if_changed!(prop_amm);
+        assign_if_changed!(quote_wrapper);
+        assign_if_changed!(quote_engine);
+        assign_if_changed!(adjuster);
+        assign_if_changed!(vault);
+        assign_if_changed!(oracle);
+        assign_if_changed!(token0);
+        assign_if_changed!(token1);
+        assign_if_changed!(decimals0);
+        assign_if_changed!(decimals1);
+        assign_if_changed!(chunk_index);
+        assign_if_changed!(tier_buy_amounts);
+        assign_if_changed!(tier_buy_params);
+        assign_if_changed!(tier_sell_amounts);
+        assign_if_changed!(tier_sell_params);
+        assign_if_changed!(slippage_a);
+        assign_if_changed!(slippage_b);
+        assign_if_changed!(curve_supported);
+        assign_if_changed!(target_balance);
+        assign_if_changed!(cap_balance);
+        assign_if_changed!(curve_resolution);
+        assign_if_changed!(bad_penalty_in_1m);
+        assign_if_changed!(min_slippage_in_bps);
+
+        if identity_changed {
+            if self.lane_slot.is_some()
+                || self.lane_block.is_some()
+                || self.price_q25 != U256::ZERO
+                || self.pair_sequence != U256::ZERO
+                || self.used_block.is_some()
+                || self.block_used0 != U256::ZERO
+                || self.block_used1 != U256::ZERO
+            {
+                changed = true;
+            }
+            self.lane_slot = None;
+            self.lane_block = None;
+            self.price_q25 = U256::ZERO;
+            self.spread = 0;
+            self.lane_update_ts = 0;
+            self.pair_sequence = U256::ZERO;
+            self.used_block = None;
+            self.block_used0 = U256::ZERO;
+            self.block_used1 = U256::ZERO;
+        }
+
+        // Vault balances are event-ledgered. Preserve a newer transfer; equal
+        // block is already in the snapshot and is protected by the watermark.
+        if self.last_synced_block <= snapshot_block {
+            assign_if_changed!(vault_balance0);
+            assign_if_changed!(vault_balance1);
+            self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+        }
+
+        self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        changed
+    }
+}
+
 impl Default for KipseliPropPool {
     fn default() -> Self {
         Self::new(KIPSELI_VENUE_ADDRESS, Address::ZERO, Address::ZERO)

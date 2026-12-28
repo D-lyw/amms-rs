@@ -161,6 +161,9 @@ fn apply(pool: &mut FermiPropPool, snapshot: &FermiBatchSnapshot, index: usize, 
     pool.decimals_b = snapshot.decimals_b[index];
     pool.vault_balances.insert(pool.token_a, snapshot.vault_balances_a[index]);
     pool.vault_balances.insert(pool.token_b, snapshot.vault_balances_b[index]);
+    if let BlockId::Number(BlockNumberOrTag::Number(n)) = block {
+        pool.vault_snapshot_block = pool.vault_snapshot_block.max(n);
+    }
     pool.max_output = raw.max_output;
     pool.max_output_b = raw.max_output_b;
     pool.last_trade_word = raw.last_trade_word;

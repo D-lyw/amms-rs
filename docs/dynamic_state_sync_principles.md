@@ -193,6 +193,7 @@ Caliber 2026-09-10 才补齐）。
 |---|---|
 | 待同步队列 / 守卫 | `src/state_space/maintenance.rs`（`PendingSyncQueue`、`execute_pending_task`、`DeferredStale`/`RetryLater`/`SkippedStale`） |
 | 快照周期任务 | `src/state_space/sync_services.rs`（`start_*_sync_task`） |
+| Ethereum PropAMM 周期对账 | `src/state_space/propamm_reconcile.rs`（共享调度器 + 每协议字段级 merge；Fermi/Stelaxis lane 对账已从 `titan_consumer.rs` 迁入） |
 | 实时 apply 与水位 | `src/state_space/mod.rs`（`sync()`、`apply_caliber_updates`、`apply_logs_for_block_timed`） |
 | XLayer 实时提取 | `src/state_space/xlayer_flashblocks.rs` |
 | Caliber 池子 | `src/amms/caliber_prop/{mod.rs,types.rs,factory.rs}` |
