@@ -187,6 +187,17 @@ impl JoltVaultLedger {
         (from_i128(v0), from_i128(v1))
     }
 
+    /// The block-end balances captured when this ledger was last anchored,
+    /// before redo entries with `block > anchor_block`.
+    ///
+    /// Periodic reconcile must use these absolute snapshot balances when it
+    /// rebases the live ledger; using [`Self::current`] here would double-count
+    /// those newer redo deltas because `rebase` preserves them on the live
+    /// ledger as well.
+    pub fn anchor_balances(&self) -> (U256, U256) {
+        (from_i128(self.base0), from_i128(self.base1))
+    }
+
     /// Merge a block-end absolute balance snapshot, preserving newer deltas.
     pub fn rebase(&mut self, snap_block: u64, snap0: U256, snap1: U256) -> JoltLedgerApply {
         if snap_block == 0 {

@@ -690,6 +690,33 @@ mod tests {
     }
 
     #[test]
+    fn jolt_reconcile_does_not_double_count_transfers_after_snapshot_block() {
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let mut live = JoltPropPool::new(
+            address!("00000000000000000000000000000000000000f1"),
+            token_a,
+            token_b,
+        );
+        live.balance_ledger
+            .anchor(100, U256::from(1_000u64), U256::from(2_000u64));
+        assert!(live.balance_ledger.record(101, 10, 0));
+        live.last_synced_block = 101;
+
+        // The refresh is anchored at block 100. init_batch's fresh clone also
+        // retained the block-101 redo delta; the live pool must not apply that
+        // same delta twice when merging the snapshot.
+        let mut fresh = live.clone();
+        let _ = fresh
+            .balance_ledger
+            .rebase(100, U256::from(1_000u64), U256::from(2_000u64));
+        assert_eq!(fresh.bal0(), U256::from(1_010u64));
+        assert!(live.merge_reconcile_snapshot(&fresh, 100));
+        assert_eq!(live.bal0(), U256::from(1_010u64));
+        assert_eq!(live.bal1(), U256::from(2_000u64));
+    }
+
+    #[test]
     fn kipseli_chunk_identity_change_invalidates_lane_and_used() {
         let token_a = address!("00000000000000000000000000000000000000a1");
         let token_b = address!("00000000000000000000000000000000000000b2");

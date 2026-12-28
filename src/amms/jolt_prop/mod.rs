@@ -367,16 +367,21 @@ impl JoltPropPool {
         assign_if_changed!(max_balance0);
         assign_if_changed!(max_balance1);
 
-        // The ledger rebase keeps transfers newer than `snapshot_block`.
-        let apply = if identity_changed {
-            self.balance_ledger = JoltVaultLedger::new();
-            JoltLedgerApply::Anchored
-        } else {
-            self.balance_ledger
-                .rebase(snapshot_block, refreshed.bal0(), refreshed.bal1())
-        };
-        if !matches!(apply, JoltLedgerApply::SkippedStale | JoltLedgerApply::SkippedNoBlock) {
-            changed = true;
+        // The refreshed pool was produced by init_batch at this exact block and
+        // its ledger may already carry redo entries newer than snapshot_block.
+        // Rebase with the **anchor** balances, not the refreshed current
+        // balance, otherwise the live ledger preserves the same newer entries
+        // a second time.
+        if refreshed.balance_ledger.anchor_block() == snapshot_block {
+            let (snap0, snap1) = refreshed.balance_ledger.anchor_balances();
+            if identity_changed {
+                self.balance_ledger = JoltVaultLedger::new();
+            }
+            let apply = self.balance_ledger.rebase(snapshot_block, snap0, snap1);
+            if !matches!(apply, JoltLedgerApply::SkippedStale | JoltLedgerApply::SkippedNoBlock)
+            {
+                changed = true;
+            }
         }
 
         // A chain lane present at the pinned block proves the pair is active.
