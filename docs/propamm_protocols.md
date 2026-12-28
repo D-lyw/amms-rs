@@ -38,8 +38,8 @@ propAMM 不是一类东西。至少要分成：
 | **Fermi** (Ethereum) | 状态驱动分段线性曲线：lane 中间价 + 金库失衡度 + c1/c2 分段插值（含 last-trade 同块校正） | Titan v2 stateOverride（lane price/meta）；Router `Swapped`（last-trade）；oracle PairActiveSet；ERC20 Transfer（vault） | lane(fairPrice,b,a,update_block)、pair_params、vault_balances、maxOutput、last_trade_word、active | 通用 reconcile（默认 300s）读 oracle lane 并修复 params/maxOutput/vault/active/last-trade；vault 实时账本仍由 Transfer 维护 | `lane_is_fresh`（update_block > processed_head）、PB price bounds、active、vault/容量 | `fermi_prop/design.md`、`fermi_prop/internal.md` |
 | **Stelaxis** (Ethereum) | 离散 5-level piecewise-linear book（两方向各 5 档 discount/size） | Titan v2 stateOverride（registry lane 两 slot）；venue `Paused/Unpaused` 事件；`Swapped` 事件维护同块 used；无 vault 余额字段（只有 outflow cap，靠 reconcile 刷新） | anchor/blockTag/update_ts、两方向各 5×(discount,size)、quote_slot、paused、outflow caps、pair_sequence、same_block_sell/buy_used + used_block | 通用 reconcile（默认 300s）读 registry 2 slot + paused + 2×outflow；next-block 报价不做周期快照；maintenance 仍作最终兜底 | blockTag == processed_head+1、blockTag 低位=block、timestamp=slot time、slot deadline；paused；anchor>0；outflow cap；same-block used 仅 `quote_target==used_block` 生效 | `stelaxis_prop/design.md`、`stelaxis_prop/internal.md` |
 | **Goliath** (Ethereum) | 状态驱动整数定价（**不是离散 ladder**）：slot0 `p` + 库存 skew（两侧互为倒数形式）+ 规模冲击 `q/min(bal_base+Y, cap)` + 1e18 定点费；每一步 floor，`p_final` 受严格护栏 | **Titan v2 stateOverride**（`maker="Goliath"`, `quoteAddress=0x4367…`）→ `stateOverride[priceEngine].stateDiff[slot0]` + `assetPairs/pairSequences/slot/blockNumber`；`Swapped` 更新 vault 库存；updatePrice 无事件 | price/fee/expiry + `quote_slot/quote_block/pair_sequence` + `processed_head`、vault base/quote ledger、cap/price_min/max、`pair_listed`、last_synced_block | 通用 reconcile（默认 300s）`fetch_snapshot_at` → `apply_snapshot` 字段级 merge；init/maintenance 也做 bootstrap；Swapped ledger rebase；**不再有 slot0 专用轮询** | `quote_is_fresh`：`quote_block == processed_head+1 && expiry > block_time(quote_slot)`，无 Titan 快照/过期→Err；price=0/amount=0/out>balance→0；`p_final` 越严格 (min,max) → revert；`pair_listed`；B_adj≥1e18/checked 溢出→Err | `goliath_prop/protocol.md`、`implementation.md`、`internal.md` |
-| **Tempest** (Ethereum) | 离散累计 spread 阶梯：`num_bands`=1..8 个 band（live 实测 7/8），每档固定价 `mid*(1±spread)`、band 用累计 token0 size 边界；**不是 x*y=k 曲线**。有 ladder 上限 + vault 库存硬容量，超限 revert，无 partial fill | Titan v2 stateOverride（venue-target 的 PrioUpdateRegistry lane 2 slot）；venue `Swapped`（vault 余额 + 同块 laneFill 顺序 replay；旧块事件不污染当前 lane）；`OpenTakerAccessSet(bool)`；`Paused/Unpaused`；`Upgraded`；同块 laneFill 也由本地 simulate 推进 | `mid_scaled`、`num_bands`+bands[size_limit,spread]、lane_update_ts、lane_slot/block、pair_sequence、paused、open_taker_access、taker_is_allowed/blocked、vault balances、lane_fill0/1 + lane_fill_block | 通用 reconcile（默认 60s）刷新 vault/元数据并保留 live Titan lane；vault 仍不用 ERC20 Transfer 账本；maintenance 仍作最终兜底 | lane 窗口 T−3..T+12、lane_block 对 processed_head、paused；taker gate（blocked / !open && !allowed）；ladder 上限与 vault 余额；allowedTaker 价格档位（0.999） | `tempest_prop/protocol.md`、`implementation.md`、`internal.md` |
-| **Kipseli** (Ethereum) | tier-discount 的**分段线性函数积分平均**（`k = avg ∫ g`）+ 库存路径积分偏斜；`q/2^25` 基准价，买方向加 chunk spread；**不是 ladder/CFMM**，且最终 `min(vault tokenOut)` | Titan v2 stateOverride（quoteEngine-target PUR lane 2 slot；slot1 4×64bit chunk）；**ERC20 Transfer**（token 合约，from/to==vault）维护 vault 余额（含 swap 与非 swap 转账）；**quoteWrapper swap 事件**（覆盖全部入口，含绕过 wrapper 的直接调用）推进 per-block `used[tokenIn]`；adjuster `BadPenaltySet`（全局）+ `CurveSet`（per-base A/B）动态参数 | `price_q25`/`spread`/`chunk_index`、五段 A/B 与 C/D、lane_update_ts/slot/block、pair_sequence、vault balances、adjuster A/T/caps/bad_penalty（A/bad 动态）、block_used0/1 + used_block | 通用 reconcile（默认 60s）刷新 listedTokens/chunk、wrapper/propAMM、adjuster、caps、tier、vault；identity 变化清旧 lane；maintenance 仍作最终兜底 | `lane_update_ts == slotTime`、`lane_block == processed_head+1`；卖 base `balance+amount >= caps` →0；最终 vault cap；无 pause；`isActive` 的 listedTokens 不全，不能当 gate；used 仅同 block 有效，stage1=Stage0(used+amount)-Stage0(used) | `kipseli_prop/protocol.md`、`implementation.md`、`internal.md` |
+| **Tempest** (Ethereum) | 离散累计 spread 阶梯：`num_bands`=1..8 个 band（live 实测 7/8），每档固定价 `mid*(1±spread)`、band 用累计 token0 size 边界；**不是 x*y=k 曲线**。有 ladder 上限 + vault 库存硬容量，超限 revert，无 partial fill | Titan v2 stateOverride（venue-target 的 PrioUpdateRegistry lane 2 slot）；venue `Swapped`（vault 余额 + 同块 laneFill 顺序 replay；旧块事件不污染当前 lane）；`OpenTakerAccessSet(bool)`；`Paused/Unpaused`；`Upgraded`；同块 laneFill 也由本地 simulate 推进 | `mid_scaled`、`num_bands`+bands[size_limit,spread]、lane_update_ts、lane_slot/block、pair_sequence、paused、open_taker_access、taker_is_allowed/blocked、vault balances、lane_fill0/1 + lane_fill_block | 通用 reconcile（默认 300s）刷新 vault/元数据并保留 live Titan lane；vault 仍不用 ERC20 Transfer 账本；maintenance 仍作最终兜底 | lane 窗口 T−3..T+12、lane_block 对 processed_head、paused；taker gate（blocked / !open && !allowed）；ladder 上限与 vault 余额；allowedTaker 价格档位（0.999） | `tempest_prop/protocol.md`、`implementation.md`、`internal.md` |
+| **Kipseli** (Ethereum) | tier-discount 的**分段线性函数积分平均**（`k = avg ∫ g`）+ 库存路径积分偏斜；`q/2^25` 基准价，买方向加 chunk spread；**不是 ladder/CFMM**，且最终 `min(vault tokenOut)` | Titan v2 stateOverride（quoteEngine-target PUR lane 2 slot；slot1 4×64bit chunk）；**ERC20 Transfer**（token 合约，from/to==vault）维护 vault 余额（含 swap 与非 swap 转账）；**quoteWrapper swap 事件**（覆盖全部入口，含绕过 wrapper 的直接调用）推进 per-block `used[tokenIn]`；adjuster `BadPenaltySet`（全局）+ `CurveSet`（per-base A/B）动态参数 | `price_q25`/`spread`/`chunk_index`、五段 A/B 与 C/D、lane_update_ts/slot/block、pair_sequence、vault balances、adjuster A/T/caps/bad_penalty（A/bad 动态）、block_used0/1 + used_block | 通用 reconcile（默认 300s）刷新 listedTokens/chunk、wrapper/propAMM、adjuster、caps、tier、vault；identity 变化清旧 lane；maintenance 仍作最终兜底 | `lane_update_ts == slotTime`、`lane_block == processed_head+1`；卖 base `balance+amount >= caps` →0；最终 vault cap；无 pause；`isActive` 的 listedTokens 不全，不能当 gate；used 仅同 block 有效，stage1=Stage0(used+amount)-Stage0(used) | `kipseli_prop/protocol.md`、`implementation.md`、`internal.md` |
 | **TaurusFi (Tokka)** (Ethereum) — 已实现 | 5 档离散 ladder：`A = buy8(8) | sell8(8) | step(24)`，`step = A & 0xFFFFFF`（`step==0 → getParams()[0]`）；sell `p_i = mid-down-i*step`、buy `p_i = mid+up+i*step`，尾档 i=4 再 ∓`tail*step`，`tail = params[11]+params[12]`（USDC/USDT=10）；`p_i<=0` 的档丢弃；`D=10^(6+d0-d1)/X`；`F_bp=byte==0?10000:floor(byte*10000/255)`，`cap_out_i=bal_out*F_bp*w_i/(10000*Σw)`，`cap_in=ceil(cap_out*D/p)`/`ceil(cap_out*p/D)`；权重 sell=words[0..5]、buy=[8..13]（反事实确认，sum 低字节 sell / 高字节 buy）；不是 `hi/2^20` | **Titan v2 stateOverride**（venue=0x2086…；Registry lane 1 word；base/quote=getPool 方向）；venue `Swapped` → 同块 consumed；无 pause；vault 余额靠 `balanceOf` 或 ERC20 Transfer | lane word（headerTs/numSlots/buy8/sell8/step/tsMs/up/down/mid）+ weights + params[0,11,12] + consumed + quote_slot/block/pair_sequence + processed_head + vault_balances | 通用 reconcile（默认 300s）刷新 weights/params/priceScale/vault；`Swapped` 路由/fan-out、vault 余额 ERC20 Transfer、`attach_processed_head` 已接；**F 已闭式、无需校准** | `headerTs==block_time(slot)` 且 `numSlots==1`、target=processed_head+1；amount==0→`0x1f2a2005`；超容量→`0xbb55fd27` | `taurusfi_prop/protocol.md`、`internal.md`、`implementation.md` |
 | **bopAmm (BopAmm)** (Ethereum) — 已实现 | **离散阶梯 orderbook（每 maker 5 bid + 5 ask 固定价档）**；**每 maker 内部按 storage 顺序，跨 maker 按当前 head 价 k-way merge**（不是全局排序/不是曲线）；每 maker 自己的 basePriceTicks/minLots；**per-maker minLots 不足 → 剔除该 maker 重算**；exact-in only；跨 pair = 卖→USDC→买 两腿；`numSlots = 1 + maker word 数`（当前 WETH 3–4 maker） | **Titan v2 stateOverride**（maker="Bebop", quoteAddress=BopAmm；stateDiff 在共享 PUR 的 laneBase(asset)+0..n）；同块 lane 扣减 ← **MakerFill**（per maker/per leg，跨 pair 两腿各有）；`Paused/Unpaused`；无 vault/累积 used | `asset_id` + asset config；book：`numSlots`、`updateTimestamp`、makers[](makerId/basePriceTicks/minLots/bids[5]/asks[5])；lane_slot/block、pair_sequence、paused、processed_head | 通用 reconcile（默认 300s）刷新 asset config/paused；Titan snapshot 解码 book；同块 `MakerFill` 扣减 `lots -= ceil(consumedBase/lotSize)`（header 不变）；`simulate_swap_mut` 同函数 | `lane_block == processed_head+1` 且 `updateTimestamp == block_time(slot)`；`paused`；无可行路径→InsufficientLiquidity；非零 input 零输出→revert；`isActive` 只 prove fresh（空 book 也 true，不 gate paused） | `bopamm_prop/protocol.md`、`implementation.md`、`internal.md` |
 | **Jolt** (Ethereum) — 已实现 | 连续整数冲击模型（带平方根与库存反馈，token0→token1 含大额分支；**不是 ladder/CFMM**）；exact-in / exact-out | Titan v2 registry lane（`updateTimestamp` / `numSlots` / `slot0`）；vault ERC20 `Transfer` + `balanceOf` 快照；`maxBalance` 参数 | `slot0`、`quote_slot/block`、`pair_sequence`、`processed_head`、vault balance ledger、`max_balance0/1`、`pair_listed` | 通用 Ethereum PropAMM reconcile 周期刷新 maxBalance/vault/pair_listed；Transfer ledger anchor+redo；无专用 lane reconcile | `pair_listed`、`quote_block == processed_head+1`、`updateTimestamp == block_time(slot)`、maxBalance、out > vault balance → Err | `jolt_prop/protocol.md`、`implementation.md`、`internal.md` |
@@ -64,10 +64,10 @@ query chunk 白名单时，日志永远收不到；没有任何 resolver 时，�
 |---|---|---|---|
 | **Fermi** | `vault_balances` ← ERC20 `Transfer`（token 合约，vault 为 from/to）；`last_trade_word`/`last_trade_rev_word` ← Router `Swapped`；`active` ← Oracle `PairActiveSet` | **2026-12-26 修复**：query chunk 补 `router_address` / `oracle_address` / `token_a` / `token_b`；新增 `resolve_fermi_targets`（Swapped / PairActiveSet）和共享 `resolve_vault_transfer_targets`（Fermi + Kipseli 并集） | Transfer 为 vault 实时主源（`Swapped` 不双记）；2026-12-28 起 lane 链上兜底、pair_params/maxOutput、vault/active/last-trade 修复由 §6 通用 reconcile 负责（默认 300s）。 |
 | **Stelaxis** | `paused` ← venue `Paused`/`Unpaused`；`same_block_*_used` ← venue `Swapped`；`outflow_cap_token0/1` 无专属事件；**没有 vault 余额字段** | venue 进 query 地址；`resolve_stelaxis_targets` 已接 | 已接；lane 链上兜底、paused、outflow cap 由 §6 通用 reconcile 负责（默认 300s）；不适用 vault 余额事件。 |
-| **Tempest** | `vault_balance0/1` ← venue `Swapped`；`paused` ← `Paused/Unpaused`；`open_taker_access` ← `OpenTakerAccessSet`；`Upgraded` → Resync；`lane_fill` 由真实 `Swapped` 顺序 replay + 本地 simulate 推进；`taker_is_allowed/blocked` 是调用方配置 | venue 进 query 地址；`resolve_tempest_targets` 已接 | vault 只跟 `Swapped`，不跟 ERC20 `Transfer`；2026-12-28 起 vault/元数据/paused/open 由 §6 通用 reconcile（默认 60s）修复；`allowedTaker/blockedTaker` 集合变更未跟踪；通用 maintenance 的字段级 refresh 保留 live lane。 |
-| **Kipseli** | `vault_balance0/1` ← **ERC20 `Transfer`**（token 合约，from/to==vault，含 swap 结算 + 非 swap 直接转账）；同块 `used[tokenIn]` ← **quoteWrapper swap 事件**；`slippage_a/b` ← `CurveSet`；`bad_penalty_in_1m` ← `BadPenaltySet`；tier/target/caps/minSlippage/decimals/quoteWrapper+propAMM 地址无事件 | `token0`+`token1`+`quote_wrapper`+`adjuster` 进 query 地址；Transfer 走 `resolve_vault_transfer_targets`（与 Fermi 同一个并集 resolver），`resolve_kipseli_targets` 按 `quote_wrapper` / adjuster 路由（2026-12-26 修复，原来只路由 wrapper `Swapped`） | vault 余额覆盖全部 swap 结算与非 swap 直接转账；quoteWrapper 事件只改 used、不再改余额；wrapper `Swapped` 不再订阅；2026-12-28 起 wrapper/propAMM/listedTokens/chunk、caps/target/minSlippage、vault 由 §6 通用 reconcile（默认 60s）负责。 |
+| **Tempest** | `vault_balance0/1` ← venue `Swapped`；`paused` ← `Paused/Unpaused`；`open_taker_access` ← `OpenTakerAccessSet`；`Upgraded` → Resync；`lane_fill` 由真实 `Swapped` 顺序 replay + 本地 simulate 推进；`taker_is_allowed/blocked` 是调用方配置 | venue 进 query 地址；`resolve_tempest_targets` 已接 | vault 只跟 `Swapped`，不跟 ERC20 `Transfer`；2026-12-28 起 vault/元数据/paused/open 由 §6 通用 reconcile（默认 300s）修复；`allowedTaker/blockedTaker` 集合变更未跟踪；通用 maintenance 的字段级 refresh 保留 live lane。 |
+| **Kipseli** | `vault_balance0/1` ← **ERC20 `Transfer`**（token 合约，from/to==vault，含 swap 结算 + 非 swap 直接转账）；同块 `used[tokenIn]` ← **quoteWrapper swap 事件**；`slippage_a/b` ← `CurveSet`；`bad_penalty_in_1m` ← `BadPenaltySet`；tier/target/caps/minSlippage/decimals/quoteWrapper+propAMM 地址无事件 | `token0`+`token1`+`quote_wrapper`+`adjuster` 进 query 地址；Transfer 走 `resolve_vault_transfer_targets`（与 Fermi 同一个并集 resolver），`resolve_kipseli_targets` 按 `quote_wrapper` / adjuster 路由（2026-12-26 修复，原来只路由 wrapper `Swapped`） | vault 余额覆盖全部 swap 结算与非 swap 直接转账；quoteWrapper 事件只改 used、不再改余额；wrapper `Swapped` 不再订阅；2026-12-28 起 wrapper/propAMM/listedTokens/chunk、caps/target/minSlippage、vault 由 §6 通用 reconcile（默认 300s）负责。 |
 | **TaurusFi** | `vault_balance_*` ← ERC20 `Transfer`；同一 venue `Swapped` 只推进同块 `consumed` | venue + `token_base` + `token_quote` 进 query 地址；`resolve_taurusfi_targets`（Swapped 按 token 对）；Transfer 走 `resolve_vault_transfer_targets` | 无专用 lane reconcile；周期字段（weights/params/vault）由 §6 的通用 reconcile 负责。 |
-| **Jolt** | `vault` ledger ← ERC20 `Transfer`；`maxBalance`/pair 生命周期无已接事件 | `token0`+`token1` 进 query 地址；Transfer 走 `resolve_vault_transfer_targets` | `MaxBalanceSet`/`TokenCapSet`/`PairRemoved` topic 已解析但未进 `sync_events`；由 §6 通用 reconcile 周期刷新。 |
+| **Jolt** | `vault` ledger ← ERC20 `Transfer`；`maxBalance`/pair 生命周期无已接事件 | `token0`+`token1` 进 query 地址；Transfer 走 `resolve_vault_transfer_targets` | `MaxBalanceSet`/`TokenCapSet`/`PairRemoved` topic 已解析但未进 `sync_events`；由 §6 通用 reconcile 周期刷新。本库通过 `new` 显式传入池子，不依赖 `discover`/`getPairs`，因此这些管理事件接不接不影响初始化与池发现，属可选优化。 |
 | **Goliath** | vault `balance_ledger` ← router `Swapped`（ledger rebase）；`price_engine`/`vault` 地址与 caps 仅 init/maintenance（无事件） | router 进 query 地址 + `resolve_goliath_targets` | vault 只用 `Swapped`（不是 Transfer），非 swap 转账靠快照 rebase；已随 v1.30.0 合入 main；周期字段由 §6 通用 reconcile 负责。 |
 | **bopAmm**（已实现） | 报价 book ← Titan stateOverride（maker=Bebop）；同块 lots 扣减 ← **BopAmm `MakerFill`**（per maker、per leg；跨 pair 两条 USDC 腿的 MakerFill 分别更新两个 asset 池）；`paused` ← `Paused`/`Unpaused`；config/paused 初始值 ← init/maintenance。**不用 `Swapped` 做扣减**（不含中间 USDC） | 已接：query address 加 BopAmm；`resolve_bopamm_targets`（MakerFill 按 token 对过滤；Paused/Unpaused 广播）；`sync_events`=[MakerFill, Paused, Unpaused]；`attach_processed_head` / titan consumer 均已接 | 无 vault / 无累积 used；MakerFill 的 tokenIn/tokenOut 是每腿的 USDC↔asset 口径，可直接按 maker 的 storage 队列扣 lots；同 block 才应用（log.block == lane_block）；`dirty_block` 同 target block snapshot 守卫；asset config/paused 兜底由 §6 通用 reconcile（默认 300s）负责。 |
 
@@ -197,12 +197,12 @@ query chunk 白名单时，日志永远收不到；没有任何 resolver 时，�
   pause/真实 swap/fork/WS 验证见 `stelaxis_prop/internal.md` §13。
 - **Tempest**（v1.28.0）：Titan registry lane + `Swapped` vault/laneFill 顺序回放 +
   `OpenTakerAccessSet`/`Paused`/`Upgraded` 路由；laneFill 事件回放已接入；
-  `init_batch`/maintenance 通过字段级 refresh 保留 live lane。通用 reconcile（默认 60s）
+  `init_batch`/maintenance 通过字段级 refresh 保留 live lane。通用 reconcile（默认 300s）
   负责 vault/元数据兜底；**vault 仍只靠 venue `Swapped`，不是 ERC20 Transfer 账本**；
   `allowedTaker/blockedTaker` 集合为调用方配置、未自动跟踪。
 - **Kipseli**（v1.29.0）：Titan lane + **ERC20 Transfer** vault 账本 + quoteWrapper swap
   事件（全部 swap 入口）维护 used + adjuster `BadPenaltySet`/`CurveSet` 动态参数。
-  通用 reconcile（默认 60s）刷新 wrapper/propAMM/listedTokens/chunk/caps/target/minSlippage/
+  通用 reconcile（默认 300s）刷新 wrapper/propAMM/listedTokens/chunk/caps/target/minSlippage/
   vault；chunk 或 wrapper identity 变化会清旧 lane/used，等下一份 Titan。原 `vault_snapshot_block`
   继续防止同块 Transfer 重复入账。
 - **Goliath**（v1.30.0）：Titan slot0 为报价主源；`Swapped` vault ledger（checkpoint+redo）；
@@ -215,8 +215,10 @@ query chunk 白名单时，日志永远收不到；没有任何 resolver 时，�
   `vault_snapshot_block` 防同块 Transfer 重复计。`F` 有闭式，不需要模拟校准。
 - **Jolt**（v1.32.0）：Titan v2 registry lane（slot0/updateTimestamp）+ ERC20 `Transfer`
   vault ledger（anchor+redo）+ maxBalance；通用 reconcile（默认 300s）刷新 max_balance/
-  vault/pair_listed，有效链上 lane 可恢复初始 unlisted。`MaxBalanceSet`/`TokenCapSet`/
-  `PairRemoved` topic 已解析但**当前仍未接入 `sync_events`**；`tokenBudget.cap` 不参与定价。
+  vault/pair_listed，有效链上 lane 可恢复初始 unlisted。库的调用方式是 `new` 显式传入
+  池子，不依赖 `discover`/`getPairs`，因此 `MaxBalanceSet`/`TokenCapSet`/`PairRemoved`
+  管理事件未接入 `sync_events` 不构成初始化或发现缺陷，接入属可选优化；`tokenBudget.cap`
+  不参与定价。
 - **bopAmm**（v1.31.0）：Titan v2 orderbook + `MakerFill` 同块 lots 扣减 + `Paused/Unpaused`；
   通用 reconcile（默认 300s）刷新 asset config/paused。配置变化会丢旧 book，等下一份
   Titan；同块 snapshot 竞态由 `dirty_block` 守卫。无 vault/累积 used。
@@ -295,23 +297,36 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
   活跃池会被饿死）；
 - 某个 variant 到期时刷新该 variant 的全部池；体量小的 8 个 family 不需要
   全局 80 池分批；
-- 失败按 15s 重试，成功按该 variant 的 interval 续期；
+- 批量刷新失败时逐池回退：`init_batch` 整体报错就改为每池单独调用，单池失败只记录
+  该池，不阻断同 variant 的其它池；成功池照常 merge 并触发 hooks；
+- 有失败池时只影响该 variant 的续期：首次失败 15s 后重试，连续失败每次翻倍，
+  上限为该 variant 的 interval；所有池恢复后清空退避并按 interval 续期；
+  `get_block_number` 失败走同一退避；
 - 变更通过 `HookRegistry` 通知；成功 apply 与失败由任务统一日志输出。
 
 默认周期（可由 `PropAmmReconcileConfig` 覆盖）：
+
+**周期依据**：Titan lane/quote、同块 used/consumed/laneFill、vault Transfer/Swapped
+等高频数据都由实时流和事件驱动，周期任务不做它们的 SLA，只负责事件less 的稀疏管理
+字段与事件缺口修复。链上抽样（Ethereum，约 2026-12 的 head）显示这些字段变化很少：
+Jolt 的 `MaxBalanceSet`/`TokenCapSet`/`PairRemoved` 在最近 50,000 块内 0 条；
+Kipseli 的 `getListedTokens()` 在约 200,000 块窗口内保持同样 4 个 token；
+`minSlippageInBps()` 抽样块均为 -3。因此默认值取 **300s**：它表达的是“周期快照
+最迟多久能兜底一次”的有界陈旧窗口，而不是字段每 5 分钟变化一次。若某部署更看重
+管理字段的新鲜度，可在 per-variant 配置里单独收紧，不必改任务代码。
 
 | 协议 | 默认周期 | 说明 |
 |---|---:|---|
 | Fermi | 300s | lane 链上兜底 + params/maxOutput/vault 修复 |
 | Stelaxis | 300s | 原独立 300s reconcile，现迁入通用框架 |
 | Goliath | 300s | 复用 `apply_snapshot` 的 ledger/元数据 merge |
-| Tempest | 60s | vault/元数据兜底；保留 live lane |
-| Kipseli | 60s | listedTokens/chunk/caps/adjuster/vault 的纠错窗口 |
+| Tempest | 300s | vault/元数据兜底；保留 live lane |
+| Kipseli | 300s | listedTokens/chunk/caps/adjuster/vault 的纠错窗口 |
 | TaurusFi | 300s | weights/params/vault |
-| Jolt | 300s | maxBalance/pair 生命周期/vault；管理事件应优先接事件 |
+| Jolt | 300s | maxBalance/pair 生命周期/vault；管理事件接入可选 |
 | BopAmm | 300s | asset config/paused；book 仍由 Titan 提供 |
 
-配置方式：
+配置方式（这里的 60s 只是演示显式覆盖；默认是上表的 300s）：
 
 ```rust
 StateSpaceBuilder::new(provider)
@@ -336,7 +351,7 @@ StateSpaceBuilder::new(provider)
 | Tempest | lane（mid/bands/fill） | `Swapped`（vault + laneFill 回放）；`Paused/Unpaused`；`OpenTakerAccessSet`；`Upgraded` | vault/oracle/lane 元数据/decimals；paused/openTaker 兜底 | 保留 live lane 和 lane fill；不覆盖 lane identity 未变时的 live lane；`vault_snapshot_block` 防同块 Swapped 重复计余额 |
 | Kipseli | lane（price_q25/spread/timestamp） | ERC20 `Transfer`；quoteWrapper swap（used）；`CurveSet`/`BadPenaltySet` | wrapper/propAMM/listedTokens/chunk_index；tier；A/B/caps/target/minSlippage；vault | 身份/chunk 变更即清旧 lane/used 等下一次 Titan；否则保留 live lane/used；vault 只在事件水位不新于快照时覆盖，`vault_snapshot_block` 防重复 Transfer |
 | TaurusFi | lane word/header/params | venue `Swapped`（consumed）；ERC20 `Transfer`（vault） | weights/params/priceScale/defaultStep；oracle/registry/vault 地址；vault 修复 | 保留 quote_slot/block/pair_sequence/consumed；不把链上旧 lane 当 next-block；vault_snapshot_block 防重复 Transfer |
-| Jolt | slot0/updateTimestamp | ERC20 `Transfer`（vault） | max_balance/decimals；pair_listed 重新激活；vault ledger rebase | 保留 slot0/quote/pair_sequence；ledger anchor+redo 保留快照后 Transfer；有效链上 lane 可恢复初始 unlisted；管理事件应优先接事件 |
+| Jolt | slot0/updateTimestamp | ERC20 `Transfer`（vault） | max_balance/decimals；pair_listed 重新激活；vault ledger rebase | 保留 slot0/quote/pair_sequence；ledger anchor+redo 保留快照后 Transfer；有效链上 lane 可恢复初始 unlisted；管理事件接入可选（池子由 `new` 显式传入，不依赖 `discover`/`getPairs`） |
 | BopAmm | book（makers/lots/updateTimestamp） | `MakerFill`；`Paused/Unpaused` | asset config（tickSize/lotSize/assetMinBase/decimals/paused）；无 vault | 配置未变时保留 live book/lane/dirty_block；配置变化即丢旧 book，等下一份 Titan |
 
 补充说明：

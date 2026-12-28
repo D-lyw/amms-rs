@@ -14,7 +14,7 @@
 //! times are wall-clock based and every pool of a variant is refreshed when its
 //! variant is due; there is no fixed 80-pool global batch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,6 @@ use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 use crate::amms::amm::{AutomatedMarketMaker, Variant, AMM};
-use crate::amms::error::AMMError;
 use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
 use crate::amms::stelaxis_prop::types::{
     decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisVenue, STELAXIS_BEACON_GENESIS_TS,
@@ -49,22 +48,37 @@ pub const ETHEREUM_PROPAMM_VARIANTS: [Variant; 8] = [
 ];
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
-const KIPSELI_INTERVAL: Duration = Duration::from_secs(60);
-const TEMPEST_INTERVAL: Duration = Duration::from_secs(60);
 const RECONCILE_TICK: Duration = Duration::from_secs(5);
 const RECONCILE_RETRY: Duration = Duration::from_secs(15);
 
 /// Per-protocol periodic-reconcile policy for the Ethereum PropAMM family.
 ///
-/// The default intervals preserve the former Fermi/Stelaxis 300s cadence and
-/// give the two highest-risk metadata paths (Kipseli chunk/listing identity,
-/// Tempest vault repair) a tighter 60s cadence. Production can override any
-/// variant independently; the shared loop still owns logging and merge logic.
+/// All eight families default to 300s. High-frequency quote/vault/used state is
+/// on Titan/events; the periodic path only repairs sparse admin metadata and
+/// missed event ledgers. 300s is a bounded-staleness upper bound, not a claim
+/// that these fields change every five minutes. Production can override any
+/// variant independently.
 #[derive(Debug, Clone)]
 pub struct PropAmmReconcileConfig {
     pub default_interval: Duration,
     pub intervals: HashMap<Variant, Duration>,
     pub tick_interval: Duration,
+}
+
+#[derive(Debug, Default)]
+struct ReconcileReport {
+    affected: Vec<Address>,
+    failed: Vec<Address>,
+}
+
+/// Next retry delay for a variant that still has failed pools. Starts at
+/// `RECONCILE_RETRY`, doubles each consecutive failure, and never exceeds the
+/// variant's own interval. `current == None` means the previous attempt was
+/// clean, so the backoff restarts from the initial delay.
+fn next_retry_delay(current: Option<Duration>, interval: Duration) -> (Duration, Duration) {
+    let delay = current.unwrap_or(RECONCILE_RETRY).min(interval);
+    let next = delay.saturating_mul(2).min(interval);
+    (delay, next)
 }
 
 impl Default for PropAmmReconcileConfig {
@@ -73,8 +87,6 @@ impl Default for PropAmmReconcileConfig {
         for variant in ETHEREUM_PROPAMM_VARIANTS {
             intervals.insert(variant, DEFAULT_INTERVAL);
         }
-        intervals.insert(Variant::KipseliPropPool, KIPSELI_INTERVAL);
-        intervals.insert(Variant::TempestPropPool, TEMPEST_INTERVAL);
         Self {
             default_interval: DEFAULT_INTERVAL,
             intervals,
@@ -117,6 +129,7 @@ pub async fn run_propamm_reconcile_task<N, P>(
         .copied()
         .map(|variant| (variant, Instant::now()))
         .collect();
+    let mut retry_delay: HashMap<Variant, Duration> = HashMap::new();
 
     loop {
         let now = Instant::now();
@@ -137,37 +150,44 @@ pub async fn run_propamm_reconcile_task<N, P>(
                         error = %e,
                         "PropAMM reconcile: get_block_number failed"
                     );
-                    next_due.insert(variant, Instant::now() + RECONCILE_RETRY);
+                    let (delay, next) =
+                        next_retry_delay(retry_delay.get(&variant).copied(), interval);
+                    retry_delay.insert(variant, next);
+                    next_due.insert(variant, Instant::now() + delay);
                     continue;
                 }
             };
 
-            match reconcile_variant(variant, block, &state, &provider).await {
-                Ok(mut affected) => {
-                    affected.sort();
-                    affected.dedup();
-                    if !affected.is_empty() {
-                        hooks.notify(&affected).await;
-                        debug!(
-                            target: "state_space::propamm_reconcile",
-                            ?variant,
-                            block,
-                            affected = affected.len(),
-                            "PropAMM reconcile applied"
-                        );
-                    }
-                    next_due.insert(variant, Instant::now() + interval);
-                }
-                Err(e) => {
-                    warn!(
-                        target: "state_space::propamm_reconcile",
-                        ?variant,
-                        block,
-                        error = %e,
-                        "PropAMM reconcile failed; retrying"
-                    );
-                    next_due.insert(variant, Instant::now() + RECONCILE_RETRY);
-                }
+            let mut report = reconcile_variant(variant, block, &state, &provider).await;
+            report.affected.sort();
+            report.affected.dedup();
+            report.failed.sort();
+            report.failed.dedup();
+            if !report.affected.is_empty() {
+                hooks.notify(&report.affected).await;
+                debug!(
+                    target: "state_space::propamm_reconcile",
+                    ?variant,
+                    block,
+                    affected = report.affected.len(),
+                    "PropAMM reconcile applied"
+                );
+            }
+            if report.failed.is_empty() {
+                retry_delay.remove(&variant);
+                next_due.insert(variant, Instant::now() + interval);
+            } else {
+                let (delay, next) = next_retry_delay(retry_delay.get(&variant).copied(), interval);
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    ?variant,
+                    block,
+                    failed = report.failed.len(),
+                    retry_in_s = delay.as_secs(),
+                    "PropAMM partial reconcile failed; retrying failed family with backoff"
+                );
+                next_due.insert(variant, Instant::now() + delay);
+                retry_delay.insert(variant, next);
             }
         }
 
@@ -190,16 +210,18 @@ async fn reconcile_variant<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
-) -> Result<Vec<Address>, AMMError>
+) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
 {
     match variant {
         Variant::FermiPropPool => {
-            let mut affected = reconcile_via_batch::<N, P>(variant, block, state, provider).await?;
-            affected.extend(reconcile_fermi_lanes::<N, P>(block, state, provider).await);
-            Ok(affected)
+            let mut report = reconcile_via_batch::<N, P>(variant, block, state, provider).await;
+            let lane = reconcile_fermi_lanes::<N, P>(block, state, provider).await;
+            report.affected.extend(lane.0);
+            report.failed.extend(lane.1);
+            report
         }
         Variant::StelaxisPropPool => reconcile_stelaxis::<N, P>(block, state, provider).await,
         Variant::GoliathPropPool => reconcile_goliath::<N, P>(block, state, provider).await,
@@ -210,7 +232,7 @@ where
         | Variant::BopAmmPropPool => {
             reconcile_via_batch::<N, P>(variant, block, state, provider).await
         }
-        _ => Ok(Vec::new()),
+        _ => ReconcileReport::default(),
     }
 }
 
@@ -228,22 +250,58 @@ async fn reconcile_via_batch<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
-) -> Result<Vec<Address>, AMMError>
+) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
 {
     let pools = collect_variant_clones(state, variant).await;
     if pools.is_empty() {
-        return Ok(Vec::new());
+        return ReconcileReport::default();
     }
-
-    let refreshed = variant
-        .init_batch::<N, P>(pools, BlockId::from(block), provider.clone())
-        .await?;
-    if refreshed.is_empty() {
-        return Ok(Vec::new());
+    let input_addresses: Vec<Address> = pools.iter().map(|pool| pool.address()).collect();
+    let mut refreshed = Vec::new();
+    let mut failed = Vec::new();
+    match variant
+        .init_batch::<N, P>(pools.clone(), BlockId::from(block), provider.clone())
+        .await
+    {
+        Ok(pools) => refreshed = pools,
+        Err(batch_error) => {
+            warn!(
+                target: "state_space::propamm_reconcile",
+                ?variant,
+                error = %batch_error,
+                "PropAMM batch refresh failed; retrying pools independently"
+            );
+            for pool in pools {
+                let address = pool.address();
+                match variant
+                    .init_batch::<N, P>(vec![pool], BlockId::from(block), provider.clone())
+                    .await
+                {
+                    Ok(mut one) if !one.is_empty() => refreshed.append(&mut one),
+                    Ok(_) => failed.push(address),
+                    Err(e) => {
+                        warn!(
+                            target: "state_space::propamm_reconcile",
+                            ?variant,
+                            pool = %address,
+                            error = %e,
+                            "PropAMM per-pool refresh failed"
+                        );
+                        failed.push(address);
+                    }
+                }
+            }
+        }
     }
+    let returned: HashSet<Address> = refreshed.iter().map(|amm| amm.address()).collect();
+    failed.extend(
+        input_addresses
+            .into_iter()
+            .filter(|address| !returned.contains(address)),
+    );
 
     let mut guard = state.write().await;
     let mut affected = Vec::new();
@@ -256,7 +314,7 @@ where
             affected.push(address);
         }
     }
-    Ok(affected)
+    ReconcileReport { affected, failed }
 }
 
 fn merge_batch_refreshed(existing: &mut AMM, refreshed: &AMM, block: u64) -> bool {
@@ -293,7 +351,7 @@ async fn reconcile_fermi_lanes<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
-) -> Vec<Address>
+) -> (Vec<Address>, Vec<Address>)
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
@@ -312,11 +370,12 @@ where
             .collect()
     };
     if pools.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let block_id = BlockId::from(block);
     let mut lanes = HashMap::new();
+    let mut failed = Vec::new();
     for (addr, oracle, token_a, token_b) in pools {
         let price_slot = fermi_oracle_price_slot(token_a, token_b);
         let meta_slot = fermi_oracle_meta_slot(token_a, token_b);
@@ -333,6 +392,7 @@ where
                     error = %e,
                     "Fermi reconcile: oracle lane price read failed"
                 );
+                failed.push(addr);
                 continue;
             }
         };
@@ -359,7 +419,7 @@ where
             affected.push(addr);
         }
     }
-    affected
+    (affected, failed)
 }
 
 fn stelaxis_slot_from_timestamp(ts: u64) -> Option<u64> {
@@ -374,7 +434,7 @@ async fn reconcile_stelaxis<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
-) -> Result<Vec<Address>, AMMError>
+) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
@@ -399,10 +459,11 @@ where
             .collect()
     };
     if pools.is_empty() {
-        return Ok(Vec::new());
+        return ReconcileReport::default();
     }
     let block_id = BlockId::from(block);
     let mut upcoming = Vec::new();
+    let mut failed = Vec::new();
 
     for (addr, venue_addr, oracle, registry, lane_index, token0, token1) in pools {
         let base = stelaxis_lane_slot(oracle, lane_index as u64);
@@ -415,6 +476,7 @@ where
             Ok(w) => w,
             Err(e) => {
                 warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: lane slot0 read failed");
+                failed.push(addr);
                 continue;
             }
         };
@@ -426,10 +488,12 @@ where
             Ok(w) => w,
             Err(e) => {
                 warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: lane slot1 read failed");
+                failed.push(addr);
                 continue;
             }
         };
         let Some(lane) = decode_stelaxis_lane(word0, word1) else {
+            failed.push(addr);
             continue;
         };
         let venue = IStelaxisVenue::new(venue_addr, provider.clone());
@@ -437,6 +501,7 @@ where
             Ok(v) => v,
             Err(e) => {
                 warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: paused() failed");
+                failed.push(addr);
                 continue;
             }
         };
@@ -447,6 +512,7 @@ where
                 Ok(out) => caps[i] = out.cap,
                 Err(e) => {
                     warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: outflow() failed");
+                    failed.push(addr);
                     cap_ok = false;
                     break;
                 }
@@ -509,14 +575,14 @@ where
             affected.push(addr);
         }
     }
-    Ok(affected)
+    ReconcileReport { affected, failed }
 }
 
 async fn reconcile_goliath<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
-) -> Result<Vec<Address>, AMMError>
+) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
@@ -534,6 +600,7 @@ where
     };
     let block_id = BlockId::from(block);
     let mut affected = Vec::new();
+    let mut failed = Vec::new();
     for (addr, probe) in pools {
         let snapshot = match crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
             &probe, block_id, provider,
@@ -548,6 +615,7 @@ where
                     error = %e,
                     "Goliath reconcile: snapshot fetch failed"
                 );
+                failed.push(addr);
                 continue;
             }
         };
@@ -573,10 +641,11 @@ where
                     error = %e,
                     "Goliath reconcile: snapshot merge failed"
                 );
+                failed.push(addr);
             }
         }
     }
-    Ok(affected)
+    ReconcileReport { affected, failed }
 }
 
 #[cfg(test)]
@@ -603,16 +672,46 @@ mod tests {
         );
         assert_eq!(
             config.interval_for(Variant::KipseliPropPool),
-            Duration::from_secs(60)
+            Duration::from_secs(300)
         );
         assert_eq!(
             config.interval_for(Variant::TempestPropPool),
-            Duration::from_secs(60)
+            Duration::from_secs(300)
         );
         let config = config.with_interval(Variant::JoltPropPool, Duration::from_secs(120));
         assert_eq!(
             config.interval_for(Variant::JoltPropPool),
             Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn failed_family_retries_with_bounded_exponential_backoff() {
+        let interval = Duration::from_secs(300);
+        let (delay, next) = next_retry_delay(None, interval);
+        assert_eq!(
+            (delay, next),
+            (Duration::from_secs(15), Duration::from_secs(30))
+        );
+        let (delay, next) = next_retry_delay(Some(next), interval);
+        assert_eq!(
+            (delay, next),
+            (Duration::from_secs(30), Duration::from_secs(60))
+        );
+        let (delay, next) = next_retry_delay(Some(next), interval);
+        assert_eq!(
+            (delay, next),
+            (Duration::from_secs(60), Duration::from_secs(120))
+        );
+        // The cap is the variant's own interval, and a short interval cannot
+        // turn into a hot retry loop.
+        assert_eq!(
+            next_retry_delay(None, Duration::from_secs(10)),
+            (Duration::from_secs(10), Duration::from_secs(10))
+        );
+        assert_eq!(
+            next_retry_delay(Some(Duration::from_secs(300)), interval),
+            (Duration::from_secs(300), Duration::from_secs(300))
         );
     }
 
