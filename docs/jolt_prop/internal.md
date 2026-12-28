@@ -205,6 +205,16 @@ f24=300000, f4=1500
 - 结论：`quoteExactOut` 的 v(x) 公式（A–G0–G3）已闭合；`swapExactOut`
   合约语义/退款见 protocol §4.3；vault 结算/tokenBudget/事件等执行副作用是 out-of-scope（amms-rs 仅做定价）。
 
+**2026-12-28 review fix（fix/jolt_prop_review）验证**
+
+- P0-1: 增加 `AutomatedMarketMaker::simulate_swap_exact_out`（freshness gate + quote_exact_out）。
+- P0-2 synthetic：`f4=500`（f140=875，ks<0）的 stateOverride 状态上，链上
+  `quoteExactOut(quoteExactIn(amt))` 4/4 回到原 amt；新 fallback（x0=0,d0=P）也 4/4 精确相等。
+- P1-2：f0=8 的 reverse `quoteExactOut` 与 quote 一样 revert `0xc7eb3784`（synthetic 验证）。
+- 24 fixture 的 exact-out 覆盖统计曾在上游 review 表中误标为 clamped；实际粗分类为：
+  R p≥0 NB open 14 / R p<0 B open 5 / F p≥0 B open 2 / R p<0 B clamped1 /
+  F p<0 NB open1 / R p<0 B cap0 1。仍存在缺分支覆盖（f0 gate、ks≤0 的冻结 fixture 等）。
+
 ### 2.8 `maxBalance=0`、quoteFillable 与事件通道（archive RPC / 实际 tx）
 
 **maxBalance=0**

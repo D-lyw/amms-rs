@@ -470,6 +470,10 @@ swapExactOut(tokenIn, tokenOut, amountOut, maxAmountIn, recipient, refundTo, dea
 tokenIn.transfer(refundTo, maxAmountIn−amountIn)；写 tokenBudget（5 slots）、
 emit Swapped。exact-in swap 没有这笔 refund。
 
+验证：用 stateOverride 把 fixture 非稳定 pair 的 slot0.f0 改为 8 后，reverse 的 quote 与 quoteExactOut 都 revert `0xc7eb3784`（2026-12-28 synthetic 链上验证）。
+
+2026-12-28 synthetic 验证：把 f4 改成 500（f140=875 → ks=cap−f140<0）后，链上 quoteExactOut(quoteExactIn(amt)) 在 4 个 amt 上完全回到原 amt；rust `quote_exact_out` 的 `ks<=0 → x0=0,d0=P` fallback 也逐点相等。
+
 ## 6. 约束、边界、失败顺序
 
 ### 6.1 quote 的检查顺序（trace）
