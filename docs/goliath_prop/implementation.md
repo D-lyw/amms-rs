@@ -62,10 +62,11 @@ virtual_address = keccak256(abi.encode("GoliathProp", goliath_address,
 | `quote_block` | Titan v2 `venue.blockNumber`；必须 == `processed_head + 1` |
 | `pair_sequence` | Titan `pairSequences` 的 per-pair 单调守卫 |
 | `processed_head` / `target_block` | StateSpace head 原子（或单测显式目标块） |
-| `last_synced_block` | 块级水位；只做幂等/回卷，**不能**判断价格是否新鲜 |
+| `last_synced_block` | 事件块级水位；只做幂等/回卷，**不能**判断价格是否新鲜 |
+| `chain_snapshot_block` | 链上 bootstrap 元数据（vault/engine/cap/guard/pair_listed）的最近快照块；旧快照不能回卷它 |
 | `pair_listed` | `getVault` 是否仍返回非零；删除 pair 时置 false，拒绝报价 |
 | `virtual_address`, `chain_id`, `created_block` | StateSpace 身份 |
-| `simulate_swap_mut` 的库存更新 | 通过 ledger 的合成块记录（不改链上价格） |
+| `simulate_swap_mut` 的库存更新 | ledger 的 **sim overlay**（不写 `entries`）；真实 `Swapped` / 成功 rebase/anchor 清空 |
 
 不存 `spot_prices` 缓存；`spot_price` 默认走 `calculate_price`（Goliath 的价格
 计算是几十次整数运算，足够便宜）。
@@ -83,14 +84,18 @@ virtual_address = keccak256(abi.encode("GoliathProp", goliath_address,
 4. 读 base/quote 的 `decimals()` 和 vault 的两个 `balanceOf()`。
 5. 用 `goliath_engine_config(price_engine_address)` 填 `cap/price_min/price_max`，
    并校验配置里的 base/quote 与池一致（防写错表）。
-6. `balance_ledger.anchor(block, bal_base, bal_quote)`；
-   `set_last_synced_block(block)`；`pair_listed=true`；**清空 Titan 报价身份**
-   (`quote_slot/quote_block=None`, `pair_sequence=0`) → 等下一份 Titan 快照才
-   可 `simulate_swap`（链上旧 slot0 不是 next-block 报价）。
+6. 校验通过后调用 `apply_snapshot`：`chain_snapshot_block=block`；
+   `balance_ledger` anchor/rebase；`pair_listed=true`；**字段级 merge**：
+   - 同一 vault/同一 engine、quote 仍 fresh 且 `quote_block > snap.block`：
+     保留 `price/fee/expiry/quote_slot/quote_block/pair_sequence`（不动 Titan 报价）；
+   - 否则用链上 slot0 做 bootstrap 并清空 quote 身份（等下一份 Titan 快照）；
+   - `snap.block < chain_snapshot_block` 的旧快照只允许 ledger rebase，不能回卷
+     vault/engine/cap/guard/pair_listed 或清空 Titan 报价。
 
 `GoliathPropPool::init()`（trait）与 `Factory::sync` 都走 `init_batch`。
 `Factory::sync_all_pools` 也走 `init_batch`，因此维护周期可以修复
-slot0/余额/decimals/vault/engine 的链上 drift。
+slot0/余额/decimals/vault/engine 的链上 drift。`init_batch` 按池隔离错误：
+单个未知 engine/读取失败的 pool warn 后被跳过，其他健康 Goliath 池仍返回。
 
 `batch::fetch_snapshot_at(pool, block, provider)` 是 **只读无锁** 的读取：
 `getVault` → vault slot1 → engine slot0 → 两个 `balanceOf`。它只用于
@@ -123,10 +128,12 @@ revert `"insufficient output"`（fork 实测），没有 partial fill。因此
 trait 的 `UnsupportedSwapExactOut`。如未来需要 off-chain 反解，应把 increasing
 branch、guard 边界和 vault cap 一起建模，并明确标注非链上语义。
 
-`simulate_swap_mut` 在成功报价后把成交写进 ledger（合成块 = 当前
-`last_synced_block`/锚点之后的下一块），于是同一池的后续模拟看到更新后的
-库存（Goliath 没有额外的同块 used 字段，库存就是全部反馈）。真实事件/快照
-会按 ledger 的 rebase 语义吸收或覆盖模拟状态。
+`simulate_swap_mut` 在成功报价后把成交写进 ledger 的 **sim overlay**
+（`record_simulated_swap`），不进入按真实块聚合的 `entries`，不改 anchor/
+`last_event_block`；`current()` 会把 overlay 叠加，所以同一池后续模拟看到
+库存反馈。接受真实 `Swapped`（`record`）或成功 `anchor`/`rebase` 会清空
+overlay，避免下一次同块真实增量与模拟增量双计。旧的“合成块 entries”会与
+真实 `Swapped` 撞块，已淘汰。
 
 `calculate_price` 用 slot0 的 `p` 换算 human 价格：
 
@@ -240,8 +247,11 @@ tokenIn=quote,tokenOut=base -> d_quote=+amountIn, d_base=-amountOut
   `resolve_goliath_targets` 按 token 对路由 `Swapped` 到虚拟池。
 - **没有** Goliath 专用 slot0 轮询任务，也没有 `with_goliath_sync_interval`：
   价格来自 Titan；余额主通道是 `Swapped`；链上 `getVault`/slot1/余额只在
-  `init_batch`（`Factory::sync_all_pools`，consumer 默认 maintenance 360s）读。
-  运行时新 pair 仍需 factory `discover` + `with_amms` 重载。
+  `init_batch`/maintenance 读。注意：**amms-rs 的 `StateSpaceBuilder` 默认
+  `maintenance_interval=None`**；生产消费方 `dex-arbitrage` 的 `SyncIntervals`
+  默认 `maintenance_interval_secs=360` 会调用 `.with_maintenance_interval`
+（当前其 loader 是否已接 Goliath 需单独确认）。运行时新 pair 仍需 factory
+`discover` + `with_amms` 重载。
 
 ### 8.3 新鲜度 gate
 
@@ -256,6 +266,30 @@ quote_is_fresh = pair_listed
 `quote_exact_in` 是纯数学入口，保留给测试/回放，不做这个 gate。
 `is_active_at(ts)` 是链上原始 `expiry > ts`（诊断用），不是 Titan 报价 gate。
 Titan 流断/快照过期时**不能**用链上旧 slot0 顶上——链上 slot0 在下一块已过期。
+
+### 8.4 字段级 maintenance merge 与 Goliath reconcile
+
+Goliath 的状态分三套独立水位，不能用 `last_synced_block` 一刀切：
+
+| 字段组 | 水位 |
+|---|---|
+| `price/fee/expiry/quote_*` | Titan `quote_block` |
+| vault 余额 | `balance_ledger.anchor_block()` + redo entries |
+| vault/engine/cap/guard/pair_listed | `chain_snapshot_block` |
+
+- `apply_snapshot` 按上表判断：旧于 `chain_snapshot_block` 的 metadata 不回卷；
+  `quote_block > snap.block` 且 vault/engine 不变且 quote fresh 时保留 Titan
+  报价；余额/元数据照常合并。
+- maintenance coverage 原来在 `drain_maintenance_coverage_batch` 有独立的
+  `last_synced_block > canonical` 前置/后置闸门，且会走 `sync_all_pools` 的
+  整池替换；Goliath 现在在这条路径**特判**为
+  `execute_goliath_snapshot_reconcile`：锁外按 canonical 块 `fetch_snapshot_at`
+  → 短写锁内对 current existing 调 `apply_snapshot`（不替换、不回退 `last_synced`）。
+- `execute_pending_task` 的 Resync 分支同样把 Goliath 加进
+  `resync_skips_block_watermark_gate` 并走这个 helper；因此
+  `last_synced_block` 被 `Swapped` 推到 target 之后不会饿死 reconcile。
+- `Swapped` 事件、Titan quote 和链上 metadata 分别按各自水位推进；回卷/重复
+  快照不会覆盖更新字段。
 
 ## 9. 校验与验收
 

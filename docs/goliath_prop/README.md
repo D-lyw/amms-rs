@@ -51,7 +51,7 @@ ETHEREUM_PROVIDER=<mainnet-rpc> GOLIATH_LIVE_VERIFY_SECS=300 \
 
 当前结果（2026-12-25）：
 
-- `cargo test --lib goliath_prop`：**26/26** 通过
+- `cargo test --lib goliath_prop`：**32/32** 通过
   （slot0 编解码、虚拟地址、USDC/WETH 与 WBTC 两份链上样本、ceil-diff、
   严格价格护栏边界、溢出、ledger anchor/record/rebase、Swapped 方向、
   `simulate_swap_mut` 库存反馈、`calculate_price`）。
@@ -76,6 +76,21 @@ ETHEREUM_PROVIDER=<mainnet-rpc> GOLIATH_LIVE_VERIFY_SECS=300 \
   expiry/balances` 以及 `1e6 USDC→WETH` / `1e18 WETH→USDC` 两份真实 quote。
 - 额外 state-override 对拍：4 个 pair × 2 方向 × amount `{1e6,1e8,1e12}` =
   **24/24** 与链上 `quote` 一致（含 0 与 revert 边界；details in `internal.md`）。
+
+## 2026-12-28 review 修复
+
+- `init_batch` 单池错误隔离：未知 engine/单池失败不再拖垮其他 Goliath 池。
+- `simulate_swap_mut` 改为 ledger 的 **sim overlay**，不写真实块 entries；真实
+  `Swapped` / 成功 `anchor`/`rebase` 清空 overlay（不再与下一块事件撞块双计）。
+- `apply_snapshot` 字段级合并：新增 `chain_snapshot_block`；同 vault/engine、
+  quote 仍 fresh 且 `quote_block > snap.block` 时保留 Titan 报价；旧于
+  `chain_snapshot_block` 的快照不能回卷 vault/engine/cap/guard/pair_listed。
+- Goliath 接入通用 maintenance coverage 与 pending Resync 的专用 merge
+  helper（锁外 fetch → 写锁内对 current existing 合并），不再被
+  `last_synced_block` 水位闸门挡住；见 `implementation.md` §8.4。
+- 修复后复验：Goliath lib 32/32；fork 8/8 + capacity boundary；archive init
+  live 1/1；Titan venue live 1/1；45s live drift 32 quote checks / 0 mismatch /
+  8 pair-dirs。
 
 ## 已知边界
 

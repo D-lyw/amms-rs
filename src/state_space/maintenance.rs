@@ -209,10 +209,24 @@ fn should_skip_async_apply(
 /// - **Caliber**：`apply_batch_update`（`batchUpdateParameters`）/`apply_chain_swap`
 ///   每块推进水位。
 /// - **Elfomo**：`updatePrices` 每块推进水位。
+/// - **Goliath**：`Swapped`（每块可能多笔）把 `last_synced_block` 推进到事件块，
+///   但事件只改余额；`apply_snapshot` 用 ledger rebase + `chain_snapshot_block` +
+///   `quote_block` 字段水位安全 merge，因此不能被块级 gate 饿死。
 /// - 其余池型闸门保留：BinaryFi 的水位只由快照 `apply_snapshot` 推进，
 ///   不会高于它自己的快照目标块。
 fn resync_skips_block_watermark_gate(amm: &AMM) -> bool {
-    matches!(amm, AMM::CaliberPropPool(_) | AMM::ElfomoFiPropPool(_))
+    matches!(
+        amm,
+        AMM::CaliberPropPool(_) | AMM::ElfomoFiPropPool(_) | AMM::GoliathPropPool(_)
+    )
+}
+
+/// The coverage batch has its own early `last_synced_block > canonical` gate
+/// (separate from `execute_pending_task`). Goliath is exempt for the same reason
+/// as the Resync gate: Swapped advances last_synced, while `apply_snapshot`
+/// merges ledger/quote/metadata with per-field watermarks.
+fn maintenance_coverage_skips_last_synced_gate(amm: &AMM) -> bool {
+    matches!(amm, AMM::GoliathPropPool(_))
 }
 
 /// AsyncUpdate 快照写回前是否因"本地已更新"竞态丢弃。
@@ -660,10 +674,18 @@ impl<N, P> StateSpaceManager<N, P> {
             HashMap::new();
         let mut drop_addresses = Vec::new();
         let mut deferred_addresses: Vec<(Address, u64)> = Vec::new();
+        let mut goliath_addresses = Vec::new();
         {
             let guard = state.read().await;
             for (address, _) in &due_tasks {
                 if let Some(amm) = guard.state.get(address) {
+                    // Goliath merges with current-existing state below (ledger
+                    // rebase + per-field watermarks). `last_synced_block` is
+                    // advanced by Swapped and must not gate this reconcile.
+                    if maintenance_coverage_skips_last_synced_gate(amm.as_ref()) {
+                        goliath_addresses.push(*address);
+                        continue;
+                    }
                     if amm.last_synced_block() > canonical {
                         deferred_addresses.push((*address, amm.last_synced_block()));
                         continue;
@@ -731,7 +753,29 @@ impl<N, P> StateSpaceManager<N, P> {
             }
         }
 
-        let mut success_addresses = Vec::new();
+        let mut goliath_success_addresses = Vec::new();
+        for address in goliath_addresses {
+            match Self::execute_goliath_snapshot_reconcile(provider, state, address, canonical)
+                .await
+            {
+                Ok(PendingExecutionOutcome::Applied) => goliath_success_addresses.push(address),
+                Ok(PendingExecutionOutcome::MissingPool) => drop_addresses.push(address),
+                Ok(PendingExecutionOutcome::DeferredStale(required)) => {
+                    deferred_addresses.push((address, required))
+                }
+                Ok(PendingExecutionOutcome::RetryLater(_))
+                | Ok(PendingExecutionOutcome::SkippedStale) => failed_addresses.push(address),
+                Err(e) => {
+                    warn!(
+                        ?address,
+                        "Goliath maintenance coverage reconcile failed: {e}"
+                    );
+                    failed_addresses.push(address);
+                }
+            }
+        }
+
+        let mut success_addresses = goliath_success_addresses;
         {
             let mut guard = state.write().await;
             for mut pool in synced_pools {
@@ -921,6 +965,58 @@ impl<N, P> StateSpaceManager<N, P> {
         Ok(PendingExecutionOutcome::Applied)
     }
 
+    /// Goliath maintenance Resync: lock-free pinned fetch -> short write lock
+    /// merge into the *current existing* pool. `apply_snapshot` already does
+    /// field-level watermarks (metadata/ledger/Titan quote); it must not be
+    /// replaced by a stale whole-pool clone. `last_synced_block` may be ahead
+    /// of `target_block` because `Swapped` advances it — that is not a reason
+    /// to defer: ledger.rebase + quote_block / chain_snapshot_block handle it.
+    async fn execute_goliath_snapshot_reconcile(
+        provider: &P,
+        state: &Arc<RwLock<StateSpace>>,
+        address: Address,
+        target_block: u64,
+    ) -> Result<PendingExecutionOutcome, AMMError>
+    where
+        P: Provider<N> + Clone,
+        N: Network,
+    {
+        let probe = {
+            let guard = state.read().await;
+            match guard.get(&address) {
+                Some(AMM::GoliathPropPool(p)) => p.clone(),
+                _ => return Ok(PendingExecutionOutcome::MissingPool),
+            }
+        };
+        let snapshot = match crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
+            &probe,
+            BlockId::from(target_block),
+            provider,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(AMMError::BlockNotAvailable { .. }) => {
+                return Ok(PendingExecutionOutcome::RetryLater(target_block));
+            }
+            Err(e) => return Err(e),
+        };
+
+        let mut guard = state.write().await;
+        let Some(existing) = guard.get_mut_cow(&address) else {
+            return Ok(PendingExecutionOutcome::MissingPool);
+        };
+        let AMM::GoliathPropPool(existing) = existing else {
+            return Ok(PendingExecutionOutcome::MissingPool);
+        };
+        if let Some(snap) = snapshot {
+            existing.apply_snapshot(&snap)?;
+        } else {
+            existing.apply_unlisted_snapshot(target_block);
+        }
+        Ok(PendingExecutionOutcome::Applied)
+    }
+
     async fn execute_pending_task(
         provider: &P,
         state: &Arc<RwLock<StateSpace>>,
@@ -1027,6 +1123,15 @@ impl<N, P> StateSpaceManager<N, P> {
                         }
                         AMM::CaliberPropPool(_) => {
                             Self::execute_caliber_snapshot_reconcile(
+                                provider,
+                                state,
+                                address,
+                                target_block,
+                            )
+                            .await
+                        }
+                        AMM::GoliathPropPool(_) => {
+                            Self::execute_goliath_snapshot_reconcile(
                                 provider,
                                 state,
                                 address,
@@ -3266,11 +3371,16 @@ mod tests {
         let binaryfi =
             AMM::BinaryFiPropPool(crate::amms::binaryfi_prop::BinaryFiPropPool::default());
         let other = AMM::FermiPropPool(crate::amms::fermi_prop::FermiPropPool::default());
+        let goliath = AMM::GoliathPropPool(crate::amms::goliath_prop::GoliathPropPool::default());
 
         assert!(resync_skips_block_watermark_gate(&caliber));
         assert!(resync_skips_block_watermark_gate(&elfomo));
+        assert!(resync_skips_block_watermark_gate(&goliath));
         assert!(!resync_skips_block_watermark_gate(&binaryfi));
         assert!(!resync_skips_block_watermark_gate(&other));
+        assert!(maintenance_coverage_skips_last_synced_gate(&goliath));
+        assert!(!maintenance_coverage_skips_last_synced_gate(&binaryfi));
+        assert!(!maintenance_coverage_skips_last_synced_gate(&other));
     }
 
     /// 水位契约（`AutomatedMarketMaker::set_last_synced_block`）：只前进不回退。

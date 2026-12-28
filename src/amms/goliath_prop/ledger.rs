@@ -72,6 +72,12 @@ pub struct GoliathVaultLedger {
     base_quote: i128,
     /// 按块升序、块内聚合的净变化。
     entries: BTreeMap<u64, GoliathVaultDelta>,
+    /// 仅由 `simulate_swap_mut` 写入的模拟净变化。它是 overlay，**不是**
+    /// 链上事实，绝不进入 `entries`（避免与未来真实 `Swapped` 撞块双计）。
+    #[serde(default)]
+    sim_base: i128,
+    #[serde(default)]
+    sim_quote: i128,
     /// 已记录事件的最高块（观测用）。
     last_event_block: u64,
 }
@@ -84,6 +90,8 @@ impl Default for GoliathVaultLedger {
             base_base: 0,
             base_quote: 0,
             entries: BTreeMap::new(),
+            sim_base: 0,
+            sim_quote: 0,
             last_event_block: 0,
         }
     }
@@ -125,6 +133,7 @@ impl GoliathVaultLedger {
     /// 块 `block` 末的链上真值已包含该块及更早的全部成交，因此清掉
     /// `≤ block` 的条目，避免与锚点重复入账。
     pub fn anchor(&mut self, block: u64, vault_base: U256, vault_quote: U256) {
+        self.clear_simulated();
         self.anchored = true;
         self.base_block = block;
         self.base_base = to_i128(vault_base);
@@ -143,6 +152,11 @@ impl GoliathVaultLedger {
         if self.anchored && self.base_block != 0 && block <= self.base_block {
             return false;
         }
+        // A real accepted event is authoritative chain state; speculative
+        // `simulate_swap_mut` deltas from before it must not survive into the
+        // next quote. Stale/covered events (early return above) leave the
+        // overlay untouched because they do not change committed state.
+        self.clear_simulated();
         let entry = self.entries.entry(block).or_default();
         entry.d_base = entry.d_base.saturating_add(d_base);
         entry.d_quote = entry.d_quote.saturating_add(d_quote);
@@ -151,6 +165,34 @@ impl GoliathVaultLedger {
         }
         self.fold_overflow();
         true
+    }
+
+    /// 记录 `simulate_swap_mut` 的模拟净变化：只叠加到 overlay，不写
+    /// `entries`、不改 anchor / `last_event_block`。真实 `Swapped` 或成功
+    /// `anchor` / `rebase` 会清空 overlay。
+    pub fn record_simulated_swap(
+        &mut self,
+        base_to_quote: bool,
+        amount_in: U256,
+        amount_out: U256,
+    ) {
+        let (d_base, d_quote) = if base_to_quote {
+            (to_i128(amount_in), -to_i128(amount_out))
+        } else {
+            (-to_i128(amount_out), to_i128(amount_in))
+        };
+        self.sim_base = self.sim_base.saturating_add(d_base);
+        self.sim_quote = self.sim_quote.saturating_add(d_quote);
+    }
+
+    fn clear_simulated(&mut self) {
+        self.sim_base = 0;
+        self.sim_quote = 0;
+    }
+
+    /// 当前模拟 overlay（诊断/测试用）。
+    pub fn simulated_delta(&self) -> (i128, i128) {
+        (self.sim_base, self.sim_quote)
     }
 
     /// 记录一笔 `Swapped`（按 pair 方向给出正的 amount_in / amount_out）。
@@ -194,7 +236,10 @@ impl GoliathVaultLedger {
             base = base.saturating_add(delta.d_base);
             quote = quote.saturating_add(delta.d_quote);
         }
-        (base, quote)
+        (
+            base.saturating_add(self.sim_base),
+            quote.saturating_add(self.sim_quote),
+        )
     }
 
     /// 当前余额（负值截断为 0；诊断看 `current_signed`）。
@@ -280,6 +325,31 @@ mod tests {
         assert_eq!(l.rebase(99, u(1), u(1)), GoliathLedgerApply::SkippedStale);
         assert_eq!(l.current_signed(), before);
         assert_eq!(l.anchor_block(), 100);
+    }
+
+    #[test]
+    fn simulated_delta_is_overlay_and_cleared_by_real_updates() {
+        let mut l = GoliathVaultLedger::new();
+        l.anchor(100, u(1_000), u(2_000));
+        l.record_simulated_swap(true, u(10), u(20));
+        assert_eq!(l.len(), 0, "simulation must not create entries");
+        assert_eq!(l.current_signed(), (1_010, 1_980));
+        assert_eq!(l.simulated_delta(), (10, -20));
+
+        // A real accepted Swapped supersedes the speculative overlay and is
+        // recorded only once under its real block.
+        assert!(l.record_swap(101, false, u(30), u(40)));
+        assert_eq!(l.current_signed(), (960, 2_030));
+        assert_eq!(l.simulated_delta(), (0, 0));
+        assert_eq!(l.len(), 1);
+
+        // A snapshot also clears the overlay.
+        l.record_simulated_swap(true, u(5), u(7));
+        assert_eq!(l.current_signed(), (965, 2_023));
+        let applied = l.rebase(101, u(960), u(2_030));
+        assert_eq!(applied, GoliathLedgerApply::Anchored);
+        assert_eq!(l.simulated_delta(), (0, 0));
+        assert_eq!(l.current_signed(), (960, 2_030));
     }
 
     #[test]

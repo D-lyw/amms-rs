@@ -426,9 +426,11 @@ titan_getPammVenues → venues[maker="Goliath"]
   作为可报价格**；
 - `is_active_at(ts)` 保留为原始 `expiry > ts` 的链上判定，用于诊断/调用方
   额外观测；`quote_is_fresh()` 才是 Titan 报价的 gate；
-- 链上 `init_batch` 读到的 slot0 只用于 bootstrap（并清空 `quote_slot/
-  quote_block/pair_sequence`），必须等下一份 Titan 快照；maintenance
-  `init_batch` 也会回到等待 Titan 的语义。
+- 链上 `init_batch` 读到的 slot0 只用于 bootstrap。`apply_snapshot` 按字段级
+  水位合并：同 vault/engine 且现有 Titan quote 仍 fresh 并 `quote_block >
+  snap.block` 时保留 `price/fee/expiry/quote_slot/quote_block/pair_sequence`；
+  否则才用链上 slot0 bootstrap 并清空 quote 等下一份 Titan 快照。maintenance
+  不会无条件制造报价空窗（见 implementation §8.4）。
 
 为什么必须这样：`updatePrice` 把 `expiry` 写成 `block.timestamp + 1`，链上
 canonical 读到的 slot0 在下个块已过期；普通 RPC 轮询永远只能看到过去块。

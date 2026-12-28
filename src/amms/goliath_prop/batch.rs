@@ -2,9 +2,12 @@
 //!
 //! 单池读取顺序：`getVault` → vault slot1 → engine slot0 → base/quote
 //! `balanceOf`。价格主源是 Titan v2 `stateOverride`（`titan.rs`）；这里的
-//! 链上 slot0 是旧块值，只用于 init / maintenance 的 bootstrap（会清空
-//! `quote_slot/quote_block`，等下一份 Titan 快照才重新可报）。`fetch_snapshot_at`
-//! 不持任何 state 锁；写回由调用方在短写锁里对 current existing 做 merge。
+//! 链上 slot0 是旧块值，只用于 init / maintenance 的 bootstrap。
+//! `apply_snapshot` 做字段级 merge：同 vault/engine 且现有 Titan quote 更新
+//! （`quote_block > snap.block` 且 quote fresh）时保留 quote；否则才用
+//! slot0 bootstrap 并清空 `quote_slot/quote_block` 等下一份 Titan 快照。
+//! `fetch_snapshot_at` 不持任何 state 锁；写回由调用方在短写锁里对 current
+//! existing 做 merge。
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -17,6 +20,7 @@ use alloy::{
     primitives::{Address, B256, U256},
     providers::Provider,
 };
+use tracing::warn;
 
 use super::types::{
     decode_goliath_slot0, goliath_engine_config, GoliathSlot0, GoliathSnapshot, IGoliathAmm,
@@ -132,8 +136,9 @@ where
 ///
 /// - `getVault==0`：标记 `pair_listed=false`，返回（不抛错；maintenance 对
 ///   被删 pair 不会无限重试）。
-/// - 成功：读 decimals，`apply_snapshot` 合并 slot0/余额并清空 Titan quote
-///   身份（等待下一份 Titan 快照），同时设置 `last_synced_block`。
+/// - 成功：读 decimals，`apply_snapshot` 合并 slot0/余额并按字段水位决定
+///   是否保留较新的 Titan quote（同 vault/engine 且 quote_block>snap.block），
+///   同时设置 `chain_snapshot_block` / `last_synced_block`。
 pub async fn init_one<N, P>(
     mut pool: GoliathPropPool,
     block: BlockId,
@@ -222,17 +227,33 @@ where
     // 4 个池的读取互不依赖：并发执行（每个池约 7 个 eth_call），把 init_batch
     // 的墙钟从"串行 28 次 RPC"降到"单池 7 次 RPC"。`join_all` 保持输入顺序。
     let provider_ref = &provider;
-    let results = futures::future::join_all(
-        pools
-            .into_iter()
-            .map(|pool| init_one::<N, P>(pool, block, provider_ref)),
-    )
+    let results = futures::future::join_all(pools.into_iter().map(|pool| async move {
+        let address = pool.virtual_address;
+        (address, init_one::<N, P>(pool, block, provider_ref).await)
+    }))
     .await;
+    // A bad/new pair (for example an engine missing from the compile-time
+    // GoliathEngineConfig table) must not abort initialization/reconciliation
+    // of the other independent Goliath vaults. Keep successes in input order;
+    // the caller sees the omitted address as a failed pool and retries it.
+    Ok(collect_initialized(results))
+}
+
+/// Collect per-pool init results, skipping/logging individual failures.
+fn collect_initialized(results: Vec<(Address, Result<GoliathPropPool, AMMError>)>) -> Vec<AMM> {
     let mut out = Vec::with_capacity(results.len());
-    for result in results {
-        out.push(AMM::GoliathPropPool(result?));
+    for (address, result) in results {
+        match result {
+            Ok(pool) => out.push(AMM::GoliathPropPool(pool)),
+            Err(e) => warn!(
+                target: "goliath_prop::batch",
+                pool = %address,
+                error = %e,
+                "goliath init failed for one pool; continuing with other pools"
+            ),
+        }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -241,6 +262,21 @@ mod tests {
     use crate::amms::goliath_prop::{
         GOLIATH_AMM_ADDRESS, GOLIATH_ENGINE_USDC_WETH, GOLIATH_USDC, GOLIATH_WETH,
     };
+
+    #[test]
+    fn one_bad_pool_does_not_abort_the_batch() {
+        let ok = GoliathPropPool::new(GOLIATH_AMM_ADDRESS, GOLIATH_USDC, GOLIATH_WETH);
+        let addr = ok.virtual_address;
+        let out = collect_initialized(vec![
+            (addr, Ok(ok)),
+            (
+                Address::with_last_byte(0x42),
+                Err(AMMError::Msg("unknown price engine".into())),
+            ),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address(), addr);
+    }
 
     #[test]
     fn snapshot_fetch_requires_pinned_block() {

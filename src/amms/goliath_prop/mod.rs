@@ -113,6 +113,11 @@ pub struct GoliathPropPool {
     pub pair_sequence: U256,
     /// 块级水位（仅幂等/回卷；不是价格新鲜度）。
     pub last_synced_block: u64,
+    /// 链上 bootstrap 元数据（vault / priceEngine / cap / guard / pair_listed）
+    /// 的最近快照块。与 `last_synced_block`（被 Swapped 事件推进）分离，
+    /// 防止 maintenance 的旧快照把已经更新的元数据回卷。
+    #[serde(default)]
+    pub chain_snapshot_block: u64,
     /// 首次发现/创建块。
     pub created_block: u64,
     /// StateSpace key。
@@ -171,6 +176,7 @@ impl GoliathPropPool {
             quote_block: None,
             pair_sequence: U256::ZERO,
             last_synced_block: 0,
+            chain_snapshot_block: 0,
             created_block: 0,
             virtual_address: goliath_virtual_address(goliath_address, token0, token1),
             chain_id: GOLIATH_CHAIN_ID,
@@ -273,41 +279,73 @@ impl GoliathPropPool {
         self.pair_listed = false;
     }
 
+    /// Apply a chain snapshot that reports `getVault(token0,token1) == 0`.
+    /// `chain_snapshot_block` guards metadata rollback just like a non-zero snapshot.
+    pub fn apply_unlisted_snapshot(&mut self, block: u64) {
+        if block >= self.chain_snapshot_block {
+            self.mark_unlisted();
+            self.chain_snapshot_block = block;
+        }
+        self.last_synced_block = self.last_synced_block.max(block);
+    }
+
     /// 合并一次锚定块 `snap.block` 的**链上 bootstrap 快照**。
     ///
-    /// 只用于 `init_batch` / maintenance 的链上状态重锚（不是报价主源）：
-    /// - vault 被 owner 替换 → 重置库存账本；
-    /// - engine 的 base/quote 配置校验失败 → 整次拒绝，不改半状态；
-    /// - **清空 Titan 报价身份**（`quote_slot/quote_block/pair_sequence`）：
-    ///   链上 slot0 是旧块值，不能当作下一块报价；等下一份 Titan stateOverride
-    ///   才重新可报（与 Stelaxis/Kipseli 的 init 语义一致）。
-    /// - balances 走 ledger anchor/rebase（保留 > snap.block 的事件条目）。
+    /// 只用于 `init_batch` / maintenance 的链上状态重锚（不是报价主源）。
+    /// 三类字段按各自水位合并：
+    /// - vault / priceEngine / cap / guard / pair_listed：`chain_snapshot_block` 水位；
+    /// - vault base/quote：`balance_ledger` 的 anchor+redo rebase；
+    /// - price/fee/expiry/quote_*：Titan 的 `quote_block` 水位。
+    ///
+    /// 当 vault / engine 未变、现有 Titan quote 仍 fresh 且 `quote_block > snap.block`
+    /// 时，链上旧 slot0 不覆盖 Titan 报价；否则清空 quote 身份等下一份 Titan 快照。
+    /// 这样 maintenance/init 不会无故制造一个 Titan 报价空窗，也不会用旧快照
+    /// 回卷已经更新的 Titan 报价或链上元数据。
     pub fn apply_snapshot(&mut self, snap: &GoliathSnapshot) -> Result<(), AMMError> {
-        if snap.vault_address.is_zero() {
-            self.mark_unlisted();
+        // 旧于已应用的链上元数据快照：不能覆盖 vault/engine/guard，也不能清
+        // Titan quote。余额 ledger 仍可安全 rebase（S < anchor 时会 SkippedStale）。
+        if snap.block < self.chain_snapshot_block {
+            let _ = self
+                .balance_ledger
+                .rebase(snap.block, snap.bal_base, snap.bal_quote);
             self.last_synced_block = self.last_synced_block.max(snap.block);
+            return Ok(());
+        }
+        if snap.vault_address.is_zero() {
+            self.apply_unlisted_snapshot(snap.block);
             return Ok(());
         }
         // 先验证再改状态，未知 engine / 方向不匹配必须整次拒绝。
         let cfg = self.engine_config_checked(snap.price_engine_address)?;
 
         let vault_changed = snap.vault_address != self.vault_address;
+        let engine_changed = snap.price_engine_address != self.price_engine_address;
+        let same_identity = !vault_changed && !engine_changed;
+        // 链上快照是块末状态；Titan quote 是下一块报价，块号严格更大才是
+        // 更新的信息。quote 的 expiry / target-block gate 由 quote_is_fresh 检查。
+        let keep_quote = same_identity
+            && self.quote_is_fresh()
+            && self
+                .quote_block
+                .is_some_and(|quote_block| quote_block > snap.block);
+
         if vault_changed {
             self.vault_address = snap.vault_address;
             self.balance_ledger = GoliathVaultLedger::new();
         }
-
         self.price_engine_address = snap.price_engine_address;
-        self.price = snap.price;
-        self.fee = snap.fee;
-        self.expiry = snap.expiry;
         self.cap = cfg.cap;
         self.price_min = cfg.price_min;
         self.price_max = cfg.price_max;
-        // 链上旧 slot0 不是 Titan 的 next-block 报价：没有 Titan 快照就不报价。
-        self.quote_slot = None;
-        self.quote_block = None;
-        self.pair_sequence = U256::ZERO;
+        if !keep_quote {
+            self.price = snap.price;
+            self.fee = snap.fee;
+            self.expiry = snap.expiry;
+            // 链上旧 slot0 不是 Titan 的 next-block 报价：没有 Titan 快照就不报价。
+            self.quote_slot = None;
+            self.quote_block = None;
+            self.pair_sequence = U256::ZERO;
+        }
 
         if vault_changed {
             self.balance_ledger
@@ -319,6 +357,7 @@ impl GoliathPropPool {
         }
 
         self.pair_listed = true;
+        self.chain_snapshot_block = snap.block;
         self.last_synced_block = self.last_synced_block.max(snap.block);
         Ok(())
     }
@@ -650,14 +689,10 @@ impl AutomatedMarketMaker for GoliathPropPool {
             return Ok(out);
         };
         // Goliath 没有额外的同块 used；库存变化就是下一笔报价的全部反馈。
-        // 用合成块（严格大于当前锚点/水位）记录，后续真实快照 rebase 时按块
-        // 语义吸收或覆盖；不是链上事件。
-        let sim_block = self
-            .last_synced_block
-            .max(self.balance_ledger.anchor_block())
-            .saturating_add(1);
+        // 但它只是本地模拟，写入 ledger 的 overlay，不进入按真实块聚合的
+        // entries —— 否则下一次同块的 Swapped 会与模拟增量双计。
         self.balance_ledger
-            .record_swap(sim_block, base_to_quote, amount_in, out);
+            .record_simulated_swap(base_to_quote, amount_in, out);
         Ok(out)
     }
 
@@ -706,6 +741,7 @@ mod tests {
         p.pair_sequence = U256::from(1u64);
         p.observe_target_block(26_693_492);
         p.last_synced_block = 26_693_492;
+        p.chain_snapshot_block = 26_693_492;
         p
     }
 
@@ -884,6 +920,125 @@ mod tests {
         assert_eq!(p.bal_quote(), quote_before - U256::from(66_000u128));
     }
 
+    fn next_block_quote_pool() -> GoliathPropPool {
+        let mut p = snapshot_pool();
+        // Quote for target block 26,693,493 (slot 15,934,147, tag ts 1,798,033,787).
+        p.quote_slot = Some(15_934_147);
+        p.quote_block = Some(26_693_493);
+        p.expiry = 1_798_033_788;
+        p.pair_sequence = U256::from(2u64);
+        p.observe_target_block(26_693_493);
+        p
+    }
+
+    #[test]
+    fn maintenance_snapshot_preserves_newer_titan_quote() {
+        let mut p = next_block_quote_pool();
+        assert!(p.quote_is_fresh());
+        let old_price = p.price;
+        let old_fee = p.fee;
+        let old_expiry = p.expiry;
+        let old_slot = p.quote_slot;
+        let old_block = p.quote_block;
+        let old_sequence = p.pair_sequence;
+        let base_before = p.bal_base();
+        let quote_before = p.bal_quote();
+
+        // A later Swapped advances last_synced beyond both snapshot.block and
+        // quote_block; it must not block the maintenance merge.
+        assert!(p.apply_swapped(26_693_495, true, U256::from(10u128), U256::from(20u128)));
+        assert_eq!(p.last_synced_block, 26_693_495);
+
+        let snap = GoliathSnapshot {
+            block: 26_693_492,
+            vault_address: p.vault_address,
+            price_engine_address: p.price_engine_address,
+            price: 1_505_660_020,
+            fee: 1,
+            expiry: 1_798_033_776,
+            bal_base: base_before,
+            bal_quote: quote_before,
+        };
+        p.apply_snapshot(&snap).unwrap();
+
+        // Same vault/engine and quote_block > snap.block: Titan quote is newer.
+        assert_eq!(p.price, old_price);
+        assert_eq!(p.fee, old_fee);
+        assert_eq!(p.expiry, old_expiry);
+        assert_eq!(p.quote_slot, old_slot);
+        assert_eq!(p.quote_block, old_block);
+        assert_eq!(p.pair_sequence, old_sequence);
+        assert!(p.quote_is_fresh());
+        // Snapshot anchored at 492, but the 495 Swapped delta is preserved;
+        // last_synced_block must not be rolled back to snapshot.block.
+        assert_eq!(p.last_synced_block, 26_693_495);
+        assert_eq!(
+            p.balance_ledger.current_signed(),
+            (
+                base_before.to::<u128>() as i128 + 10,
+                quote_before.to::<u128>() as i128 - 20
+            )
+        );
+    }
+
+    #[test]
+    fn snapshot_older_than_chain_metadata_never_rolls_it_back() {
+        let mut p = next_block_quote_pool();
+        let old = (
+            p.vault_address,
+            p.price_engine_address,
+            p.price,
+            p.expiry,
+            p.quote_block,
+            p.chain_snapshot_block,
+        );
+        let snap = GoliathSnapshot {
+            block: 26_693_491,
+            vault_address: Address::with_last_byte(0x99),
+            price_engine_address: GOLIATH_ENGINE_WETH_USDT,
+            price: 123,
+            fee: 1,
+            expiry: 1,
+            bal_base: U256::from(1u128),
+            bal_quote: U256::from(1u128),
+        };
+        p.apply_snapshot(&snap).unwrap();
+        assert_eq!(
+            (
+                p.vault_address,
+                p.price_engine_address,
+                p.price,
+                p.expiry,
+                p.quote_block,
+                p.chain_snapshot_block
+            ),
+            old
+        );
+        assert!(p.quote_is_fresh());
+    }
+
+    #[test]
+    fn vault_change_invalidates_newer_titan_quote() {
+        let mut p = next_block_quote_pool();
+        let snap = GoliathSnapshot {
+            block: 26_693_492,
+            vault_address: Address::with_last_byte(0x77),
+            price_engine_address: p.price_engine_address,
+            price: 1_505_660_020,
+            fee: 1,
+            expiry: 1_798_033_776,
+            bal_base: U256::from(7u128),
+            bal_quote: U256::from(9u128),
+        };
+        p.apply_snapshot(&snap).unwrap();
+        assert_eq!(p.vault_address, Address::with_last_byte(0x77));
+        assert_eq!(p.quote_slot, None);
+        assert_eq!(p.quote_block, None);
+        assert_eq!(p.pair_sequence, U256::ZERO);
+        assert!(!p.quote_is_fresh());
+        assert_eq!(p.balance_ledger.current_signed(), (7, 9));
+    }
+
     #[test]
     fn snapshot_rebase_preserves_newer_event_and_clears_titan_quote() {
         let mut p = snapshot_pool();
@@ -1003,6 +1158,34 @@ mod tests {
         // 买走 base 后池子 base 变少 -> skew 调高价格 -> 同一 amount 的 out 变小。
         assert!(out2 < out1, "inventory changed by the first simulated swap");
         assert_ne!(p.bal_base(), snapshot_pool().bal_base());
+    }
+
+    #[test]
+    fn simulate_mut_does_not_double_count_next_real_swapped() {
+        let mut p = snapshot_pool();
+        let before = p.balance_ledger.current_signed();
+        let out = p
+            .simulate_swap_mut(GOLIATH_USDC, GOLIATH_WETH, U256::from(1_000_000u128))
+            .unwrap();
+        assert_ne!(p.balance_ledger.current_signed(), before);
+        assert_eq!(
+            p.balance_ledger.len(),
+            0,
+            "simulate must not write real entries"
+        );
+
+        // A real Swapped lands on the block that old code would have used as a
+        // synthetic sim block. It must not add on top of the simulated delta.
+        assert!(p.apply_swapped(26_693_493, false, U256::from(1_000_000u128), out));
+        assert_eq!(p.balance_ledger.simulated_delta(), (0, 0));
+        assert_eq!(p.balance_ledger.len(), 1);
+        assert_eq!(
+            p.balance_ledger.current_signed(),
+            (before.0 - (out.to::<u128>() as i128), before.1 + 1_000_000,)
+        );
+        // Actual event superseded the speculative overlay: same amount quoted
+        // now sees only real inventory change.
+        assert_ne!(p.balance_ledger.current_signed(), before);
     }
 
     #[test]

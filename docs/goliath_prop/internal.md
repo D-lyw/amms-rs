@@ -312,6 +312,24 @@ revert 边界）。其中 WETH/USDT `1e6 quote→base` 得 `663166408488136`、
   `"insufficient output (swap reverts; quote=0)"`。此前版本返回 Ok(0) 只对拍
   quote、不对拍 swap，已在 2026-12-25 修正并加入 fork 边界测试。
 
+### 6.6 Review 修复与字段水位验证（2026-12-28）
+
+- `init_batch` per-pool 错误隔离：单池失败 warn+skip，健康池继续（helper 单测）。
+- `simulate_swap_mut` 不再用合成块写 `entries`：ledger 新增 sim overlay，
+  `current()` 叠加；真实 `Swapped`、成功 anchor/rebase 清空。新增覆盖：
+  同块真实 Swapped 不再双计。
+- `apply_snapshot` 字段级合并：`chain_snapshot_block` 保护 vault/engine/cap/guard/
+  pair_listed；`quote_block > snap.block` 且同 vault/engine 且 quote fresh 时保留
+  Titan 报价（即使 `last_synced_block > snap.block`）；旧快照不回卷；vault 变化清
+  quote。对应单测 `maintenance_snapshot_preserves_newer_titan_quote`、
+  `snapshot_older_than_chain_metadata_never_rolls_it_back`、
+  `vault_change_invalidates_newer_titan_quote`。
+- Goliath 加入通用 maintenance 的字段级 merge 路径：coverage batch 绕过
+  `last_synced_block` 前置 gate，锁外 `fetch_snapshot_at` → 写锁内对 current
+  existing `apply_snapshot`；pending Resync 同上。未新增 300s 专用 timer；
+  `StateSpaceBuilder` 默认 maintenance 仍是 None，消费方需用 360s（见
+  implementation §8.4）。
+
 ## 7. 尚未确认 / 不应写死的点
 
 - PriceEngine 的 `0xe61cfa2f(address,uint256)` mapping（owner-only，值

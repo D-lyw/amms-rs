@@ -214,12 +214,16 @@ query chunk 白名单时，日志永远收不到；没有任何 resolver 时，�
   （`maker="Goliath"`, `quoteAddress=router`；`assetPairs/pairSequences/slot/
   blockNumber` + `quote_block==processed_head+1` / `expiry>block_time(slot)`
   freshness gate）+ `Swapped` 库存 ledger（checkpoint+redo rebase）；`diff=(abs+1)/2`
-  的 ceil 修正与 `p_final` 严格护栏按链上调齐；26 个单测 + 3 个 StateSpace/
+  的 ceil 修正与 `p_final` 严格护栏按链上调齐；32 个单测 + 3 个 StateSpace/
   fork 测试 + Titan venue slot0/sequence/freshness 单测 + 固定 block 26,693,492
   的 archive `init_batch`/quote 对拍；mainnet fork block 26,693,489 的
   **8/8**（4 pair × 双向）真实 swap 返回逐位一致；300s Titan listen
   **168 quote check / 0 mismatch / 8 pair-dirs**。链上 exact-out 不存在
   （模块不实现）；没有 Titan 快照或快照过期时拒绝报价，不用链上旧 slot0 充数。
+  2026-12-28 修复：新增 `chain_snapshot_block` 字段水位，maintenance
+  coverage / pending Resync 走「锁外 `fetch_snapshot_at` → 锁内 current
+  existing 字段级 merge」，`Swapped` 推高 `last_synced_block` 不再挡掉 reconcile；
+  maintenance 快照也不再无条件清空较新的 Titan 报价。
   query 地址和 `resolve_vault_transfer_targets`）；`MaxBalanceSet`/`TokenCapSet`/
   `PairRemoved` 等管理事件尚未接入 `sync_events`，只靠通用 maintenance 重读。
   `init_batch`；价格来自 Titan oracle stateDiff；无周期 reconcile。
