@@ -205,7 +205,7 @@ query chunk 白名单时，日志永远收不到；没有任何 resolver 时，�
   adjuster path-integrated inventory skew + vault min cap + per-block
   `used[tokenIn]` stage-difference；Titan lane apply + **ERC20 Transfer** 维护 vault
   余额 + **quoteWrapper swap 事件**（全部 swap 入口）维护 used + adjuster
-  `BadPenaltySet`/`CurveSet` 动态参数事件。28 个单测；四 token 26 点
+  `BadPenaltySet`/`CurveSet` 动态参数事件。33 个单测；四 token 26 点
   snapshot 对拍；10/10 fork 真实 swap；same-block used 3 点真实 quote；
   300s live Titan WS（67 snapshots / 192 quotes / 0 mismatch）。
   已接通用 maintenance coverage（默认360s，`sync_all_pools`→`init_batch`），

@@ -58,6 +58,7 @@ virtual_address = keccak256(abi.encode("KipseliProp", quoteEngine, sorted(token0
 | `tier_buy_amounts: [U256;5]`, `tier_buy_params: [U256;5]` | engine A/B（USDC→base） |
 | `tier_sell_amounts: [U256;5]`, `tier_sell_params: [U256;5]` | engine C/D（base→USDC） |
 | `slippage_a: U256`, `slippage_b: U256` | init 读 `slippageCurve(base)`；**A 是动态的**，`CurveSet` 事件更新；B 当前恒 0 |
+| `curve_supported: bool` | 运行时曲线是否仍在本地模型内（B=0、A/B 非负）；`CurveSet` 出现负号或 B!=0 时置 false，quote 直接 fail-closed；后续有效 (A,0) 事件恢复 true。旧序列化数据 serde 默认 true |
 | `target_balance: U256`, `cap_balance: U256` | `tokenTargetBalance(base)`, `caps(base)` |
 | `curve_resolution: U256` | `adjuster.CURVE_RESOLUTION()`（当前 1e18） |
 | `bad_penalty_in_1m: U256` | init 读 `badPenaltyIn1M()`；**动态**，`BadPenaltySet` 事件更新；用于 bad 方向斜率 |
@@ -96,6 +97,12 @@ revert；实测 A=4e18/balance=30e18 的 3bp 边界可通过，20e18 则 revert�
 价格/配置无需逐个池重读的静态数据仍在 init 完成。`init_batch` 成功后
 `set_last_synced_block(block)`（单调）。
 
+`init_batch` 的逐池容错（2026-12-28 review）：某个池的 `init_one` 失败只记
+`warn!` 并跳过该池（返回向量不含它），其余池继续刷新；调用方（maintenance）
+看到请求地址缺失会按 failed 处理并在下一轮重试。全部池失败时才返回最后一个
+`Err`。新增 base 超出当前 slot1 的 4 个 chunk 时 `init_one` 会显式报错，不再
+静默当 malformed。
+
 `getListedTokens()` 是读取 engine 地址顺序的唯一可信依据；不要用 Titan
 `assetPairs` 里当前的顺序或地址排序猜 chunk。
 
@@ -111,14 +118,17 @@ revert；实测 A=4e18/balance=30e18 的 3bp 边界可通过，20e18 则 revert�
    **这里的账户是共享 PrioUpdateRegistry `0xDa7…B81`，不是 quoteEngine**：
    quoteEngine 只是 lane slot 命名空间里的 target，Titan stateOverride 的
    `accounts` key 是实际持有 storage 的 registry。
-3. 解码 slot0（`numSlots==2`）与 `slot1 >> (64*chunk_index)`；得到
-   `updateTimestamp/q/spread`。
+3. 解码 slot0（`numSlots >= 2`；多出来的 lane word 暂不解释）与
+   `slot1 >> (64*chunk_index)`；得到 `updateTimestamp/q/spread`。`q25 == 0` 是
+   合法 `Inactive` lane（清 price_q25/spread，记 `inactive_rejected`，不算
+   malformed）；只有 `numSlots < 2`/未知 chunk 才记 `malformed_rejected`。
 4. 用 `venue.slot` 算 `T=1606824023+12*slot`，要求
    `updateTimestamp == T`（PUR=0-age/0-lead，不能用 Tempest 的 ±窗口）。
    不满足 → `stale_rejected`，不覆盖。
 5. 写 `price_q25/spread/lane_update_ts/lane_slot/lane_block`，并记录
    `pair_sequence=sequence`。
-6. 记录 `lanes_applied/sequence_drops/stale_rejected/malformed_rejected`。
+6. 记录 `lanes_applied / inactive_rejected / sequence_drops / stale_rejected /
+   malformed_rejected`。
 
 不在 snapshot 中的 pair **不改**旧 lane；它的 freshness 会自己过期。Titan 的
 `assetPairs` 目前是完整四对，但不能把“没出现”当作“没有流动性”。
@@ -161,10 +171,21 @@ revert；实测 A=4e18/balance=30e18 的 3bp 边界可通过，20e18 则 revert�
 `quote_exact_out`：用 `quote_exact_in` 做单调最小输入反解（Kipseli wrapper 没有
 独立 `quoteExactOut` 入口）；对 sell 的上界是 `caps-balance-1`，对 buy 用倍增+
 二分，失败返回 None。实现必须保留 `quote` 的离散结果与 vault cap 语义。
+边界语义：sell 侧 `balance >= cap_balance` 时 `quote_exact_in` 按链上
+venue 语义返回 `Some(0)`，而任何正额 `quote_exact_out` 不可满足、返回 `None`
+（两者问题不同，不是不一致）。
 
 `calculate_price` 用 `P`（human USDC/base）换算：
-`base!=USDC` 时 `P`，`base==USDC` 时 `1/P`；`has_sufficient_liquidity` 需要
+`base!=USDC` 时 `P`，`base==USDC` 时 `1/P`；**这是参考价，不是可成交的
+bid/ask**（不含 tier discount/spread/库存 skew/vault cap）；可成交价用
+`quote_exact_in`/`quote_exact_out`。`has_sufficient_liquidity` 需要
 freshness + 两边 vault 余额非零。
+
+Freshness（2026-12-28 review）：trait 默认路径 `lane_is_fresh()` 只看链上状态
+（`lane_block == target`、`lane_update_ts == block_time(slot)`、价格非零）；不再
+混用本地墙钟。需要实时墙钟 guard 的调用方显式用 `lane_is_fresh_at(now)` /
+`lane_is_clock_fresh()`。`calculate_price_at(now)` 是可选墙钟版本；
+`simulate_swap*` / `calculate_price` 走确定性链上状态路径。
 
 ## 7. 事件 / 缓存
 
@@ -192,7 +213,9 @@ freshness + 两边 vault 余额非零。
 - adjuster `BadPenaltySet(uint256,address)`（`0xa270…`）：全局 parameter，路由到
   同 adjuster 的全部池，`sync` 把 `bad_penalty_in_1m` 写入 data[0..32]。
 - adjuster `CurveSet(address,int256,int256,address)`（`0xab01…`）：topic1=base，
-  data=A,B，路由到 `base_token()==topic1` 的单池，更新 `slippage_a/b`。
+  data=A,B，路由到 `base_token()==topic1` 的单池，更新 `slippage_a/b`。负 A/B
+  或 B!=0（模型不支持）时置 `curve_supported=false` 并让 quote fail-closed（不再
+  静默沿用旧曲线）；后续合法 (A,0) 事件恢复 true。
 - 没有 paused 事件；没有 lane update 事件（PUR `updateState` 无 log）。
 - resolver `resolve_kipseli_targets` 处理 quoteWrapper swap 和 adjuster 两个
   动态参数事件；ERC20 Transfer 走共享的 `resolve_vault_transfer_targets`
@@ -229,7 +252,7 @@ freshness + 两边 vault 余额非零。
 
 ## 9. 验收结果（2026-12-25）
 
-1. `cargo test --lib kipseli_prop`：**28/28**。覆盖 types、lane/虚拟地址、
+1. `cargo test --lib kipseli_prop`：**33/33**。覆盖 types、lane/虚拟地址、
    freshness、Titan pairSequences、tier/adjuster 数学、minSlippage、动态事件、
    same-block used、ERC20 Transfer vault 账本、quoteWrapper used 账本、
    exact-out、真实 block 回归，以及 block 26712241 quoteWrapper-only swap 与
@@ -261,3 +284,19 @@ freshness + 两边 vault 余额非零。
   `used[tokenIn]`；断流仍靠 freshness gate（见 protocol §10）。
 - quote 依赖 `msg.sender`? Kipseli Ethereum 无白名单/签名；quote 与 caller 无关
   （除是否 revert），不使用 Tempest 的 allowedTaker 档位。
+
+
+## 11. 2026-12-28 review hardening
+
+- `lane_is_fresh()` 改为纯链上状态判定；`lane_is_fresh_at(now)` /
+  `lane_is_clock_fresh()` 是显式可选墙钟 guard（离线回放不再必 stale）。
+- `decode_kipseli_lane_status` 区分 `Active`/`Inactive`/`Unsupported`：
+  `numSlots >= 2` 仍接受 slot1 的 4 个 chunk；`q25 == 0` 记 `inactive_rejected`
+  并清 price，不再算 malformed。Titan consumer 新增 `kipseli_inactive` 计数。
+- 运行时 `CurveSet` 的负 A/B、B!=0 会置 `curve_supported=false`，quote
+  fail-closed；后续合法 `(A,0)` 事件恢复。
+- `init_batch` 单池失败 `warn + skip`，不再拖垮同批其他池（全失败才 Err）。
+- `quote_exact_out` 的 `Some(0)/None` 边界与 zero-output simulate 注释已写清；
+  删除未使用常量 `KIPSELI_DECIMAL_DIFF_POW10`。
+- 新增单测：pure freshness、CurveSet fail-closed/恢复、cap edge、lane
+  Active/Inactive/Unsupported、Titan inactive 计数。

@@ -32,19 +32,23 @@ pub mod titan;
 pub mod types;
 
 pub use types::{
-    decode_kipseli_lane, decode_kipseli_tier_config, kipseli_block_time, kipseli_lane_slot,
-    kipseli_virtual_address, IKipseliAdjuster, IKipseliQuoteEngine, IKipseliToken, IKipseliWrapper,
-    KipseliChunk, KipseliLaneState, KipseliTierConfig, KIPSELI_ADJUSTER_ADDRESS,
-    KIPSELI_BAD_PENALTY_SET_EVENT, KIPSELI_BEACON_GENESIS_TS, KIPSELI_CHAIN_ID,
-    KIPSELI_CHUNK_COUNT, KIPSELI_CREATION_BLOCK, KIPSELI_CURVE_SET_EVENT,
-    KIPSELI_ERC20_TRANSFER_EVENT, KIPSELI_KNOWN_BASES, KIPSELI_LANE_INDEX,
+    decode_kipseli_lane, decode_kipseli_lane_status, decode_kipseli_tier_config,
+    kipseli_block_time, kipseli_lane_slot, kipseli_virtual_address, IKipseliAdjuster,
+    IKipseliQuoteEngine, IKipseliToken, IKipseliWrapper, KipseliChunk, KipseliLaneDecode,
+    KipseliLaneState, KipseliTierConfig, KIPSELI_ADJUSTER_ADDRESS, KIPSELI_BAD_PENALTY_SET_EVENT,
+    KIPSELI_BEACON_GENESIS_TS, KIPSELI_CHAIN_ID, KIPSELI_CHUNK_COUNT, KIPSELI_CREATION_BLOCK,
+    KIPSELI_CURVE_SET_EVENT, KIPSELI_ERC20_TRANSFER_EVENT, KIPSELI_KNOWN_BASES, KIPSELI_LANE_INDEX,
     KIPSELI_PROP_AMM_ADDRESS, KIPSELI_QUOTE_ENGINE_ADDRESS, KIPSELI_QUOTE_WRAPPER_ADDRESS,
     KIPSELI_QUOTE_WRAPPER_SWAP_EVENT, KIPSELI_REGISTRY_ADDRESS, KIPSELI_ROUTER_ADDRESS,
     KIPSELI_SECS_PER_SLOT, KIPSELI_SWAPPED_EVENT, KIPSELI_TIER_COUNT, KIPSELI_USDC,
     KIPSELI_VAULT_ADDRESS, KIPSELI_VENUE_ADDRESS,
 };
 
-/// Current Unix seconds (wall-clock guard for stale quotes).
+fn kipseli_default_true() -> bool {
+    true
+}
+
+/// Current Unix seconds (optional wall-clock guard for stale quotes).
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -112,6 +116,12 @@ pub struct KipseliPropPool {
     pub slippage_a: U256,
     #[serde(default)]
     pub slippage_b: U256,
+    /// Whether `slippage_a/b` are representable by the local model. A runtime
+    /// `CurveSet` with negative A/B, or with B != 0 (the model only supports
+    /// B=0), sets this false so quotes fail closed instead of silently keeping
+    /// the previous curve. A later valid (A,0) event restores it.
+    #[serde(default = "kipseli_default_true")]
+    pub curve_supported: bool,
     /// adjuster.tokenTargetBalance(base) and caps(base).
     pub target_balance: U256,
     pub cap_balance: U256,
@@ -180,6 +190,7 @@ impl KipseliPropPool {
             tier_sell_params: [U256::ZERO; KIPSELI_TIER_COUNT],
             slippage_a: U256::ZERO,
             slippage_b: U256::ZERO,
+            curve_supported: true,
             target_balance: U256::ZERO,
             cap_balance: U256::ZERO,
             curve_resolution: U256::from(10u128).pow(U256::from(18u8)),
@@ -270,8 +281,11 @@ impl KipseliPropPool {
         Some(U256::from(10u8).pow(U256::from(dec - 6)))
     }
 
-    /// Kipseli requires the lane timestamp to be exactly the target slot time.
-    pub fn lane_is_fresh_at(&self, now_secs: u64) -> bool {
+    /// Chain-state freshness: the lane must target the next block and its
+    /// timestamp must equal that slot's block time. This deliberately does not
+    /// consult the local wall clock, so replay/backtests are deterministic (the
+    /// chain conditions are the actual quote precondition).
+    pub fn lane_is_fresh(&self) -> bool {
         let Some(slot) = self.lane_slot else {
             return false;
         };
@@ -284,18 +298,25 @@ impl KipseliPropPool {
         if lane_block != target {
             return false;
         }
-        let target_time = kipseli_block_time(slot);
-        if self.lane_update_ts != target_time {
-            return false;
-        }
-        // No tolerance: a state update is only usable for its exact second.
-        if now_secs > target_time {
+        if self.lane_update_ts != kipseli_block_time(slot) {
             return false;
         }
         self.price_q25 != U256::ZERO && self.spread < 0x4000
     }
 
-    pub fn lane_is_fresh(&self) -> bool {
+    /// Optional wall-clock guard layered on chain-state freshness: the lane is
+    /// usable only through the target slot's timestamp. The trait path uses
+    /// `lane_is_fresh()`; realtime callers that want a wall-clock safety guard
+    /// can call this explicitly (or `lane_is_clock_fresh`).
+    pub fn lane_is_fresh_at(&self, now_secs: u64) -> bool {
+        let Some(slot) = self.lane_slot else {
+            return false;
+        };
+        self.lane_is_fresh() && now_secs <= kipseli_block_time(slot)
+    }
+
+    /// Convenience wall-clock guard for realtime consumers that opt in.
+    pub fn lane_is_clock_fresh(&self) -> bool {
         self.lane_is_fresh_at(unix_now())
     }
 
@@ -304,7 +325,7 @@ impl KipseliPropPool {
     }
 
     pub fn is_active(&self) -> bool {
-        self.is_active_at(unix_now())
+        self.lane_is_fresh()
     }
 
     /// Tier-discounted stage-1 transform for a cumulative input `x`.
@@ -386,7 +407,7 @@ impl KipseliPropPool {
 
     /// Pure (ungated) stage-1 output for this pool. Returned in tokenOut units.
     fn stage1_out(&self, token_in: Address, amount_in: U256) -> Option<U256> {
-        if amount_in.is_zero() {
+        if !self.curve_supported || amount_in.is_zero() {
             return None;
         }
         let used = self.used_for_token(token_in);
@@ -453,6 +474,11 @@ impl KipseliPropPool {
     /// Kipseli exposes no exact-out entrypoint; this is the same definition as
     /// a minimal monotone inverse and keeps the discrete tier/adjuster/cap
     /// semantics of `quote_exact_in`.
+    ///
+    /// Boundary semantics: when the sell-side inventory is already at/above
+    /// `cap_balance`, `quote_exact_in` returns `Some(0)` (the venue returns 0),
+    /// while any positive exact-out is unsatisfiable and this returns `None`.
+    /// They are different questions, not an inconsistency.
     pub fn quote_exact_out(
         &self,
         token_in: Address,
@@ -512,12 +538,25 @@ impl KipseliPropPool {
         Some(lo)
     }
 
-    /// f64 human price: `P = q/2^25` USDC per base token.
+    /// Reference price in human units: `P = q/2^25` for base→USDC, `1/P` for
+    /// USDC→base. **This is not an executable bid/ask** (tier discount, spread,
+    /// inventory skew and vault cap are deliberately not included); use
+    /// `quote_exact_in`/`quote_exact_out` for executable amounts.
     pub fn calculate_price_at(
         &self,
         base_token: Address,
         quote_token: Address,
         now_secs: u64,
+    ) -> Result<f64, AMMError> {
+        self.calculate_price_inner(base_token, quote_token, self.is_active_at(now_secs))
+    }
+
+    /// Deterministic trait-path reference price (chain-state freshness only).
+    fn calculate_price_inner(
+        &self,
+        base_token: Address,
+        quote_token: Address,
+        fresh: bool,
     ) -> Result<f64, AMMError> {
         if !self.is_token(base_token) || !self.is_token(quote_token) {
             return Err(AMMError::TokenNotFound(base_token));
@@ -525,7 +564,7 @@ impl KipseliPropPool {
         if base_token == quote_token {
             return Ok(1.0);
         }
-        if !self.is_active_at(now_secs) {
+        if !fresh {
             return Err(AMMError::Msg("kipseli: stale lane".to_string()));
         }
         let p = self.price_q25.to::<u64>() as f64 / (1u64 << 25) as f64;
@@ -632,11 +671,20 @@ impl KipseliPropPool {
             return;
         }
         let data = log.data().data.as_ref();
-        if data.len() < 64 || (data[0] & 0x80) != 0 || (data[32] & 0x80) != 0 {
+        if data.len() < 64 {
+            return;
+        }
+        let a_negative = (data[0] & 0x80) != 0;
+        let b_negative = (data[32] & 0x80) != 0;
+        if a_negative || b_negative {
+            // Keep the unsupported state fail-closed (do not quote with the
+            // previous curve); a later valid CurveSet can re-enable us.
+            self.curve_supported = false;
             return;
         }
         self.slippage_a = U256::from_be_slice(&data[..32]);
         self.slippage_b = U256::from_be_slice(&data[32..64]);
+        self.curve_supported = self.slippage_b.is_zero();
     }
 }
 
@@ -699,7 +747,7 @@ impl AutomatedMarketMaker for KipseliPropPool {
     }
 
     fn calculate_price(&self, base_token: Address, quote_token: Address) -> Result<f64, AMMError> {
-        self.calculate_price_at(base_token, quote_token, unix_now())
+        self.calculate_price_inner(base_token, quote_token, self.lane_is_fresh())
     }
 
     fn spot_price(&self, base_token: Address, quote_token: Address) -> Result<f64, AMMError> {
@@ -734,6 +782,8 @@ impl AutomatedMarketMaker for KipseliPropPool {
     ) -> Result<U256, AMMError> {
         let out = self.simulate_swap(token_in, token_out, amount_in)?;
         if out.is_zero() {
+            // Zero output (e.g. cap gate) is a no-op: do not advance used or
+            // mutate the simulated vault balances.
             return Ok(out);
         }
         if token_in == self.token0 {
@@ -844,6 +894,92 @@ mod tests {
         assert!(!q.lane_is_fresh_at(p.lane_update_ts));
         p.lane_slot = None;
         assert!(!p.lane_is_fresh_at(p.lane_update_ts));
+    }
+
+    #[test]
+    fn freshness_is_chain_state_only_with_optional_wall_clock_guard() {
+        // The fixture timestamp is in the past relative to wall clock; the
+        // trait path must still be usable (deterministic/offline).
+        let p = fixture();
+        assert!(p.lane_is_fresh());
+        assert!(p.is_active());
+        assert!(p.calculate_price(WETH, USDC).is_ok());
+        assert!(p
+            .simulate_swap(WETH, USDC, U256::from(10u128.pow(17)))
+            .is_ok());
+        // The opt-in wall-clock form keeps the target-slot bound.
+        assert!(p.lane_is_fresh_at(p.lane_update_ts));
+        assert!(!p.lane_is_fresh_at(p.lane_update_ts + 1));
+        assert!(!p.is_active_at(p.lane_update_ts + 1));
+    }
+
+    #[test]
+    fn unsupported_curve_event_fails_closed_and_valid_event_restores() {
+        let mut p = fixture();
+        let amount = U256::from(10u128.pow(17));
+        assert!(p.quote_exact_in(WETH, USDC, amount).is_some());
+
+        // Negative A (int256 sign bit) must not silently keep the old curve.
+        let mut data = Vec::new();
+        data.extend_from_slice(&U256::MAX.to_be_bytes::<32>());
+        data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        let neg_a = adjuster_log(
+            KIPSELI_CURVE_SET_EVENT,
+            vec![
+                address_topic(WETH),
+                address_topic(Address::from([0x22u8; 20])),
+            ],
+            data,
+        );
+        p.sync(&neg_a).unwrap();
+        assert!(!p.curve_supported);
+        assert!(p.quote_exact_in(WETH, USDC, amount).is_none());
+
+        // Non-zero B is not modelled either (math already rejects it); the
+        // explicit flag keeps the state fail-closed until a valid B=0 event.
+        let mut data = Vec::new();
+        data.extend_from_slice(
+            &(U256::from(2u8) * U256::from(10u8).pow(U256::from(18u8))).to_be_bytes::<32>(),
+        );
+        data.extend_from_slice(&U256::from(1u8).to_be_bytes::<32>());
+        let nonzero_b = adjuster_log(
+            KIPSELI_CURVE_SET_EVENT,
+            vec![
+                address_topic(WETH),
+                address_topic(Address::from([0x22u8; 20])),
+            ],
+            data,
+        );
+        p.sync(&nonzero_b).unwrap();
+        assert!(!p.curve_supported);
+        assert!(p.quote_exact_in(WETH, USDC, amount).is_none());
+
+        // A later valid (A, 0) CurveSet restores quotability.
+        let mut data = Vec::new();
+        data.extend_from_slice(
+            &(U256::from(2u8) * U256::from(10u8).pow(U256::from(18u8))).to_be_bytes::<32>(),
+        );
+        data.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        let valid = adjuster_log(
+            KIPSELI_CURVE_SET_EVENT,
+            vec![
+                address_topic(WETH),
+                address_topic(Address::from([0x22u8; 20])),
+            ],
+            data,
+        );
+        p.sync(&valid).unwrap();
+        assert!(p.curve_supported);
+        assert!(p.quote_exact_in(WETH, USDC, amount).is_some());
+    }
+
+    #[test]
+    fn sell_side_at_cap_exact_in_zero_is_distinct_from_exact_out_none() {
+        let mut p = fixture();
+        p.vault_balance1 = p.cap_balance; // WETH is token1/base; sell side at cap.
+        let amount_in = U256::from(10u128.pow(17));
+        assert_eq!(p.quote_exact_in(WETH, USDC, amount_in), Some(U256::ZERO));
+        assert_eq!(p.quote_exact_out(WETH, USDC, U256::from(1u8)), None);
     }
 
     #[test]

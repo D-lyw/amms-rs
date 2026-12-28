@@ -9,7 +9,9 @@ use alloy::primitives::{Address, B256, U256};
 
 use crate::state_space::titan_stream::{TitanOverridesSnapshot, TitanVenue};
 
-use super::types::{decode_kipseli_lane, kipseli_block_time, kipseli_lane_slot};
+use super::types::{
+    decode_kipseli_lane_status, kipseli_block_time, kipseli_lane_slot, KipseliLaneDecode,
+};
 use super::KipseliPropPool;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub struct KipseliTitanApplyOutcome {
     pub sequence_drops: usize,
     pub stale_rejected: usize,
     pub malformed_rejected: usize,
+    /// Valid q25 == 0 lane: pair inactive/quotes zero (not malformed).
+    pub inactive_rejected: usize,
     pub slot: Option<u64>,
 }
 
@@ -74,9 +78,13 @@ pub fn apply_titan_snapshot(
         let Some(word1) = account.state_diff.get(&slot_plus_one(base)).copied() else {
             continue;
         };
-        let Some(lane) = decode_kipseli_lane(word0, word1, usize::from(pool.chunk_index)) else {
-            outcome.malformed_rejected += 1;
-            continue;
+        let lane = match decode_kipseli_lane_status(word0, word1, usize::from(pool.chunk_index)) {
+            KipseliLaneDecode::Active(lane) => Some(lane),
+            KipseliLaneDecode::Inactive => None,
+            KipseliLaneDecode::Unsupported => {
+                outcome.malformed_rejected += 1;
+                continue;
+            }
         };
 
         // PUR MAX_UPDATE_AGE=MAX_UPDATE_LEAD_TIME=0: exact slot time only.
@@ -84,20 +92,39 @@ pub fn apply_titan_snapshot(
             continue;
         };
         let target_time = kipseli_block_time(slot);
-        if lane.update_timestamp != target_time {
+        let update_timestamp = match &lane {
+            Some(lane) => lane.update_timestamp,
+            None => {
+                // q25 == 0: still a real lane state, but only if its timestamp
+                // is the target slot; keep the pool explicitly non-quotable.
+                (word0 >> 224usize).to::<u64>()
+            }
+        };
+        if update_timestamp != target_time {
             outcome.stale_rejected += 1;
             continue;
         }
 
-        pool.price_q25 = U256::from(lane.chunk.q25);
-        pool.spread = lane.chunk.spread;
-        pool.lane_update_ts = lane.update_timestamp;
+        match lane {
+            Some(lane) => {
+                pool.price_q25 = U256::from(lane.chunk.q25);
+                pool.spread = lane.chunk.spread;
+                outcome.lanes_applied += 1;
+            }
+            None => {
+                // Inactive: clear the price so lane_is_fresh() rejects while
+                // keeping the slot/pair_sequence identity current.
+                pool.price_q25 = U256::ZERO;
+                pool.spread = 0;
+                outcome.inactive_rejected += 1;
+            }
+        }
+        pool.lane_update_ts = update_timestamp;
         pool.lane_slot = Some(slot);
         pool.lane_block = venue.block_number;
         if let Some(seq) = sequence {
             pool.pair_sequence = seq;
         }
-        outcome.lanes_applied += 1;
         outcome.affected_pools.push(pool.virtual_address);
     }
     outcome
@@ -189,5 +216,22 @@ mod tests {
         assert_eq!(out.venue_updates, 1);
         assert_eq!(out.lanes_applied, 0);
         assert_eq!(p.lane_slot, None);
+    }
+
+    #[test]
+    fn zero_q25_lane_is_counted_inactive_not_malformed() {
+        let (mut p, mut snap) = fixture();
+        let base = kipseli_lane_slot(p.quote_engine, U256::ZERO);
+        let account = snap.venues[0].accounts.get_mut(&p.oracle).unwrap();
+        account.state_diff.insert(slot_plus_one(base), U256::ZERO);
+        let out = apply_titan_snapshot(&mut p, &snap);
+        assert_eq!(out.inactive_rejected, 1);
+        assert_eq!(out.malformed_rejected, 0);
+        assert_eq!(out.lanes_applied, 0);
+        assert_eq!(p.price_q25, U256::ZERO);
+        assert_eq!(p.lane_block, Some(26_700_050));
+        assert_eq!(p.lane_slot, Some(15_940_754));
+        assert_eq!(p.pair_sequence, U256::from(42u8));
+        assert!(!p.lane_is_fresh());
     }
 }

@@ -261,3 +261,15 @@ propAMM/quoteWrapper swap 只发 quoteWrapper 事件（topic0 `0xa441699e…c5b0
 `Swapped` 不订阅。live 测试也改拉 quoteWrapper 事件（used），余额仍由采样时的
 `balanceOf` 对齐。详见
 [`../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md)。
+
+
+## 11. 2026-12-28 review hardening（第三方 review 复核后）
+
+- 第三方 review 的 P1.1（vault 只有 Swapped 增量）已于 v1.30.1 `613f6bc` 修复：
+  ERC20 Transfer + `vault_snapshot_block` 锚点。
+- 本轮修复仍成立的项：freshness 默认路径去掉墙钟（保留显式 `lane_is_fresh_at`）；
+  lane `numSlots >= 2`、q25=0 记 inactive；负/非零 B 的 CurveSet fail-closed；
+  init_batch 单池容错；`quote_exact_out` 边界说明；删除 dead constant。
+- 未改项：`calculate_price` 仍是 P/1/P 参考价（文档已明确不是可执行 bid/ask）；
+  tier 配置仍严格递增（当前主网参数；放宽需要协议证据）；codehash CI / nightly
+  尚未做。

@@ -15,7 +15,7 @@
 ## 验证命令
 
 ```bash
-# 28 个定向单测（纯本地）
+# 33 个定向单测（纯本地）
 AMMS_CODEGEN=0 cargo test --lib kipseli_prop
 
 # StateSpace 事件路由测试（2 个）
@@ -57,7 +57,7 @@ review 后又改成更完整的模式：
 
 详见 [`../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md) §11。
 
-### 本地单元测试：28/28
+### 本地单元测试：33/33
 
 覆盖 chunk 顺序 / lane slot / 虚拟地址 / freshness / pairSequences 幂等、
 stage-1 tier discount、跨 target 的 adjuster 路径积分、vault cap、exact-out

@@ -290,7 +290,9 @@ amountOut = min(adjusted, vault_balance(tokenOut))
 - Titan 的 `slot` → `block.timestamp = 1606824023 + 12*slot`；snapshot 的
   `stateOverride` 是下一次（head+1）块的 prestate。本地要求：
   `lane_block == processed_head + 1`（实现里是严格相等），
-  `lane_update_ts == block_time(slot)` 并且当前墙钟没有越过该 slot。
+  `lane_update_ts == block_time(slot)`。trait 默认路径只看这些链上状态；
+  墙钟 guard 是显式可选的 `lane_is_fresh_at(now)` / `lane_is_clock_fresh()`
+  （`calculate_price_at(now)` 也保留墙钟形式）。
 - 没有 pause 开关；只有 USDC 计价对有效；`isActive` 因 listedTokens 不能作为
   所有 pair 的活性判断。
 - Titan snapshot 的 stateDiff 里没有任何 laneFill / used 字段；但 quoteEngine
@@ -343,6 +345,8 @@ Adjuster 还发出两个影响 quote 参数的事件（都在 `adjuster` 地址�
   topic1 是 sender，data[0..32] 即 `badPenaltyIn1M`；路由到所有 Kipseli 池。
 - `CurveSet(address,int256,int256,address)`（topic0 `0xab0159…c5253`）：topic1=base
   token，data=新 A、B，topic2=sender；只路由到 `base_token()==token` 的那个池。
+  负 A/B 或 B!=0 属于当前模型不支持的状态：置 `curve_supported=false` 并让 quote
+  fail-closed，不再静默保留旧 A 继续报价；后续合法 `(A,0)` 事件恢复。
 
 `sync_events()` 因此返回 `[quoteWrapperSwap, ERC20Transfer, BadPenaltySet,
 CurveSet]`，StateSpace 的 query chunk address 同时包含 `quote_wrapper`、

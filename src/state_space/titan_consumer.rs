@@ -246,6 +246,7 @@ async fn apply_snapshot_to_state_with_parents(
     let mut kipseli_sequence_drops = 0usize;
     let mut kipseli_stale_rejected = 0usize;
     let mut kipseli_malformed_rejected = 0usize;
+    let mut kipseli_inactive = 0usize;
     let mut goliath_quotes = 0usize;
     let mut goliath_sequence_drops = 0usize;
     let mut goliath_stale_rejected = 0usize;
@@ -300,6 +301,7 @@ async fn apply_snapshot_to_state_with_parents(
                     kipseli_sequence_drops += outcome.sequence_drops;
                     kipseli_stale_rejected += outcome.stale_rejected;
                     kipseli_malformed_rejected += outcome.malformed_rejected;
+                    kipseli_inactive += outcome.inactive_rejected;
                     affected.extend(outcome.affected_pools);
                 }
                 AMM::JoltPropPool(pool) => {
@@ -358,6 +360,7 @@ async fn apply_snapshot_to_state_with_parents(
             kipseli_sequence_drops,
             kipseli_stale_rejected,
             kipseli_malformed_rejected,
+            kipseli_inactive,
             goliath_quotes,
             goliath_sequence_drops,
             goliath_stale_rejected,

@@ -83,8 +83,6 @@ pub const KIPSELI_KNOWN_BASES: [Address; KIPSELI_CHUNK_COUNT] = [
     address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"), // cbBTC
 ];
 
-pub const KIPSELI_DECIMAL_DIFF_POW10: [u64; 4] = [12, 2, 0, 2];
-
 sol! {
     #[sol(rpc)]
     interface IKipseliToken {
@@ -198,30 +196,60 @@ pub fn kipseli_virtual_address(
     Address::from_word(keccak256(("KipseliProp", quote_engine, a, b).abi_encode()))
 }
 
-/// Decode the two PUR lane slots for one chunk index.
+/// Decoded lane status for one chunk.
+///
+/// `Unsupported` is a layout we do not understand (or a chunk outside the
+/// current 4-chunk slot1); `Inactive` is a valid current lane with q25 == 0
+/// (the pair is quoting zero / disabled). Titan metrics should count them
+/// separately instead of folding both into `malformed_rejected`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KipseliLaneDecode {
+    Active(KipseliLaneState),
+    Inactive,
+    Unsupported,
+}
+
+/// Decode one chunk with an explicit status (Titan path).
+///
+/// `num_slots >= 2` is accepted: adding a third lane word must not stop the
+/// already-listed four bases from updating. The chunk index is still bounded by
+/// the 4 chunks currently packed in slot1 (`KIPSELI_CHUNK_COUNT`); a new base
+/// outside those needs an explicit layout extension (init rejects it).
+pub fn decode_kipseli_lane_status(
+    slot0: U256,
+    slot1: U256,
+    chunk_index: usize,
+) -> KipseliLaneDecode {
+    if chunk_index >= KIPSELI_CHUNK_COUNT {
+        return KipseliLaneDecode::Unsupported;
+    }
+    let update_timestamp = (slot0 >> 224usize).to::<u64>();
+    let num_slots = ((slot0 >> 216usize) & U256::from(0xffu8)).to::<u8>();
+    if num_slots < 2 {
+        return KipseliLaneDecode::Unsupported;
+    }
+    let raw = (slot1 >> (64usize * chunk_index)) & U256::from(u64::MAX);
+    let q25 = (raw & U256::from((1u64 << 50) - 1)).to::<u64>();
+    if q25 == 0 {
+        return KipseliLaneDecode::Inactive;
+    }
+    let spread = ((raw >> 50usize) & U256::from(0x3fffu16)).to::<u16>();
+    KipseliLaneDecode::Active(KipseliLaneState {
+        update_timestamp,
+        chunk: KipseliChunk { q25, spread },
+    })
+}
+
+/// Decode an active lane for one chunk (returns None for inactive/unsupported).
 pub fn decode_kipseli_lane(
     slot0: U256,
     slot1: U256,
     chunk_index: usize,
 ) -> Option<KipseliLaneState> {
-    if chunk_index >= KIPSELI_CHUNK_COUNT {
-        return None;
+    match decode_kipseli_lane_status(slot0, slot1, chunk_index) {
+        KipseliLaneDecode::Active(lane) => Some(lane),
+        KipseliLaneDecode::Inactive | KipseliLaneDecode::Unsupported => None,
     }
-    let update_timestamp = (slot0 >> 224usize).to::<u64>();
-    let num_slots = ((slot0 >> 216usize) & U256::from(0xffu8)).to::<u8>();
-    if num_slots != 2 {
-        return None;
-    }
-    let raw = (slot1 >> (64usize * chunk_index)) & U256::from(u64::MAX);
-    let q25 = (raw & U256::from((1u64 << 50) - 1)).to::<u64>();
-    if q25 == 0 {
-        return None;
-    }
-    let spread = ((raw >> 50usize) & U256::from(0x3fffu16)).to::<u16>();
-    Some(KipseliLaneState {
-        update_timestamp,
-        chunk: KipseliChunk { q25, spread },
-    })
 }
 
 /// Decode the engine's 21-word tier getter (`0xd1b44148(token)`).
@@ -315,5 +343,40 @@ mod tests {
     fn malformed_lane_is_rejected() {
         assert!(decode_kipseli_lane(U256::ZERO, U256::ZERO, 0).is_none());
         assert!(decode_kipseli_lane(U256::ZERO, U256::ZERO, 4).is_none());
+    }
+
+    #[test]
+    fn lane_status_distinguishes_inactive_unsupported_and_extra_slots() {
+        let slot0 =
+            U256::from_str("0x6b2d072f020000000000000000000000000000000000000200000b72973c6191")
+                .unwrap();
+        let slot1 =
+            U256::from_str("0x0020017905391d6c0024000001ff8c170034017906ad4928001c000c31176e8a")
+                .unwrap();
+
+        // numSlots >= 2 must still decode the existing four slot1 chunks.
+        let num3 = (slot0 & !(U256::from(0xffu8) << 216usize)) | (U256::from(3u8) << 216usize);
+        assert!(matches!(
+            decode_kipseli_lane_status(num3, slot1, 0),
+            KipseliLaneDecode::Active(_)
+        ));
+        assert!(decode_kipseli_lane(num3, slot1, 0).is_some());
+
+        // q25 == 0 is a valid inactive lane, not malformed.
+        assert_eq!(
+            decode_kipseli_lane_status(slot0, U256::ZERO, 0),
+            KipseliLaneDecode::Inactive
+        );
+        assert!(decode_kipseli_lane(slot0, U256::ZERO, 0).is_none());
+        // Unknown layout and out-of-range chunks stay unsupported.
+        let num1 = (slot0 & !(U256::from(0xffu8) << 216usize)) | (U256::from(1u8) << 216usize);
+        assert_eq!(
+            decode_kipseli_lane_status(num1, slot1, 0),
+            KipseliLaneDecode::Unsupported
+        );
+        assert_eq!(
+            decode_kipseli_lane_status(slot0, slot1, 4),
+            KipseliLaneDecode::Unsupported
+        );
     }
 }

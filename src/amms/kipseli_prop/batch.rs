@@ -104,9 +104,10 @@ where
         AMMError::Msg(format!("kipseli: base token {base} not in getListedTokens"))
     })?;
     if chunk_index >= super::types::KIPSELI_CHUNK_COUNT {
-        return Err(AMMError::Msg(
-            "kipseli: listed token index out of range".to_string(),
-        ));
+        return Err(AMMError::Msg(format!(
+            "kipseli: listed token index {chunk_index} exceeds the supported {} slot1 chunks; a new base needs an explicit lane-layout extension",
+            super::types::KIPSELI_CHUNK_COUNT
+        )));
     }
     pool.chunk_index = chunk_index as u8;
 
@@ -173,6 +174,7 @@ where
             "kipseli: non-zero slippageCurve B is not modelled".to_string(),
         ));
     }
+    pool.curve_supported = true;
 
     pool.decimals0 = IERC20::new(pool.token0, provider.clone())
         .decimals()
@@ -241,16 +243,37 @@ where
             .map_err(|e| AMMError::Msg(format!("kipseli: get_block_number failed: {e}")))?,
     };
     let mut out = Vec::with_capacity(amms.len());
+    let mut last_error = None;
     for amm in amms {
         let AMM::KipseliPropPool(mut pool) = amm else {
             continue;
         };
-        init_one::<N, P>(&mut pool, block_number, &provider).await?;
-        // The balanceOf reads inside init_one are block-end at block_num;
-        // transfers at or before this block must not be replayed.
-        pool.vault_snapshot_block = block_num;
-        pool.set_last_synced_block(block_num);
-        out.push(AMM::KipseliPropPool(pool));
+        let pool_address = pool.virtual_address;
+        match init_one::<N, P>(&mut pool, block_number, &provider).await {
+            Ok(()) => {
+                // The balanceOf reads inside init_one are block-end at block_num;
+                // transfers at or before this block must not be replayed.
+                pool.vault_snapshot_block = block_num;
+                pool.set_last_synced_block(block_num);
+                out.push(AMM::KipseliPropPool(pool));
+            }
+            Err(e) => {
+                // One bad pool/RPC read must not abort the whole Kipseli batch:
+                // maintenance treats a missing returned address as a failed
+                // request and retries it next cycle; other pools still refresh.
+                tracing::warn!(
+                    pool = %pool_address,
+                    error = %e,
+                    "kipseli: init_one failed; skipping pool in batch"
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
     }
     Ok(out)
 }
