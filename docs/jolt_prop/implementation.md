@@ -2,11 +2,8 @@
 
 
 > 当前 exact-in 公式见 [`protocol.md`](protocol.md) §4–5。
-> 本文是**实现设计稿**。协议机制里 `protocol.md` §9.2 的取整边界仍是实现验证项，
-> 不能把它们当已知常量写死。
->
-> 2026-12-26：`types.rs` / `math.rs` 已落地，`cargo test --lib amms::jolt_prop`
-> 6 passed；反向 `j` 与协议 §9.2 的问题已关闭。其余模块仍未接入。
+> 本文是实现/验收设计。当前 exact-in v10 与 exact-out v2 已落地；
+> `cargo test --lib amms::jolt_prop` 13 passed，24+24 固定链上 fixture 通过。
 
 ## 1. 模块边界
 
@@ -256,10 +253,12 @@ quote 自己 revert 才发现。`numSlots==1`、字段 overflow/非法也要拒�
 - 只支持 Ethereum 主网当前 venue/deployment；实现常量地址与 lane 公式，
   地址/codehash 变化需重新验证（impl 无 verified source）。
 - 18 getPairs 中只有 14 对在 Titan v2；4 对没有下一块报价，不能 simulate。
-- **未闭环**：极小 amount 的取整差、`f0` 语义、`u<w`/branch B 的边界、
-  quoteExactOut/swapExactOut；反向 `j` 已闭合（clamp 分支只测了 WBTC）。实现前
-  必须按 protocol §9.2 关闭或明确采用保守拒绝。
-- `quoteExactOut`/`swapExactOut` 不做本地反解；返回 `UnsupportedSwapExactOut`。
+- **当前状态**：exact-in v10 与 exact-out v2（A–G、clamped-B G0–G3）已实现；
+  `AutomatedMarketMaker::simulate_swap_exact_out` 已接入 Jolt（freshness gate）。
+  24 exact-in + 24 exact-out 冻结 fixture、实时 matrix 与漂移验证已通过。
+- 已知残余：review 指出的 exact-out clamped-B `ks≤0` 分支已按退化 `x0=0,d0=P`
+  兜底；仍需合成 slot0 链上对拍确认常数项。早期随机集 reported 的极少 ±1 残余
+  未在 mainnet fixtures 复现。
 - `updateState` no event、Titan 是价格主源；Titan 无快照/过期时拒绝而不是
   使用链上旧 slot0。`last_synced_block` 不参与新鲜度判断。
 - `maxBalance=0` 的行为按实测（不设输入上限）实现；quoteFillable 的精确

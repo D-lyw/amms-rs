@@ -434,6 +434,18 @@ impl AutomatedMarketMaker for JoltPropPool {
         Ok(out)
     }
 
+    fn simulate_swap_exact_out(
+        &self,
+        base_token: Address,
+        quote_token: Address,
+        amount_out: U256,
+    ) -> Result<U256, AMMError> {
+        if !self.quote_is_fresh() {
+            return Err(AMMError::Msg("jolt: stale quote".into()));
+        }
+        self.quote_exact_out(base_token, quote_token, amount_out)
+    }
+
     fn simulate_swap_mut(
         &mut self,
         base_token: Address,

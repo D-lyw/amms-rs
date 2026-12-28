@@ -16,7 +16,7 @@
 - 已通过：13 单测；24 个冻结 exact-in 与 24 个冻结 exact-out 链上 case；
   实时扩展 matrix 670 exact-in + 232 exact-out / 0 failures；
   扩展 matrix 5 轮约43分钟漂移全过（另有早期10轮 exact-in 漂移）
-- `quoteExactOut` v2 已实现（`math.rs::quote_exact_out`，clamped-B 用 G0–G3），
+- `quoteExactOut` v2 已实现并接入 `AutomatedMarketMaker::simulate_swap_exact_out`（freshness gate）；``math.rs::quote_exact_out``（clamped-B 用 G0–G3），
   24 条链上向量 24/24；`swapExactOut` 的合约语义已在 protocol §4.3；vault 结算/tokenBudget/事件等
   链上执行副作用属于 out-of-scope（amms-rs 只做报价/定价，不做交易回放）
 - 外部反编译随机集仍报告极少数 clamped flavour B high ±1 未覆盖；

@@ -101,6 +101,8 @@ fn scaled_x(s: &JoltSlot0) -> Option<U256> {
     U256::from(s.x).checked_mul(pow10(s.f160)?)
 }
 
+/// floor(x / 1e5) = `P // 1e5` term in Jolt's amount equation.
+/// The adjacent `+1` is a contract constant (ADD(1)); do not fold/delete.
 fn precision_term(x: U256) -> Option<U256> {
     Some(x / pow10(5)?)
 }
@@ -108,7 +110,7 @@ fn precision_term(x: U256) -> Option<U256> {
 /// v9 unified Jolt exact-in pricing (forward and reverse use the same
 /// self-correcting model; `forward` selects the pool quantities and the
 /// flavour).
-fn quote_v9(s: &JoltSlot0, bal0: U256, bal1: U256, amt: U256, forward: bool) -> Option<U256> {
+fn quote_v10(s: &JoltSlot0, bal0: U256, bal1: U256, amt: U256, forward: bool) -> Option<U256> {
     let one12 = pow10(12)?;
     let one13 = pow10(13)?;
     let one18 = pow10(18)?;
@@ -441,12 +443,16 @@ pub fn quote_exact_out(
 
     if clamped {
         if flav_b {
-            let ks = cap.checked_sub(f140s)?;
-            let x0 = mul_div_many_ceil(&[ks, bp], f120s)?;
-            if p < x0 {
-                return None;
-            }
-            let d0 = p.checked_sub(x0)?;
+            let ks = cap.checked_sub(f140s).unwrap_or(U256::ZERO);
+            let (x0, d0) = if ks.is_zero() {
+                (U256::ZERO, p)
+            } else {
+                let x0 = mul_div_many_ceil(&[ks, bp], f120s)?;
+                if p < x0 {
+                    return None;
+                }
+                (x0, p.checked_sub(x0)?)
+            };
             let k0 = mul_div_many_ceil(&[d0, cap], one18)?;
             let term1 = mul_div_many_ceil(&[x0, f140s], one18)?;
             let term2 = mul_div_many_ceil(
@@ -594,7 +600,7 @@ pub fn quote_exact_in(
     if !zero_for_one && (slot.f0 & 8) != 0 {
         return None;
     }
-    quote_v9(slot, bal0, bal1, amount_in, zero_for_one)
+    quote_v10(slot, bal0, bal1, amount_in, zero_for_one)
 }
 
 #[cfg(test)]
