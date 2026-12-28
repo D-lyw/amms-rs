@@ -120,6 +120,9 @@ pub struct StelaxisPropPool {
     pub chain_id: u64,
     pub created_block: u64,
     pub last_synced_block: u64,
+    /// 最近一次链上 metadata 快照（paused/outflow caps）的块；旧快照必须跳过。
+    #[serde(default)]
+    pub metadata_snapshot_block: u64,
     /// 绑定的 StateSpace 已处理链头 N；读时现取，不缓存。
     #[serde(skip)]
     pub processed_head: Option<Arc<AtomicU64>>,
@@ -182,6 +185,7 @@ impl StelaxisPropPool {
             chain_id: STELAXIS_CHAIN_ID,
             created_block,
             last_synced_block: 0,
+            metadata_snapshot_block: 0,
             processed_head: None,
             target_block: Arc::new(AtomicU64::new(0)),
         }

@@ -108,6 +108,7 @@ where
         pool.quote_slot = None;
         pool.quote_block = None;
         pool.pair_sequence = U256::ZERO;
+        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
         pool.set_last_synced_block(block_num);
         return Ok(pool);
     };
@@ -127,6 +128,7 @@ where
         .await
         .map_err(|e| AMMError::Msg(format!("jolt: token1 decimals failed: {e}")))?;
     pool.apply_snapshot(&snapshot)?;
+    pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
     pool.set_last_synced_block(block_num);
     Ok(pool)
 }

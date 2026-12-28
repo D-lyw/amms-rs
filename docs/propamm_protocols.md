@@ -347,6 +347,11 @@ StateSpaceBuilder::new(provider)
   `vault_snapshot_block`；Kipseli 原有同名字段；Jolt/Goliath 用 ledger
   anchor+redo。目标都是同一条不变量：`snapshot(S) + Σ(block > S)`，不能把
   同块迟到日志重复计入。
+- **metadata 快照水位**：Fermi/Stelaxis/Kipseli/TaurusFi/Jolt/BopAmm 新增
+  `metadata_snapshot_block`。旧于该水位的 reconcile 快照整次跳过，避免旧的
+  字段级 merge 把 maintenance 全量重建或较新 reconcile 的 cap/params/
+  listedTokens/asset config 写回旧值；该水位由 init/maintenance/reconcile
+  成功应用时推进。
 - **Stelaxis/Caliber/BinaryFi/Elfomo** 原有的独立任务：Stelaxis 的 lane/pause/
   cap 对账已迁入本框架；Fermi 的旧 `reconcile_lanes` 也已迁入。Caliber/
   BinaryFi/Elfomo 的周期快照任务仍在 `sync_services.rs`，因为它们的快照是
@@ -362,14 +367,25 @@ StateSpaceBuilder::new(provider)
 3. 不清 `pair_sequence`、同块 used/consumed/laneFill，除非协议 identity
    （chunk/token/venue/PricingEngine 等）真的变了；
 4. 事件水位 `last_synced_block > S` 时，不用旧快照回卷事件字段；
-5. vault 快照写入 `snapshot_block=S`；`sync()` 拒绝 `block <= S` 的迟到增量；
-6. 不把 `last_synced_block` 用作下一次 reconcile 的调度时钟；
-7. 变更返回 affected 地址，由统一任务触发 hooks。
+5. metadata 字段使用 `metadata_snapshot_block`（Goliath 用已有的
+   `chain_snapshot_block`，Tempest 复用 `vault_snapshot_block`）：旧于该水位的
+   快照整次跳过，不能把 maintenance/较新 reconcile 已应用的 metadata 写回旧值；
+   Stelaxis/Tempest 成功链上快照同时把 `last_synced_block` 推进到该块，避免更旧
+   target 的整池重建回卷较新的字段级结果；
+6. vault 快照写入 `snapshot_block=S`；`sync()` 拒绝 `block <= S` 的迟到增量；
+7. 事件主源的 metadata（Kipseli 的 CurveSet/BadPenaltySet、BopAmm paused、
+   Stelaxis paused、Fermi active/last-trade）还必须同时受 `last_synced_block`
+   保护，新事件优先于旧快照；
+8. 不把 `last_synced_block` 用作下一次 reconcile 的调度时钟；
+9. 变更返回 affected 地址，由统一任务触发 hooks。
 
 ### 6.5 与通用 maintenance 的关系
 
 通用 maintenance coverage 仍然保留，作为所有协议的最后兜底；但：
 
+- 两者字段重叠是设计使然：maintenance 是整池全量重建，通用 reconcile 是字段级
+  较短周期修复；不要求排除 maintenance。关键是 merge 的 metadata 水位不能让
+  较早的 reconcile 快照回卷较新的整池重建结果；
 - 不再用它的 360s tick 作为 PropAMM 非事件字段的 SLA；
 - 它仍可能通过 `init_batch` 清 live lane，因此生产上应把本任务的周期视为
   PropAMM 字段的主兜底，maintenance 只作为异常修复；

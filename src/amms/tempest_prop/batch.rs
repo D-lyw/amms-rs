@@ -164,6 +164,7 @@ where
             continue;
         };
         init_one::<N, P>(&mut pool, block_number, &provider).await?;
+        pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
         pool.set_last_synced_block(block_num);
         out.push(AMM::TempestPropPool(pool));
     }

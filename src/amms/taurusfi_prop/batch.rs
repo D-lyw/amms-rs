@@ -170,6 +170,7 @@ where
     pool.consumed_block = 0;
     if let Some(block_num) = block.as_u64() {
         pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
+        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
     }
 
     Ok(())

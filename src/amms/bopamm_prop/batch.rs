@@ -180,6 +180,7 @@ where
     pool.lane_block = None;
     pool.pair_sequence = U256::ZERO;
     pool.dirty_block = None;
+    pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
     pool.set_last_synced_block(block_num);
     Ok(pool)
 }

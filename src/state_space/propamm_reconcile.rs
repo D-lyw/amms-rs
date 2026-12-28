@@ -466,6 +466,11 @@ where
         let AMM::StelaxisPropPool(pool) = amm else {
             continue;
         };
+        // Older chain metadata must not overwrite a newer snapshot/full rebuild;
+        // an event newer than the pinned block also wins over this snapshot.
+        if block < pool.metadata_snapshot_block || pool.last_synced_block > block {
+            continue;
+        }
         let slot = stelaxis_slot_from_timestamp(lane.update_timestamp);
         let local_block = pool.block_tag & 0xffff_ffff;
         let chain_block = lane.block_tag & 0xffff_ffff;
@@ -495,6 +500,11 @@ where
             pool.outflow_cap_token1 = caps[1];
             changed = true;
         }
+        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block);
+        // Make the chain snapshot a block-level watermark too, so a later
+        // maintenance rebuild targeting an older block defers instead of
+        // clobbering this newer field-level refresh.
+        pool.last_synced_block = pool.last_synced_block.max(block);
         if changed {
             affected.push(addr);
         }
@@ -662,6 +672,15 @@ mod tests {
             Some(U256::from(5u64))
         );
         assert_eq!(live.max_output, U256::from(88u64));
+
+        // A metadata snapshot older than the accepted watermark is ignored,
+        // even for fields that have no event watermark of their own.
+        let mut ancient = fresh.clone();
+        ancient.pair_params.a = 999;
+        ancient.max_output = U256::from(999u64);
+        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
+        assert_eq!(live.pair_params.a, 42);
+        assert_eq!(live.max_output, U256::from(88u64));
     }
 
     #[test]
@@ -687,6 +706,11 @@ mod tests {
         assert_eq!(live.max_balance0, U256::from(123u64));
         assert_eq!(live.bal0(), U256::from(1_000u64));
         assert_eq!(live.bal1(), U256::from(2_000u64));
+
+        let mut ancient = fresh.clone();
+        ancient.max_balance0 = U256::from(999u64);
+        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
+        assert_eq!(live.max_balance0, U256::from(123u64));
     }
 
     #[test]
@@ -744,6 +768,36 @@ mod tests {
         assert_eq!(live.cap_balance, U256::from(999u64));
         assert_eq!(live.vault_balance0, U256::from(321u64));
         assert_eq!(live.vault_snapshot_block, 100);
+
+        let mut ancient = fresh.clone();
+        ancient.cap_balance = U256::from(777u64);
+        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
+        assert_eq!(live.cap_balance, U256::from(999u64));
+    }
+
+    #[test]
+    fn kipseli_event_primary_adjuster_fields_are_not_rolled_back() {
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let mut live = KipseliPropPool::new(KIPSELI_VENUE_ADDRESS, token_a, token_b);
+        live.slippage_a = U256::from(5u64);
+        live.curve_supported = false;
+        live.bad_penalty_in_1m = U256::from(11u64);
+        live.cap_balance = U256::from(100u64);
+        live.last_synced_block = 101;
+
+        let mut fresh = live.clone();
+        fresh.slippage_a = U256::from(99u64);
+        fresh.curve_supported = true;
+        fresh.bad_penalty_in_1m = U256::from(22u64);
+        fresh.cap_balance = U256::from(200u64);
+
+        assert!(live.merge_reconcile_snapshot(&fresh, 100));
+        assert_eq!(live.slippage_a, U256::from(5u64));
+        assert!(!live.curve_supported);
+        assert_eq!(live.bad_penalty_in_1m, U256::from(11u64));
+        assert_eq!(live.cap_balance, U256::from(200u64));
+        assert_eq!(live.metadata_snapshot_block, 100);
     }
 
     #[test]
@@ -785,6 +839,11 @@ mod tests {
         assert_eq!(live.vault_balance_base, U256::from(111u64));
         assert_eq!(live.vault_balance_quote, U256::from(222u64));
         assert_eq!(live.vault_snapshot_block, 100);
+
+        let mut ancient = fresh.clone();
+        ancient.sell_weights = [1u64; 5];
+        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
+        assert_eq!(live.sell_weights, [9u64; 5]);
     }
 
     #[test]
@@ -810,6 +869,27 @@ mod tests {
         assert_eq!(live.vault_balance0, U256::from(11u64));
         assert_eq!(live.vault_balance1, U256::from(22u64));
         assert_eq!(live.vault_snapshot_block, 100);
+        assert_eq!(live.last_synced_block, 100);
+
+        let mut ancient = live.clone();
+        ancient.vault_snapshot_block = 99;
+        ancient.paused = !live.paused;
+        assert!(!live.apply_chain_refresh(&ancient));
+        assert_eq!(live.vault_balance0, U256::from(11u64));
+    }
+
+    #[test]
+    fn bopamm_paused_event_wins_over_older_chain_snapshot() {
+        let base = address!("00000000000000000000000000000000000000a1");
+        let mut live = BopAmmPropPool::new(BOPAMM_VENUE_ADDRESS, base, BOPAMM_USDC_ADDRESS);
+        live.last_synced_block = 101;
+        assert!(!live.paused);
+        let mut fresh = live.clone();
+        fresh.paused = true;
+
+        let _ = live.merge_reconcile_snapshot(&fresh, 100);
+        assert!(!live.paused);
+        assert_eq!(live.metadata_snapshot_block, 100);
     }
 
     #[test]
@@ -831,5 +911,9 @@ mod tests {
         assert!(live.lane_slot.is_none());
         assert!(live.lane_block.is_none());
         assert_eq!(live.pair_sequence, U256::ZERO);
+
+        let mut ancient = changed.clone();
+        ancient.tick_size = live.tick_size.saturating_add(99);
+        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
     }
 }

@@ -72,6 +72,9 @@ pub struct JoltPropPool {
     pub chain_id: u64,
     #[serde(default = "default_true")]
     pub pair_listed: bool,
+    /// 最近一次链上 metadata 快照（maxBalance/decimals/pair_listed）的块。
+    #[serde(default)]
+    pub metadata_snapshot_block: u64,
     #[serde(skip)]
     pub processed_head: Option<Arc<AtomicU64>>,
     #[serde(skip)]
@@ -101,6 +104,7 @@ impl JoltPropPool {
             virtual_address: jolt_virtual_address(venue_address, token0, token1),
             chain_id: JOLT_CHAIN_ID,
             pair_listed: true,
+            metadata_snapshot_block: 0,
             processed_head: None,
             target_block: Arc::new(AtomicU64::new(0)),
         }
@@ -343,6 +347,9 @@ impl JoltPropPool {
         refreshed: &Self,
         snapshot_block: u64,
     ) -> bool {
+        if snapshot_block < self.metadata_snapshot_block {
+            return false;
+        }
         let mut changed = false;
         let identity_changed = self.venue_address != refreshed.venue_address
             || self.vault_address != refreshed.vault_address
@@ -410,6 +417,7 @@ impl JoltPropPool {
         }
 
         self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
 }

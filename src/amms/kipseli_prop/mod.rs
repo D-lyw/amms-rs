@@ -143,6 +143,9 @@ pub struct KipseliPropPool {
     /// `snapshot(S) + Σ Transit(block > S)`.
     #[serde(default)]
     pub vault_snapshot_block: u64,
+    /// 最近一次链上 metadata 快照（wrapper/listedTokens/chunk/caps/tier 等）的块。
+    #[serde(default)]
+    pub metadata_snapshot_block: u64,
     /// StateSpace key, aligned with dex-arbitrage pools_index.
     pub virtual_address: Address,
     pub chain_id: u64,
@@ -199,6 +202,7 @@ impl KipseliPropPool {
             vault_balance0: U256::ZERO,
             vault_balance1: U256::ZERO,
             vault_snapshot_block: 0,
+            metadata_snapshot_block: 0,
             virtual_address: kipseli_virtual_address(KIPSELI_QUOTE_ENGINE_ADDRESS, token0, token1),
             chain_id: KIPSELI_CHAIN_ID,
             created_block: 0,
@@ -700,6 +704,9 @@ impl KipseliPropPool {
     /// - vault balances are only replaced when no newer local event exists, and
     ///   `vault_snapshot_block` blocks late same-block Transfer replay.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
+        if snapshot_block < self.metadata_snapshot_block {
+            return false;
+        }
         let mut changed = false;
         let identity_changed = self.venue != refreshed.venue
             || self.prop_amm != refreshed.prop_amm
@@ -739,14 +746,18 @@ impl KipseliPropPool {
         assign_if_changed!(tier_buy_params);
         assign_if_changed!(tier_sell_amounts);
         assign_if_changed!(tier_sell_params);
-        assign_if_changed!(slippage_a);
-        assign_if_changed!(slippage_b);
-        assign_if_changed!(curve_supported);
         assign_if_changed!(target_balance);
         assign_if_changed!(cap_balance);
         assign_if_changed!(curve_resolution);
-        assign_if_changed!(bad_penalty_in_1m);
         assign_if_changed!(min_slippage_in_bps);
+        if self.last_synced_block <= snapshot_block {
+            // CurveSet/BadPenaltySet are event-primary; an event newer than the
+            // snapshot wins over the chain-read values.
+            assign_if_changed!(slippage_a);
+            assign_if_changed!(slippage_b);
+            assign_if_changed!(curve_supported);
+            assign_if_changed!(bad_penalty_in_1m);
+        }
 
         if identity_changed {
             if self.lane_slot.is_some()
@@ -779,6 +790,7 @@ impl KipseliPropPool {
         }
 
         self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
 }

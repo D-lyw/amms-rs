@@ -175,6 +175,9 @@ where
             pool.outflow_cap_token1 = cap;
         }
     }
+    if let Some(block_num) = block.as_u64() {
+        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
+    }
 
     Ok(())
 }
@@ -217,6 +220,7 @@ where
     }
     for pool in &mut pools {
         pool.set_last_synced_block(block_num);
+        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
     }
     Ok(pools.into_iter().map(AMM::StelaxisPropPool).collect())
 }

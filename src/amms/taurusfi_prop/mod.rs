@@ -118,6 +118,9 @@ pub struct TaurusFiPropPool {
     /// Transfer 已包含在快照里，不能再叠加。
     #[serde(default)]
     pub vault_snapshot_block: u64,
+    /// 最近一次链上 metadata 快照（weights/params/priceScale/oracle 等）的块。
+    #[serde(default)]
+    pub metadata_snapshot_block: u64,
 
     /// 同块已消耗 input raw：`[sell_base, buy_base]`（每块清零）。
     pub consumed: [U256; 2],
@@ -194,6 +197,7 @@ impl TaurusFiPropPool {
             vault_balance_base: U256::ZERO,
             vault_balance_quote: U256::ZERO,
             vault_snapshot_block: 0,
+            metadata_snapshot_block: 0,
             consumed: [U256::ZERO; 2],
             consumed_block: 0,
             virtual_address: taurusfi_virtual_address(venue, token_a, token_b),
@@ -661,6 +665,9 @@ impl TaurusFiPropPool {
         refreshed: &Self,
         snapshot_block: u64,
     ) -> bool {
+        if snapshot_block < self.metadata_snapshot_block {
+            return false;
+        }
         let mut changed = false;
         let same_tokens = self.token_base == refreshed.token_base
             && self.token_quote == refreshed.token_quote;
@@ -699,6 +706,7 @@ impl TaurusFiPropPool {
         }
 
         self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
 }

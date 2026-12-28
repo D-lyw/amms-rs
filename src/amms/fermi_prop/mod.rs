@@ -108,6 +108,11 @@ pub struct FermiPropPool {
     /// 缺省为 0，保持兼容）。
     #[serde(default)]
     pub vault_snapshot_block: u64,
+    /// 最近一次链上 metadata 快照（pair_params/maxOutput/decimals 等）的块。
+    /// 旧于该水位的通用 reconcile 快照必须整体跳过，不能用旧值回卷已应用的
+    /// metadata；maintenance 全量重建也会把它推进到重建块。
+    #[serde(default)]
+    pub metadata_snapshot_block: u64,
     /// 当前 Oracle 全局 `maxOutput[token_a]`（slot 10：`keccak(token_a, 10)`）。
     /// IL 检查：正向 `vault(token_a) + amountIn > max_output` → revert `IL`。
     /// 0 = 未初始化/跳过。
@@ -353,6 +358,7 @@ impl Default for FermiPropPool {
             active: false,
             vault_balances: HashMap::new(),
             vault_snapshot_block: 0,
+            metadata_snapshot_block: 0,
             max_output: U256::ZERO,
             max_output_b: U256::ZERO,
             last_trade_word: U256::ZERO,
@@ -823,6 +829,9 @@ impl FermiPropPool {
         refreshed: &Self,
         snapshot_block: u64,
     ) -> bool {
+        if snapshot_block < self.metadata_snapshot_block {
+            return false;
+        }
         let mut changed = false;
 
         macro_rules! assign_if_changed {
@@ -852,6 +861,7 @@ impl FermiPropPool {
         }
 
         self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
 }

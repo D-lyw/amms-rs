@@ -227,6 +227,9 @@ where
     pool.lane_slot = None;
     pool.lane_block = None;
     pool.pair_sequence = U256::ZERO;
+    if let Some(block_num) = block.as_u64() {
+        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
+    }
     pool.refresh_virtual_address();
     Ok(())
 }
@@ -259,6 +262,7 @@ where
                 // The balanceOf reads inside init_one are block-end at block_num;
                 // transfers at or before this block must not be replayed.
                 pool.vault_snapshot_block = block_num;
+                pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
                 pool.set_last_synced_block(block_num);
                 out.push(AMM::KipseliPropPool(pool));
             }

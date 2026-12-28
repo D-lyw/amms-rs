@@ -95,6 +95,9 @@ pub struct BopAmmPropPool {
     pub lane_base_words: Option<Vec<U256>>,
     #[serde(default)]
     pub paused: bool,
+    /// 最近一次链上 metadata 快照（asset config/paused）的块。
+    #[serde(default)]
+    pub metadata_snapshot_block: u64,
     pub last_synced_block: u64,
     pub created_block: u64,
     pub virtual_address: Address,
@@ -131,6 +134,7 @@ impl BopAmmPropPool {
             dirty_block: None,
             lane_base_words: None,
             paused: false,
+            metadata_snapshot_block: 0,
             last_synced_block: 0,
             created_block: 0,
             virtual_address: types::bopamm_virtual_address(venue, token0, token1),
@@ -329,6 +333,9 @@ impl BopAmmPropPool {
     /// no longer interpretable and is dropped until the next Titan snapshot;
     /// otherwise the live lane and same-block fill mutation are preserved.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
+        if snapshot_block < self.metadata_snapshot_block {
+            return false;
+        }
         let mut changed = false;
         let config_changed = self.venue != refreshed.venue
             || self.pricing != refreshed.pricing
@@ -366,7 +373,9 @@ impl BopAmmPropPool {
         assign_if_changed!(tick_size);
         assign_if_changed!(lot_size);
         assign_if_changed!(asset_min_base);
-        assign_if_changed!(paused);
+        if self.last_synced_block <= snapshot_block {
+            assign_if_changed!(paused);
+        }
 
         if config_changed {
             if self.book.is_some()
@@ -387,6 +396,7 @@ impl BopAmmPropPool {
         }
 
         self.last_synced_block = self.last_synced_block.max(snapshot_block);
+        self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
 }

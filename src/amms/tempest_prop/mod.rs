@@ -170,6 +170,12 @@ impl TempestPropPool {
     /// Without a live lane (or after lane identity changed) chain lane data is
     /// only bootstrap (`lane_slot/lane_block` stay None).
     pub fn apply_chain_refresh(&mut self, refreshed: &TempestPropPool) -> bool {
+        // `vault_snapshot_block` is the block watermark of the whole chain
+        // snapshot delivered by init_one; older snapshots must not roll back
+        // metadata that a newer chain refresh (or maintenance rebuild) applied.
+        if refreshed.vault_snapshot_block < self.vault_snapshot_block {
+            return false;
+        }
         let identity_changed =
             self.oracle != refreshed.oracle || self.lane_index != refreshed.lane_index;
         let has_live_lane = self.lane_slot.is_some() && self.lane_block.is_some();
@@ -195,6 +201,12 @@ impl TempestPropPool {
         assign_if_changed!(vault_balance1);
         self.vault_snapshot_block = self
             .vault_snapshot_block
+            .max(refreshed.vault_snapshot_block);
+        // A applied chain snapshot is also a block-level local watermark; it
+        // prevents an older full-pool maintenance rebuild from replacing a
+        // newer field-level refresh.
+        self.last_synced_block = self
+            .last_synced_block
             .max(refreshed.vault_snapshot_block);
         self.refresh_virtual_address();
 
