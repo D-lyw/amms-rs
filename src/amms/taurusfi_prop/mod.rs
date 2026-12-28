@@ -277,10 +277,12 @@ impl TaurusFiPropPool {
     /// v4：`getParams()[11] + getParams()[12]` — 只有尾档 (index 4) 的额外
     /// 步长偏移（单位 step）。USDC/USDT = 2+8=10；WETH 两对 = 0。
     pub fn tail_step_units(&self) -> u32 {
-        let tail = self.params[11]
-            .to::<u128>()
-            .saturating_add(self.params[12].to::<u128>());
-        tail.min(u32::MAX as u128) as u32
+        let tail = self.params[11].saturating_add(self.params[12]);
+        let max = U256::from(u32::MAX);
+        if tail > max {
+            return u32::MAX;
+        }
+        tail.to::<u32>()
     }
 
     /// D = 10^(6 + d_base - d_quote) / price_scale（整数）。
@@ -293,6 +295,10 @@ impl TaurusFiPropPool {
             return None;
         }
         let numerator = U256::from(10u8).pow(U256::from(exp as u64));
+        // D 必须是整数；不整除时宁可不支持，也不能静默 floor 成一个偏小的 D。
+        if numerator % self.price_scale != U256::ZERO {
+            return None;
+        }
         let d = numerator / self.price_scale;
         (!d.is_zero()).then_some(d)
     }
@@ -385,16 +391,27 @@ impl TaurusFiPropPool {
                 continue;
             }
             let avail = cap_in - skip;
+            // 链上口径：该档"剩余输出预算" = cap_out - floor(skip * factor)。
+            // 不能简单把 out_i clamp 到 cap_out，否则会把已 consumed 的输出重卖一次。
+            let used_out = if skip.is_zero() {
+                U256::ZERO
+            } else if sell_base {
+                skip.checked_mul(p)?.checked_div(d)?
+            } else {
+                skip.checked_mul(d)?.checked_div(p)?
+            };
+            let avail_out = cap_out.saturating_sub(used_out);
             skip = U256::ZERO;
             let take = if rem < avail { rem } else { avail };
-            let out_i = if sell_base {
-                take.checked_mul(p)?.checked_div(d)?
+            // 档被填满(take == avail)时，链上直接给"剩余输出预算"（吸收
+            // cap_in=ceil 带来的 ≤1 wei 松弛）；部分成交才按 take*factor 向下取整。
+            let out_i = if take == avail {
+                avail_out
+            } else if sell_base {
+                take.checked_mul(p)?.checked_div(d)?.min(avail_out)
             } else {
-                take.checked_mul(d)?.checked_div(p)?
+                take.checked_mul(d)?.checked_div(p)?.min(avail_out)
             };
-            // take 可能因 cap_in=ceil 而略高于 cap_out 对应的输入；逐档输出
-            // 不得超过该档的输出 cap（实测 maxOut == Σcap_out）。
-            let out_i = out_i.min(cap_out);
             out = out.checked_add(out_i)?;
             rem -= take;
             if rem.is_zero() {
@@ -588,7 +605,15 @@ impl TaurusFiPropPool {
         if self.mid == 0 || self.price_scale.is_zero() {
             return Ok(0.0);
         }
-        let x = self.price_scale.to::<u128>() as f64;
+        let x = {
+            let max = U256::from(u128::MAX);
+            let v = if self.price_scale > max {
+                max
+            } else {
+                self.price_scale
+            };
+            v.to::<u128>() as f64
+        };
         let mid = self.mid as f64 * x / 1_000_000.0;
         if !mid.is_finite() || mid <= 0.0 {
             return Ok(0.0);
@@ -717,11 +742,11 @@ impl AutomatedMarketMaker for TaurusFiPropPool {
     }
 
     fn has_sufficient_liquidity(&self) -> bool {
+        // capacity_bps 对任意 u8 都 >=39，capacity_bps > 0 恒真，已删除。
+        // 这里保守地要求两边 vault 余额都非零（单向无余额时另一方向其实可报）。
         self.lane_is_fresh()
             && !self.vault_balance_base.is_zero()
             && !self.vault_balance_quote.is_zero()
-            && self.capacity_bps(true) > 0
-            && self.capacity_bps(false) > 0
     }
 
     fn simulate_swap(
@@ -998,6 +1023,51 @@ mod tests {
                 "exactOut after consumed {out}"
             );
         }
+    }
+
+    #[test]
+    fn quote_exact_in_with_same_block_consumed_matches_swap_trace() {
+        // block 26719337 同块 swap 后的 eth_simulateV1 精确向量（P1 回归）。
+        let mk = |consumed_buy: u128, consumed_sell: u128| {
+            let mut p = v3_step_pool();
+            p.observe_target_block(100);
+            p.consumed_block = 100;
+            p.consumed = [U256::from(consumed_sell), U256::from(consumed_buy)];
+            p
+        };
+        // buy base (USDC→WETH): consumed 在 idx=1.
+        let buy: &[(u128, u128, &str)] = &[
+            (300_000_000, 300_000_000, "190272457918566669"),
+            (300_000_000, 400_000_000, "253684923667908606"),
+            (800_000_000, 500_000_000, "317062052694341100"),
+            (800_000_000, 600_000_000, "380461854379761428"),
+        ];
+        for &(s, x, want) in buy {
+            let p = mk(s, 0);
+            assert_eq!(
+                p.quote_exact_in(USDC, WETH, U256::from(x)),
+                Some(U256::from_str_radix(want, 10).unwrap()),
+                "buy s={s} x={x}"
+            );
+        }
+        // sell base (WETH→USDC): consumed 在 idx=0.
+        let p = mk(0, 10u128.pow(16));
+        assert_eq!(
+            p.quote_exact_in(WETH, USDC, U256::from(10u128.pow(16))),
+            Some(U256::from(15_754_839u64))
+        );
+    }
+
+    #[test]
+    fn d_requires_exact_integer_and_tail_saturates() {
+        let mut p = v3_step_pool();
+        p.price_scale = U256::from(3u64);
+        assert_eq!(p.d(), None, "non-divisible price_scale must be rejected");
+
+        let mut q = v3_step_pool();
+        q.params[11] = U256::MAX;
+        q.params[12] = U256::MAX;
+        assert_eq!(q.tail_step_units(), u32::MAX);
     }
 
     /// v3 (block 26719337) snapshot for step-24bit / asymmetric-weight vectors.

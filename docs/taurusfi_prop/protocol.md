@@ -1,3 +1,5 @@
+> **v3/v4 最终口径**：前部关于 `mode4` / 20-bit `lo` / 旧 capacity / 权重方向未验证 的段落是 v2 历史记录；冲突以 protocol §10/§11 与代码为准。
+
 # TaurusFi (Tokka) propAMM — 协议机制（Ethereum 主网）
 
 > 状态：**机制复核完成；模块已实现（2026-12-27）**。

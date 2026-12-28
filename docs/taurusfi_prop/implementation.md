@@ -1,7 +1,8 @@
 # TaurusFi — amms-rs 模块设计与实现
 
-> 状态：**已实现（2026-12-27）**；`AMMS_CODEGEN=0 cargo test --lib taurusfi` 18 passed。  
+> 状态：**已实现（2026-12-28）**；`AMMS_CODEGEN=0 cargo test --lib taurusfi` 20 passed。  
 > 协议机制见 [`protocol.md`](protocol.md)，证据见 [`internal.md`](internal.md)。
+> **v3/v4 已最终取代本文前部的 `mode4` / 20-bit `lo` / 旧 capacity / 权重方向待定等历史写法；冲突处以 protocol §10/§11 为准。**
 > 源码：`src/amms/taurusfi_prop/{types,mod,titan,batch,factory}.rs`。
 
 ---
@@ -166,38 +167,37 @@ fresh := numSlots == 1
   amount == 0：本地返回错（对应 `0x1f2a2005`），不要返回 0。
 - `quote_exact_out`：同一 5 档阶梯反演（逐档 ceil），`simulate_swap_exact_out` 已 override。
 
-### 4.1 exact-in 实现
+### 4.1 exact-in 实现（v3/v4 + P1 consumed 修正）
 
 ```text
 let sell_base = token_in == token_base;
 let d = D();
-let f_bps = if sell_base { self.f_sell_bps } else { self.f_buy_bps };
-let total_out = bal_out * U256::from(f_bps) / U256::from(10000u64);
-let skip = consumed[idx];  // 输入单位
-let mut rem = amount_in;
-let mut out = 0;
+let f_bps = capacity_bps(sell_base);       // F_bp 定点：byte==0?10000:floor(byte*10000/255)
+let skip = consumed[idx];                 // 输入单位；只在同块生效
 for i in 0..5 {
-    // 先乘权重再除 Σw（不是 u*w_i）
-    let cap_out_i = total_out * w_i / weight_sum;
-    // 占满该档所需 input，ceil（实测 maxIn = Σ cap_in_i）
-    let cap_in_i = if sell_base { ceil_div(cap_out_i * D, p_i) }
-                   else           { ceil_div(cap_out_i * p_i, D) };
+    let p_i = sell ? mid-down-i*step : mid+up+i*step;
+    if i == 4 { p_i ∓= tail*step }        // tail=getParams()[11]+getParams()[12]
+    if p_i <= 0 { break; }
+    // v3 单一 fraction（不先 floor total_out）
+    let cap_out_i = bal_out * f_bps * w_i / (10000 * weight_sum);
+    let cap_in_i = sell ? ceil_div(cap_out_i*D, p_i) : ceil_div(cap_out_i*p_i, D);
     if skip >= cap_in_i { skip -= cap_in_i; continue; }
-    let avail = cap_in_i - skip; skip = 0;
+    let avail = cap_in_i - skip;
+    let used_out = sell ? skip*p_i/D : skip*D/p_i;   // v4/P1：skip 已消耗的输出
+    let avail_out = cap_out_i - used_out;             // 本档剩余输出预算
+    skip = 0;
     let take = min(rem, avail);
-    let out_i = if sell_base { take * p_i / D } else { take * D / p_i };
-    out += min(out_i, cap_out_i);           // 输出 cap 截断
-    rem -= take;
+    let out_i = if take == avail { avail_out }        // 满档直接给预算
+                else { min(floor(take*factor), avail_out) };
+    out += out_i; rem -= take;
     if rem == 0 { return out; }
 }
 Err(InsufficientLiquidity)   // 0xbb55fd27
 ```
 
-- 逐档整数除法；`p_i` 用 U256/u128 中间量；`i*lo` 可以超 u32。
-- 余额：`bal_out` 用 vault 中 **out token** 最新余额；在 `init`/刷新时存字段
-  （不要每 quote 发 RPC）。若为 0 → 容量 0 → Inexact；
-- 余额更新必须与 lane 同一段快照/事件批次处理，不能局部覆盖不一致（见 principles）。
-- `f_bps`：用 §6 的闭式（`f(buy8)` / `f(sell8)`）；不要用 `hi*10000 / 2^20`。
+- `p_i` 用 U256/u128 中间量；`i*step` 可超 u32；`step==0` 取 `default_step`。
+- 余额：`bal_out` 是 vault 中 out-token 最新余额；容量 = `bal_out*F_bp*w_i/(10000*Σw)`。
+- `f_bps` 用 `f(buy8)`/`f(sell8)`；不要用 `hi*10000 / 2^20`。
 
 ### 4.2 已确认的边界 / 测试向量
 

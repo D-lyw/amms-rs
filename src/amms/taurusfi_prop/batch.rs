@@ -110,12 +110,11 @@ where
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("taurusfi: getLiquidity failed: {e}")))?;
-    // 16 words = 两组各 8：假设第 0 组是 base→quote（sell base），第 1 组是
-    // buy base。当前 live 两组完全相同，无法用非对称样本验证顺序。
+    // 16 words = 两组各 8：v3 反事实确认第 0 组是 sell base，第 1 组是 buy base。
     pool.sell_weights = read_weights(&liquidity, 0);
     pool.buy_weights = read_weights(&liquidity, 8);
-    pool.sell_weight_sum = sum_weights(&pool.sell_weights);
-    pool.buy_weight_sum = sum_weights(&pool.buy_weights);
+    let sum_sell_from_weights = sum_weights(&pool.sell_weights);
+    let sum_buy_from_weights = sum_weights(&pool.buy_weights);
 
     let params = oracle
         .getParams(pool.token_base, pool.token_quote)
@@ -123,7 +122,35 @@ where
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("taurusfi: getParams failed: {e}")))?;
-    pool.default_step = params[0].to::<u32>();
+    // 链上使用缓存 sum（params[6]/[7]），不是每次重算 weights 和；只有字段缺失
+    // (0) 才回落到 sum_weights。两者不一致时 warn，保留链上使用的缓存值。
+    let cached_sell = u64::try_from(params[6]).unwrap_or(u64::MAX);
+    let cached_buy = u64::try_from(params[7]).unwrap_or(u64::MAX);
+    pool.sell_weight_sum = if cached_sell == 0 {
+        sum_sell_from_weights
+    } else {
+        cached_sell
+    };
+    pool.buy_weight_sum = if cached_buy == 0 {
+        sum_buy_from_weights
+    } else {
+        cached_buy
+    };
+    if pool.sell_weight_sum != sum_sell_from_weights || pool.buy_weight_sum != sum_buy_from_weights
+    {
+        tracing::warn!(
+            sell_sum = %pool.sell_weight_sum,
+            sell_weights_sum = sum_sell_from_weights,
+            buy_sum = %pool.buy_weight_sum,
+            buy_weights_sum = sum_buy_from_weights,
+            "taurusfi: cached weight sum differs from Σweights; using cached chain sum"
+        );
+    }
+    pool.default_step = {
+        let max = U256::from(u32::MAX);
+        let v = if params[0] > max { max } else { params[0] };
+        v.to::<u32>()
+    };
     pool.params = params;
 
     let slot = taurusfi_lane_slot(pool.venue, pool.token_base, pool.token_quote);

@@ -1,3 +1,5 @@
+> **v3/v4 最终口径**：前部关于 `mode4` / 20-bit `lo` / 旧 capacity / 权重方向未验证 的段落是 v2 历史记录；冲突以 protocol §10/§11 与代码为准。
+
 # TaurusFi propAMM — 机制复核与对拍记录
 
 > 时间：2026-12-26（Asia/Shanghai）；2026-12-27 续做 F 闭式。  
