@@ -212,21 +212,29 @@ fn should_skip_async_apply(
 /// - **Goliath**：`Swapped`（每块可能多笔）把 `last_synced_block` 推进到事件块，
 ///   但事件只改余额；`apply_snapshot` 用 ledger rebase + `chain_snapshot_block` +
 ///   `quote_block` 字段水位安全 merge，因此不能被块级 gate 饿死。
+/// - **Tempest**：路由到 `execute_tempest_snapshot_reconcile` 的字段级 refresh
+///   （保留 live lane）；余额不是 ledger rebase，所以该 helper 仍会自行检查
+///   `last_synced_block > target` 并返回 `DeferredStale`，避免旧快照覆盖新余额。
 /// - 其余池型闸门保留：BinaryFi 的水位只由快照 `apply_snapshot` 推进，
 ///   不会高于它自己的快照目标块。
 fn resync_skips_block_watermark_gate(amm: &AMM) -> bool {
     matches!(
         amm,
-        AMM::CaliberPropPool(_) | AMM::ElfomoFiPropPool(_) | AMM::GoliathPropPool(_)
+        AMM::CaliberPropPool(_)
+            | AMM::ElfomoFiPropPool(_)
+            | AMM::GoliathPropPool(_)
+            | AMM::TempestPropPool(_)
     )
 }
 
 /// The coverage batch has its own early `last_synced_block > canonical` gate
-/// (separate from `execute_pending_task`). Goliath is exempt for the same reason
-/// as the Resync gate: Swapped advances last_synced, while `apply_snapshot`
-/// merges ledger/quote/metadata with per-field watermarks.
+/// (separate from `execute_pending_task`). Goliath is exempt because
+/// `apply_snapshot` merges ledger/quote/metadata with per-field watermarks.
+/// Tempest is routed to its dedicated merge helper, which performs the
+/// equivalent watermark check itself before refreshing (its balances are not a
+/// ledger).
 fn maintenance_coverage_skips_last_synced_gate(amm: &AMM) -> bool {
-    matches!(amm, AMM::GoliathPropPool(_))
+    matches!(amm, AMM::GoliathPropPool(_) | AMM::TempestPropPool(_))
 }
 
 /// AsyncUpdate 快照写回前是否因"本地已更新"竞态丢弃。
@@ -675,15 +683,21 @@ impl<N, P> StateSpaceManager<N, P> {
         let mut drop_addresses = Vec::new();
         let mut deferred_addresses: Vec<(Address, u64)> = Vec::new();
         let mut goliath_addresses = Vec::new();
+        let mut tempest_addresses = Vec::new();
         {
             let guard = state.read().await;
             for (address, _) in &due_tasks {
                 if let Some(amm) = guard.state.get(address) {
-                    // Goliath merges with current-existing state below (ledger
-                    // rebase + per-field watermarks). `last_synced_block` is
-                    // advanced by Swapped and must not gate this reconcile.
+                    // Goliath/Tempest merge with current-existing state below
+                    // (ledger rebase / field-level refresh). `last_synced_block`
+                    // is advanced by Swapped; their helpers enforce the right
+                    // watermark instead of the generic whole-snapshot gate.
                     if maintenance_coverage_skips_last_synced_gate(amm.as_ref()) {
-                        goliath_addresses.push(*address);
+                        match amm.as_ref() {
+                            AMM::GoliathPropPool(_) => goliath_addresses.push(*address),
+                            AMM::TempestPropPool(_) => tempest_addresses.push(*address),
+                            _ => {}
+                        }
                         continue;
                     }
                     if amm.last_synced_block() > canonical {
@@ -775,7 +789,30 @@ impl<N, P> StateSpaceManager<N, P> {
             }
         }
 
+        let mut tempest_success_addresses = Vec::new();
+        for address in tempest_addresses {
+            match Self::execute_tempest_snapshot_reconcile(provider, state, address, canonical)
+                .await
+            {
+                Ok(PendingExecutionOutcome::Applied) => tempest_success_addresses.push(address),
+                Ok(PendingExecutionOutcome::MissingPool) => drop_addresses.push(address),
+                Ok(PendingExecutionOutcome::DeferredStale(required)) => {
+                    deferred_addresses.push((address, required))
+                }
+                Ok(PendingExecutionOutcome::RetryLater(_))
+                | Ok(PendingExecutionOutcome::SkippedStale) => failed_addresses.push(address),
+                Err(e) => {
+                    warn!(
+                        ?address,
+                        "Tempest maintenance coverage reconcile failed: {e}"
+                    );
+                    failed_addresses.push(address);
+                }
+            }
+        }
+
         let mut success_addresses = goliath_success_addresses;
+        success_addresses.extend(tempest_success_addresses);
         {
             let mut guard = state.write().await;
             for mut pool in synced_pools {
@@ -1017,6 +1054,61 @@ impl<N, P> StateSpaceManager<N, P> {
         Ok(PendingExecutionOutcome::Applied)
     }
 
+    /// Tempest maintenance/Resync: refresh chain-owned static fields at the
+    /// pinned block, then merge them into the current existing pool. A live
+    /// Titan lane (`lane_slot/lane_block/mid/bands/pair_sequence/lane_fill*`)
+    /// is preserved; stale chain lane data is only bootstrap. Check the block
+    /// watermark both before fetching and again under the write lock so a
+    /// concurrent Swapped/refresh cannot be overwritten by an older snapshot.
+    async fn execute_tempest_snapshot_reconcile(
+        provider: &P,
+        state: &Arc<RwLock<StateSpace>>,
+        address: Address,
+        target_block: u64,
+    ) -> Result<PendingExecutionOutcome, AMMError>
+    where
+        P: Provider<N> + Clone,
+        N: Network,
+    {
+        let probe = {
+            let guard = state.read().await;
+            match guard.get(&address) {
+                Some(AMM::TempestPropPool(p)) => {
+                    if p.last_synced_block() > target_block {
+                        return Ok(PendingExecutionOutcome::DeferredStale(
+                            p.last_synced_block(),
+                        ));
+                    }
+                    p.clone()
+                }
+                _ => return Ok(PendingExecutionOutcome::MissingPool),
+            }
+        };
+        let mut refreshed = probe;
+        crate::amms::tempest_prop::batch::init_one::<N, P>(
+            &mut refreshed,
+            BlockId::from(target_block),
+            provider,
+        )
+        .await?;
+
+        let mut guard = state.write().await;
+        let Some(existing) = guard.get_mut_cow(&address) else {
+            return Ok(PendingExecutionOutcome::MissingPool);
+        };
+        let AMM::TempestPropPool(existing) = existing else {
+            return Ok(PendingExecutionOutcome::MissingPool);
+        };
+        if existing.last_synced_block() > target_block {
+            return Ok(PendingExecutionOutcome::DeferredStale(
+                existing.last_synced_block(),
+            ));
+        }
+        existing.apply_chain_refresh(&refreshed);
+        existing.set_last_synced_block(target_block);
+        Ok(PendingExecutionOutcome::Applied)
+    }
+
     async fn execute_pending_task(
         provider: &P,
         state: &Arc<RwLock<StateSpace>>,
@@ -1132,6 +1224,15 @@ impl<N, P> StateSpaceManager<N, P> {
                         }
                         AMM::GoliathPropPool(_) => {
                             Self::execute_goliath_snapshot_reconcile(
+                                provider,
+                                state,
+                                address,
+                                target_block,
+                            )
+                            .await
+                        }
+                        AMM::TempestPropPool(_) => {
+                            Self::execute_tempest_snapshot_reconcile(
                                 provider,
                                 state,
                                 address,
@@ -3372,13 +3473,20 @@ mod tests {
             AMM::BinaryFiPropPool(crate::amms::binaryfi_prop::BinaryFiPropPool::default());
         let other = AMM::FermiPropPool(crate::amms::fermi_prop::FermiPropPool::default());
         let goliath = AMM::GoliathPropPool(crate::amms::goliath_prop::GoliathPropPool::default());
+        let tempest = AMM::TempestPropPool(crate::amms::tempest_prop::TempestPropPool::new(
+            crate::amms::tempest_prop::TEMPEST_VENUE_ADDRESS,
+            Address::from([3u8; 20]),
+            Address::from([4u8; 20]),
+        ));
 
         assert!(resync_skips_block_watermark_gate(&caliber));
         assert!(resync_skips_block_watermark_gate(&elfomo));
         assert!(resync_skips_block_watermark_gate(&goliath));
+        assert!(resync_skips_block_watermark_gate(&tempest));
         assert!(!resync_skips_block_watermark_gate(&binaryfi));
         assert!(!resync_skips_block_watermark_gate(&other));
         assert!(maintenance_coverage_skips_last_synced_gate(&goliath));
+        assert!(maintenance_coverage_skips_last_synced_gate(&tempest));
         assert!(!maintenance_coverage_skips_last_synced_gate(&binaryfi));
         assert!(!maintenance_coverage_skips_last_synced_gate(&other));
     }

@@ -491,3 +491,79 @@ async fn test_tempest_prop_live_sync() -> eyre::Result<()> {
     assert_eq!(stats.quote_mismatches, 0, "Tempest live quote mismatches");
     Ok(())
 }
+/// Maintenance refresh must not wipe an existing live Titan lane.
+/// Run with ETHEREUM_PROVIDER and a pinned current block.
+#[tokio::test]
+#[ignore]
+async fn test_tempest_init_refresh_preserves_live_lane() -> eyre::Result<()> {
+    let Some(eth_rpc_url) = provider_url() else {
+        return Err(eyre::eyre!("ETHEREUM_PROVIDER/ETHEREUM_RPC_URL required"));
+    };
+    let provider = ProviderBuilder::new().connect_http(eth_rpc_url.parse()?);
+    let block = provider.get_block_number().await?;
+    let block_id = BlockId::from(block);
+    let venue = ITempestVenue::new(TEMPEST_VENUE_ADDRESS, provider.clone());
+    let pairs = venue.getPairs().block(block_id).call().await?;
+    let pair = pairs
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre::eyre!("Tempest getPairs returned empty"))?;
+    let pool = TempestPropPool::new(TEMPEST_VENUE_ADDRESS, pair.token0, pair.token1);
+    let initialized = Variant::TempestPropPool
+        .init_batch::<Ethereum, _>(vec![AMM::TempestPropPool(pool)], block_id, provider.clone())
+        .await?;
+    let mut p = match initialized.into_iter().next() {
+        Some(AMM::TempestPropPool(p)) => p,
+        _ => return Err(eyre::eyre!("Tempest init returned no pool")),
+    };
+
+    // Inject a synthetic live Titan lane and fingerprint all lane-owned fields.
+    p.lane_slot = Some(15_939_198);
+    p.lane_block = Some(block);
+    p.mid_scaled = U256::from(646_884_650_000_000_000_000_000_000u128);
+    p.num_bands = 1;
+    p.bands[0].limit = U256::from(1_000_000u64);
+    p.bands[0].spread = 10;
+    p.lane_update_ts = tempest_block_time(15_939_198);
+    p.pair_sequence = U256::from(9u8);
+    p.lane_fill0 = U256::from(123u128);
+    p.lane_fill1 = U256::from(456u128);
+    p.lane_fill_block = p.lane_block;
+    let before = (
+        p.mid_scaled,
+        p.num_bands,
+        p.bands,
+        p.lane_update_ts,
+        p.lane_slot,
+        p.lane_block,
+        p.pair_sequence,
+        p.lane_fill0,
+        p.lane_fill1,
+        p.lane_fill_block,
+    );
+
+    let refreshed = Variant::TempestPropPool
+        .init_batch::<Ethereum, _>(vec![AMM::TempestPropPool(p)], block_id, provider.clone())
+        .await?;
+    let p = match refreshed.into_iter().next() {
+        Some(AMM::TempestPropPool(p)) => p,
+        _ => return Err(eyre::eyre!("Tempest refresh returned no pool")),
+    };
+    let after = (
+        p.mid_scaled,
+        p.num_bands,
+        p.bands,
+        p.lane_update_ts,
+        p.lane_slot,
+        p.lane_block,
+        p.pair_sequence,
+        p.lane_fill0,
+        p.lane_fill1,
+        p.lane_fill_block,
+    );
+    assert_eq!(
+        after, before,
+        "maintenance refresh wiped the Tempest live lane"
+    );
+    Ok(())
+}

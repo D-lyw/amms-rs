@@ -162,3 +162,16 @@ USDC balanceOf(vault) 的 storage slot = 0x330ace67c5799a5631ff194eef0a4d34fcd6c
 - 代码已同步 OpenTakerAccessSet 事件；simulate_swap 增加 gate：
   taker_is_blocked 拒绝；!open_taker_access && !taker_is_allowed 拒绝。
   tests 11 pass。
+
+## 2026-12-28 review 修复
+
+- `Swapped` 真实事件现在按顺序重放同块 laneFill：bid 取 amountIn；ask 在当前
+  lane/fill 状态上用 amountIn 求 pre-fee token0 out0（amountOut 对非 allowed 是
+  0.999 后值，不能直接反推）。只对 token 对完全匹配、且 `log.block==lane_block`
+  的当前 lane 生效；旧块事件不改下一块 fill。新增 block26698264 四笔 bid 顺序
+  replay 与 block26698472 非 allowed ask 单测。
+- maintenance/Resync 的 Tempest refresh 改为字段级 merge：已有 live lane 且
+  oracle/lane_index 未变时只刷新 chain metadata/余额，不清 lane_slot/block，
+  不覆盖 mid/bands/lane_update_ts/pair_sequence/lane_fill；无 live lane 才用链上
+  bootstrap。coverage / pending Resync 的特判 helper 锁外 fetch → 锁内对 current
+  existing merge，并再次检查 `last_synced_block > target`。

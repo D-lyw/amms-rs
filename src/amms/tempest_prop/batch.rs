@@ -19,9 +19,7 @@ use crate::amms::{
     IERC20,
 };
 
-use super::types::{
-    decode_tempest_lane, tempest_lane_slot, ITempestToken, ITempestVenue,
-};
+use super::types::{decode_tempest_lane, tempest_lane_slot, ITempestToken, ITempestVenue};
 use super::TempestPropPool;
 
 fn next_slot(slot: alloy::primitives::B256) -> alloy::primitives::B256 {
@@ -41,6 +39,9 @@ where
     P: Provider<N> + Clone,
 {
     let venue = ITempestVenue::new(pool.venue, provider.clone());
+    let previous_oracle = pool.oracle;
+    let previous_lane_index = pool.lane_index;
+    let has_live_lane = pool.lane_slot.is_some() && pool.lane_block.is_some();
     let vault = venue
         .vault()
         .block(block)
@@ -53,24 +54,23 @@ where
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("tempest: oracle() failed: {e}")))?;
-    pool.vault = vault;
-    pool.oracle = oracle;
-
     let lane = venue
         .laneFor(pool.token0, pool.token1)
         .block(block)
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("tempest: laneFor failed: {e}")))?;
+    // Maintenance must not wipe a live Titan lane. Only refresh the chain-derived
+    // metadata when the lane identity is unchanged; otherwise the old lane is
+    // no longer valid and falls back to chain bootstrap (still non-quotable).
+    let lane_identity_changed = previous_oracle != oracle || previous_lane_index != lane;
+    let preserve_live_lane = has_live_lane && !lane_identity_changed;
+    pool.vault = vault;
+    pool.oracle = oracle;
     pool.lane_index = lane;
     let base = tempest_lane_slot(pool.venue, lane);
-    let words = storage_slots_at_chunked::<N, P>(
-        provider,
-        oracle,
-        &[base, next_slot(base)],
-        block,
-    )
-    .await?;
+    let words =
+        storage_slots_at_chunked::<N, P>(provider, oracle, &[base, next_slot(base)], block).await?;
     if words.len() != 2 {
         return Err(AMMError::Msg(format!(
             "tempest: expected 2 lane words, got {}",
@@ -79,15 +79,23 @@ where
     }
     // Some getPairs() entries have never been written (zero/partial lane).
     // Keep such a pool in the set; its first Titan snapshot will initialize it.
-    if let Some(lane_state) = decode_tempest_lane(words[0], words[1]) {
-        pool.mid_scaled = lane_state.mid_scaled;
-        pool.num_bands = lane_state.num_bands;
-        pool.bands = lane_state.bands;
-        pool.lane_update_ts = lane_state.update_timestamp;
+    if !preserve_live_lane {
+        if let Some(lane_state) = decode_tempest_lane(words[0], words[1]) {
+            pool.mid_scaled = lane_state.mid_scaled;
+            pool.num_bands = lane_state.num_bands;
+            pool.bands = lane_state.bands;
+            pool.lane_update_ts = lane_state.update_timestamp;
+        }
+        // Chain state is not a next-block Titan quotation.
+        pool.lane_slot = None;
+        pool.lane_block = None;
+        pool.lane_fill0 = U256::ZERO;
+        pool.lane_fill1 = U256::ZERO;
+        pool.lane_fill_block = None;
+        if lane_identity_changed {
+            pool.pair_sequence = U256::ZERO;
+        }
     }
-    // Chain state is not a next-block Titan quotation.
-    pool.lane_slot = None;
-    pool.lane_block = None;
 
     pool.decimals0 = IERC20::new(pool.token0, provider.clone())
         .decimals()

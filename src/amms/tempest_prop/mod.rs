@@ -33,10 +33,10 @@ pub mod types;
 
 pub use types::{
     decode_tempest_fill_word, decode_tempest_lane, encode_tempest_fill_word, tempest_block_time,
-    tempest_lane_slot, tempest_virtual_address, TempestBand, TempestLaneState, ITempestVenue, TEMPEST_BEACON_GENESIS_TS, TEMPEST_CHAIN_ID,
-    TEMPEST_CREATION_BLOCK, TEMPEST_NUM_BANDS, TEMPEST_OPEN_TAKER_ACCESS_EVENT,
-    TEMPEST_ORACLE_ADDRESS, TEMPEST_PAUSED_EVENT, TEMPEST_ROUTER_ADDRESS, TEMPEST_SWAPPED_EVENT,
-    TEMPEST_UNPAUSED_EVENT, TEMPEST_UPGRADED_EVENT,
+    tempest_lane_slot, tempest_virtual_address, ITempestVenue, TempestBand, TempestLaneState,
+    TEMPEST_BEACON_GENESIS_TS, TEMPEST_CHAIN_ID, TEMPEST_CREATION_BLOCK, TEMPEST_NUM_BANDS,
+    TEMPEST_OPEN_TAKER_ACCESS_EVENT, TEMPEST_ORACLE_ADDRESS, TEMPEST_PAUSED_EVENT,
+    TEMPEST_ROUTER_ADDRESS, TEMPEST_SWAPPED_EVENT, TEMPEST_UNPAUSED_EVENT, TEMPEST_UPGRADED_EVENT,
     TEMPEST_VAULT_ADDRESS, TEMPEST_VENUE_ADDRESS,
 };
 
@@ -157,6 +157,45 @@ impl TempestPropPool {
         self.virtual_address = tempest_virtual_address(self.venue, self.token0, self.token1);
     }
 
+    /// Merge a chain-derived refresh (from `batch::init_one`) into an existing
+    /// pool without rolling back a live Titan lane. Chain metadata and shared
+    /// vault balances are refreshed; if lane identity (`oracle`/lane index) is
+    /// unchanged and this pool has a live lane, `mid/bands/lane_update_ts/
+    /// lane_slot/lane_block/pair_sequence/lane_fill*` are preserved.
+    /// Without a live lane (or after lane identity changed) chain lane data is
+    /// only bootstrap (`lane_slot/lane_block` stay None).
+    pub fn apply_chain_refresh(&mut self, refreshed: &TempestPropPool) {
+        let identity_changed =
+            self.oracle != refreshed.oracle || self.lane_index != refreshed.lane_index;
+        let has_live_lane = self.lane_slot.is_some() && self.lane_block.is_some();
+
+        self.vault = refreshed.vault;
+        self.oracle = refreshed.oracle;
+        self.lane_index = refreshed.lane_index;
+        self.decimals0 = refreshed.decimals0;
+        self.decimals1 = refreshed.decimals1;
+        self.paused = refreshed.paused;
+        self.open_taker_access = refreshed.open_taker_access;
+        self.vault_balance0 = refreshed.vault_balance0;
+        self.vault_balance1 = refreshed.vault_balance1;
+        self.refresh_virtual_address();
+
+        if identity_changed || !has_live_lane {
+            self.mid_scaled = refreshed.mid_scaled;
+            self.num_bands = refreshed.num_bands;
+            self.bands = refreshed.bands;
+            self.lane_update_ts = refreshed.lane_update_ts;
+            self.lane_slot = None;
+            self.lane_block = None;
+            self.lane_fill0 = U256::ZERO;
+            self.lane_fill1 = U256::ZERO;
+            self.lane_fill_block = None;
+            if identity_changed {
+                self.pair_sequence = U256::ZERO;
+            }
+        }
+    }
+
     pub fn attach_processed_head(&mut self, head: Arc<AtomicU64>) {
         self.processed_head = Some(head);
     }
@@ -267,12 +306,17 @@ impl TempestPropPool {
     }
 
     fn haircut(out: U256) -> Option<U256> {
-        out.checked_mul(U256::from(999u64))?.checked_div(U256::from(1000u64))
+        out.checked_mul(U256::from(999u64))?
+            .checked_div(U256::from(1000u64))
     }
 
     fn current_fill_start(&self, zero_for_one: bool) -> U256 {
         if self.lane_block.is_some() && self.lane_fill_block == self.lane_block {
-            if zero_for_one { self.lane_fill0 } else { self.lane_fill1 }
+            if zero_for_one {
+                self.lane_fill0
+            } else {
+                self.lane_fill1
+            }
         } else {
             U256::ZERO
         }
@@ -291,11 +335,19 @@ impl TempestPropPool {
             self.lane_fill1 = U256::ZERO;
             self.lane_fill_block = self.lane_block;
         }
-        let current = if zero_for_one { self.lane_fill0 } else { self.lane_fill1 };
+        let current = if zero_for_one {
+            self.lane_fill0
+        } else {
+            self.lane_fill1
+        };
         let total = current.saturating_add(token0_consumed);
         if let Some(field) = encode_tempest_fill_word(total) {
             let decoded = decode_tempest_fill_word(field);
-            if zero_for_one { self.lane_fill0 = decoded } else { self.lane_fill1 = decoded }
+            if zero_for_one {
+                self.lane_fill0 = decoded
+            } else {
+                self.lane_fill1 = decoded
+            }
         }
     }
 
@@ -459,12 +511,21 @@ impl TempestPropPool {
             return None;
         }
         let pre = self.pre_for_exact_in(token_in, amount_in)?;
-        let out = if taker_is_allowed { pre } else { Self::haircut(pre)? };
+        let out = if taker_is_allowed {
+            pre
+        } else {
+            Self::haircut(pre)?
+        };
         (out <= self.vault_balance(token_out)).then_some(out)
     }
 
     /// On-chain `quote()` shape for the configured taker tier (`taker_is_allowed`).
-    pub fn quote_exact_in(&self, token_in: Address, token_out: Address, amount_in: U256) -> Option<U256> {
+    pub fn quote_exact_in(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Option<U256> {
         self.quote_exact_in_for_taker(token_in, token_out, amount_in, self.taker_is_allowed)
     }
 
@@ -518,9 +579,7 @@ impl TempestPropPool {
             }
             hi = lo;
         }
-        if self.quote_exact_in_for_taker(token_in, token_out, hi, taker_is_allowed)?
-            < amount_out
-        {
+        if self.quote_exact_in_for_taker(token_in, token_out, hi, taker_is_allowed)? < amount_out {
             return None;
         }
         let mut lo = U256::from(1u8);
@@ -534,7 +593,12 @@ impl TempestPropPool {
         Some(lo)
     }
 
-    pub fn quote_exact_out(&self, token_in: Address, token_out: Address, amount_out: U256) -> Option<U256> {
+    pub fn quote_exact_out(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: U256,
+    ) -> Option<U256> {
         self.quote_exact_out_for_taker(token_in, token_out, amount_out, self.taker_is_allowed)
     }
 
@@ -543,7 +607,12 @@ impl TempestPropPool {
         s.parse::<f64>().unwrap_or(0.0) / 1e18
     }
 
-    pub fn calculate_price_at(&self, base_token: Address, quote_token: Address, now_secs: u64) -> Result<f64, AMMError> {
+    pub fn calculate_price_at(
+        &self,
+        base_token: Address,
+        quote_token: Address,
+        now_secs: u64,
+    ) -> Result<f64, AMMError> {
         if !self.is_token(base_token) || !self.is_token(quote_token) {
             return Err(AMMError::TokenNotFound(base_token));
         }
@@ -561,7 +630,11 @@ impl TempestPropPool {
             return Ok(0.0);
         }
         let human = raw * 10f64.powi(self.decimals0 as i32 - self.decimals1 as i32);
-        let out = if base_token == self.token0 { human } else { 1.0 / human };
+        let out = if base_token == self.token0 {
+            human
+        } else {
+            1.0 / human
+        };
         Ok(if out.is_finite() { out } else { 0.0 })
     }
 
@@ -639,6 +712,33 @@ impl AutomatedMarketMaker for TempestPropPool {
                 let token_out = Address::from_word(topics[3]);
                 let amount_in = U256::from_be_slice(&data[..32]);
                 let amount_out = U256::from_be_slice(&data[32..64]);
+
+                // Replay the same-block laneFill state for the pair this event
+                // actually matches (a venue-level event is also fanned out to
+                // pools sharing one token, so token-in checks alone are not enough).
+                // Only the lane from the current Titan target block may be
+                // advanced; late events from an older block must not contaminate
+                // the next block's fill.
+                if self.lane_block.is_some_and(|b| log.block_number == Some(b)) {
+                    let zero_for_one = token_in == self.token0 && token_out == self.token1;
+                    let one_for_zero = token_in == self.token1 && token_out == self.token0;
+                    let token0_consumed = if zero_for_one {
+                        Some(amount_in)
+                    } else if one_for_zero {
+                        // `Swapped.amountOut` is post-0.999 for non-allowlisted
+                        // takers; laneFill records pre-fee token0 output. The
+                        // pre-fee value is determined by amountIn and the
+                        // pre-event lane state (the taker tier only changes the
+                        // final 0.999 step).
+                        self.pre_for_exact_in(token_in, amount_in)
+                    } else {
+                        None
+                    };
+                    if let Some(token0_consumed) = token0_consumed {
+                        self.advance_lane_fill(zero_for_one, token0_consumed);
+                    }
+                }
+
                 // Every pool sharing the venue keeps its own copy of the shared
                 // vault's two token balances (same standard as Fermi's vault ledger).
                 if token_in == self.token0 {
@@ -680,7 +780,12 @@ impl AutomatedMarketMaker for TempestPropPool {
             && self.vault_balance1 != U256::ZERO
     }
 
-    fn simulate_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<U256, AMMError> {
+    fn simulate_swap(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Result<U256, AMMError> {
         if !self.lane_is_fresh() {
             return Err(AMMError::Msg("tempest: stale lane".to_string()));
         }
@@ -692,7 +797,12 @@ impl AutomatedMarketMaker for TempestPropPool {
             .ok_or_else(|| AMMError::Msg("tempest: no quote for pair".to_string()))
     }
 
-    fn simulate_swap_mut(&mut self, token_in: Address, token_out: Address, amount_in: U256) -> Result<U256, AMMError> {
+    fn simulate_swap_mut(
+        &mut self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Result<U256, AMMError> {
         let out = self.simulate_swap(token_in, token_out, amount_in)?;
         let zero_for_one = token_in == self.token0;
         // laneFill records the token0 consumed by the ladder BEFORE the
@@ -718,7 +828,12 @@ impl AutomatedMarketMaker for TempestPropPool {
         Ok(out)
     }
 
-    fn simulate_swap_exact_out(&self, token_in: Address, token_out: Address, amount_out: U256) -> Result<U256, AMMError> {
+    fn simulate_swap_exact_out(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: U256,
+    ) -> Result<U256, AMMError> {
         if !self.lane_is_fresh() {
             return Err(AMMError::Msg("tempest: stale lane".to_string()));
         }
@@ -739,7 +854,8 @@ impl AutomatedMarketMaker for TempestPropPool {
             vec![crate::amms::amm::AMM::TempestPropPool(self)],
             block_number,
             provider,
-        ).await?;
+        )
+        .await?;
         match amms.pop() {
             Some(crate::amms::amm::AMM::TempestPropPool(p)) => Ok(p),
             _ => Err(AMMError::Msg("tempest: init produced no pool".to_string())),
@@ -761,12 +877,12 @@ mod tests {
 
     fn fixture() -> TempestPropPool {
         // Lane captured from Titan snapshot slot 15939198 / block 26698504.
-        let s0 = U256::from_str(
-            "0x6b2cbe3f020000017a024f805a016e022114790164014632bf0f969d546c1082",
-        ).unwrap();
-        let s1 = U256::from_str(
-            "0x000001da043c131801ce039c373001c20355650601ad02bd1513018e0283048f",
-        ).unwrap();
+        let s0 =
+            U256::from_str("0x6b2cbe3f020000017a024f805a016e022114790164014632bf0f969d546c1082")
+                .unwrap();
+        let s1 =
+            U256::from_str("0x000001da043c131801ce039c373001c20355650601ad02bd1513018e0283048f")
+                .unwrap();
         let lane = decode_tempest_lane(s0, s1).expect("decode fixture lane");
         let mut p = TempestPropPool::new(TEMPEST_VENUE_ADDRESS, USDC, WETH);
         p.decimals0 = 6;
@@ -797,12 +913,12 @@ mod tests {
 
     #[test]
     fn decodes_seven_band_live_lane() {
-        let s0 = U256::from_str(
-            "0x6b2cfebf0200001482007af2f414700078f8ce1466007878b4096f9f979a9472",
-        ).unwrap();
-        let s1 = U256::from_str(
-            "0x000000000000000014a7012ad72e14a2011dc599149700bba224148700bafc8d",
-        ).unwrap();
+        let s0 =
+            U256::from_str("0x6b2cfebf0200001482007af2f414700078f8ce1466007878b4096f9f979a9472")
+                .unwrap();
+        let s1 =
+            U256::from_str("0x000000000000000014a7012ad72e14a2011dc599149700bba224148700bafc8d")
+                .unwrap();
         let lane = decode_tempest_lane(s0, s1).expect("7-band lane must decode");
         assert_eq!(lane.num_bands, 7);
         assert_eq!(lane.bands[0].limit, U256::from(7_895_220u64));
@@ -838,21 +954,30 @@ mod tests {
             (10u64.pow(17), 154_376_435),
             (2 * 10u64.pow(17), 308_751_305),
         ] {
-            assert_eq!(p.quote_exact_in(WETH, USDC, U256::from(a)), Some(U256::from(out)));
+            assert_eq!(
+                p.quote_exact_in(WETH, USDC, U256::from(a)),
+                Some(U256::from(out))
+            );
         }
-        assert_eq!(p.quote_exact_out(USDC, WETH, U256::from(1_000_000_000_000u128)), Some(U256::from(1_548u64)));
-        assert_eq!(p.quote_exact_out(USDC, WETH, U256::from(1_000_000_000_000_000_000u128)), Some(U256::from(1_548_048_577u64)));
+        assert_eq!(
+            p.quote_exact_out(USDC, WETH, U256::from(1_000_000_000_000u128)),
+            Some(U256::from(1_548u64))
+        );
+        assert_eq!(
+            p.quote_exact_out(USDC, WETH, U256::from(1_000_000_000_000_000_000u128)),
+            Some(U256::from(1_548_048_577u64))
+        );
     }
 
     #[test]
     fn allowlisted_taker_matches_real_block_26698264_swap() {
         // Prestate-tracer lane actually read by the real tx; normal storage is stale.
-        let s0 = U256::from_str(
-            "0x6b2cb2e7020000031e0c60f8af030b0b73d84002cd0a35f48000005c40caeb82",
-        ).unwrap();
-        let s1 = U256::from_str(
-            "0x000004920d6aea9004370d25718003e30d1e93c003a40cd47ab003690c971ad0",
-        ).unwrap();
+        let s0 =
+            U256::from_str("0x6b2cb2e7020000031e0c60f8af030b0b73d84002cd0a35f48000005c40caeb82")
+                .unwrap();
+        let s1 =
+            U256::from_str("0x000004920d6aea9004370d25718003e30d1e93c003a40cd47ab003690c971ad0")
+                .unwrap();
         let lane = decode_tempest_lane(s0, s1).unwrap();
         let mut p = TempestPropPool::new(TEMPEST_VENUE_ADDRESS, WETH, USDT);
         p.mid_scaled = lane.mid_scaled;
@@ -867,19 +992,25 @@ mod tests {
         let amount = U256::from(3_075_794_350_017_633_917u128);
 
         p.taker_is_allowed = true;
-        assert_eq!(p.quote_exact_in(WETH, USDT, amount), Some(U256::from(4_756_787_872u64)));
+        assert_eq!(
+            p.quote_exact_in(WETH, USDT, amount),
+            Some(U256::from(4_756_787_872u64))
+        );
         p.taker_is_allowed = false;
-        assert_eq!(p.quote_exact_in(WETH, USDT, amount), Some(U256::from(4_752_031_084u64)));
+        assert_eq!(
+            p.quote_exact_in(WETH, USDT, amount),
+            Some(U256::from(4_752_031_084u64))
+        );
     }
 
     #[test]
     fn lane_fill_offset_reproduces_same_block_26698264_sequence() {
-        let s0 = U256::from_str(
-            "0x6b2cb2e7020000031e0c60f8af030b0b73d84002cd0a35f48000005c40caeb82",
-        ).unwrap();
-        let s1 = U256::from_str(
-            "0x000004920d6aea9004370d25718003e30d1e93c003a40cd47ab003690c971ad0",
-        ).unwrap();
+        let s0 =
+            U256::from_str("0x6b2cb2e7020000031e0c60f8af030b0b73d84002cd0a35f48000005c40caeb82")
+                .unwrap();
+        let s1 =
+            U256::from_str("0x000004920d6aea9004370d25718003e30d1e93c003a40cd47ab003690c971ad0")
+                .unwrap();
         let lane = decode_tempest_lane(s0, s1).unwrap();
         let mut p = TempestPropPool::new(TEMPEST_VENUE_ADDRESS, WETH, USDT);
         p.mid_scaled = lane.mid_scaled;
@@ -916,15 +1047,199 @@ mod tests {
     }
 
     #[test]
+    fn swapped_sync_replays_same_block_lane_fill_bid_sequence() {
+        let s0 =
+            U256::from_str("0x6b2cb2e7020000031e0c60f8af030b0b73d84002cd0a35f48000005c40caeb82")
+                .unwrap();
+        let s1 =
+            U256::from_str("0x000004920d6aea9004370d25718003e30d1e93c003a40cd47ab003690c971ad0")
+                .unwrap();
+        let lane = decode_tempest_lane(s0, s1).unwrap();
+        let mut p = TempestPropPool::new(TEMPEST_VENUE_ADDRESS, WETH, USDT);
+        p.mid_scaled = lane.mid_scaled;
+        p.num_bands = lane.num_bands;
+        p.bands = lane.bands;
+        p.lane_update_ts = lane.update_timestamp;
+        p.lane_slot = Some(15_938_956);
+        p.lane_block = Some(26_698_264);
+        p.vault_balance0 = U256::from(10u8).pow(U256::from(30u8));
+        p.vault_balance1 = U256::from(10u8).pow(U256::from(30u8));
+        p.taker_is_allowed = true;
+
+        let amounts = [
+            3_075_794_350_017_633_917u128,
+            781_950_042_348_434_519,
+            228_851_234_393_941_556,
+            113_152_349_961_767_333,
+        ];
+        let actual = [4_756_787_872u128, 1_209_297_483, 353_921_870, 174_991_808];
+        for (amount, expected) in amounts.iter().zip(actual) {
+            let got = p.quote_exact_in(WETH, USDT, U256::from(*amount)).unwrap();
+            assert_eq!(got, U256::from(expected), "quote state before swap");
+            let mut log = swapped_log(WETH, USDT, *amount, expected);
+            log.block_number = Some(26_698_264);
+            p.sync(&log).unwrap();
+        }
+        assert_eq!(p.lane_fill_block, Some(26_698_264));
+        assert_eq!(encode_tempest_fill_word(p.lane_fill0), Some(0x0c401547));
+        assert_eq!(p.lane_fill0, U256::from(4_199_751_000_000_000_000u128));
+    }
+
+    #[test]
+    fn swapped_sync_replays_ask_lane_fill_from_pre_fee_output() {
+        let mut p = fixture();
+        let amount = U256::from(10_000_000_000_000_000u128);
+        let out = p.quote_exact_in(WETH, USDC, amount).unwrap();
+        let pre = p
+            .quote_exact_in_for_taker(WETH, USDC, amount, true)
+            .unwrap();
+        assert!(out < pre);
+        let log = swapped_log(WETH, USDC, amount.to::<u128>(), out.to::<u128>());
+        p.sync(&log).unwrap();
+        assert_eq!(p.lane_fill_block, Some(26_698_504));
+        assert_eq!(
+            encode_tempest_fill_word(p.lane_fill1),
+            encode_tempest_fill_word(pre)
+        );
+        assert_eq!(
+            p.lane_fill1,
+            decode_tempest_fill_word(encode_tempest_fill_word(pre).unwrap())
+        );
+    }
+
+    #[test]
+    fn old_block_swapped_does_not_touch_next_block_lane_fill() {
+        let mut p = fixture();
+        let before0 = p.lane_fill0;
+        let before1 = p.lane_fill1;
+        let mut log = swapped_log(USDC, WETH, 1_000_000, 646_000_000_000_000);
+        log.block_number = Some(26_698_503);
+        p.sync(&log).unwrap();
+        assert_eq!(p.lane_fill0, before0);
+        assert_eq!(p.lane_fill1, before1);
+        assert_eq!(p.lane_fill_block, None);
+    }
+
+    #[test]
+    fn chain_refresh_preserves_live_titan_lane_and_updates_chain_fields() {
+        let mut p = fixture();
+        p.pair_sequence = U256::from(9u8);
+        p.lane_fill_block = p.lane_block;
+        p.lane_fill0 = U256::from(123u128);
+        p.lane_fill1 = U256::from(456u128);
+        let kept = (
+            p.mid_scaled,
+            p.num_bands,
+            p.bands,
+            p.lane_update_ts,
+            p.lane_slot,
+            p.lane_block,
+            p.pair_sequence,
+            p.lane_fill0,
+            p.lane_fill1,
+            p.lane_fill_block,
+        );
+
+        let mut refreshed = p.clone();
+        // Simulate chain-only values from a refresh: these are bootstrap lane
+        // values and must NOT overwrite a live Titan lane.
+        refreshed.mid_scaled = U256::from(1u8);
+        refreshed.num_bands = 1;
+        refreshed.bands = [TempestBand::default(); TEMPEST_NUM_BANDS];
+        refreshed.lane_update_ts = 1;
+        refreshed.lane_slot = None;
+        refreshed.lane_block = None;
+        refreshed.vault = Address::with_last_byte(0x77);
+        refreshed.decimals0 = 6;
+        refreshed.decimals1 = 18;
+        refreshed.paused = true;
+        refreshed.open_taker_access = true;
+        refreshed.vault_balance0 = U256::from(7u128);
+        refreshed.vault_balance1 = U256::from(9u128);
+
+        p.apply_chain_refresh(&refreshed);
+
+        assert_eq!(
+            (
+                p.mid_scaled,
+                p.num_bands,
+                p.bands,
+                p.lane_update_ts,
+                p.lane_slot,
+                p.lane_block,
+                p.pair_sequence,
+                p.lane_fill0,
+                p.lane_fill1,
+                p.lane_fill_block,
+            ),
+            kept
+        );
+        assert_eq!(p.vault, refreshed.vault);
+        assert_eq!(p.vault_balance0, U256::from(7u128));
+        assert_eq!(p.vault_balance1, U256::from(9u128));
+        assert!(p.paused);
+        assert!(p.open_taker_access);
+    }
+
+    #[test]
+    fn chain_refresh_without_live_lane_uses_chain_bootstrap_only() {
+        let mut p = fixture();
+        p.lane_slot = None;
+        p.lane_block = None;
+        p.mid_scaled = U256::from(1u8);
+        p.pair_sequence = U256::from(5u8);
+
+        let refreshed = fixture();
+        p.apply_chain_refresh(&refreshed);
+
+        assert_eq!(p.lane_slot, None);
+        assert_eq!(p.lane_block, None);
+        assert_eq!(p.mid_scaled, refreshed.mid_scaled);
+        assert_eq!(p.bands, refreshed.bands);
+        assert_eq!(p.pair_sequence, U256::from(5u8));
+        assert_eq!(p.lane_fill0, U256::ZERO);
+        assert_eq!(p.lane_fill1, U256::ZERO);
+        assert_eq!(p.lane_fill_block, None);
+    }
+
+    #[test]
+    fn chain_refresh_with_changed_lane_identity_invalidates_live_lane() {
+        let mut p = fixture();
+        p.pair_sequence = U256::from(5u8);
+        let mut refreshed = fixture();
+        refreshed.oracle = Address::with_last_byte(0x99);
+        refreshed.mid_scaled = U256::from(123u8);
+
+        p.apply_chain_refresh(&refreshed);
+
+        assert_eq!(p.oracle, refreshed.oracle);
+        assert_eq!(p.lane_slot, None);
+        assert_eq!(p.lane_block, None);
+        assert_eq!(p.lane_fill0, U256::ZERO);
+        assert_eq!(p.lane_fill_block, None);
+        assert_eq!(p.pair_sequence, U256::ZERO);
+        assert_eq!(p.mid_scaled, refreshed.mid_scaled);
+    }
+
+    #[test]
     fn tempest_fill_float_encoding_examples() {
         assert_eq!(encode_tempest_fill_word(U256::ZERO), Some(0));
-        assert_eq!(encode_tempest_fill_word(U256::from(3_095_066u64)), Some(0x002f3a1a));
+        assert_eq!(
+            encode_tempest_fill_word(U256::from(3_095_066u64)),
+            Some(0x002f3a1a)
+        );
         assert_eq!(
             encode_tempest_fill_word(U256::from(3_075_794_350_017_633_917u128)),
             Some(0x0c2eeed3)
         );
-        assert_eq!(decode_tempest_fill_word(0x0c2eeed3), U256::from(3_075_795_000_000_000_000u128));
-        assert_eq!(decode_tempest_fill_word(0x04e78f4c), U256::from(151_755_000_000u128));
+        assert_eq!(
+            decode_tempest_fill_word(0x0c2eeed3),
+            U256::from(3_075_795_000_000_000_000u128)
+        );
+        assert_eq!(
+            decode_tempest_fill_word(0x04e78f4c),
+            U256::from(151_755_000_000u128)
+        );
     }
 
     #[test]
@@ -968,7 +1283,12 @@ mod tests {
         B256::from(b)
     }
 
-    fn swapped_log(token_in: Address, token_out: Address, amount_in: u128, amount_out: u128) -> Log {
+    fn swapped_log(
+        token_in: Address,
+        token_out: Address,
+        amount_in: u128,
+        amount_out: u128,
+    ) -> Log {
         let topics = vec![
             TEMPEST_SWAPPED_EVENT,
             address_topic(Address::ZERO),
@@ -994,7 +1314,8 @@ mod tests {
         let mut p = fixture();
         let b0 = p.vault_balance0;
         let b1 = p.vault_balance1;
-        p.sync(&swapped_log(USDC, WETH, 1_000_000, 646_000_000_000_000)).unwrap();
+        p.sync(&swapped_log(USDC, WETH, 1_000_000, 646_000_000_000_000))
+            .unwrap();
         assert_eq!(p.vault_balance0, b0 + U256::from(1_000_000u64));
         assert_eq!(p.vault_balance1, b1 - U256::from(646_000_000_000_000u64));
         let pause = Log {
@@ -1038,5 +1359,4 @@ mod tests {
         e.sync(&mk(true)).unwrap();
         assert!(e.open_taker_access);
     }
-
 }

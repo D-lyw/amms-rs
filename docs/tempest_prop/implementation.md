@@ -84,10 +84,17 @@ window: T - 3 <= lane_update_ts <= T + 12
 - `venue.paused()`、`openTakerAccess()`（默认），token decimals
 - vault `balanceOf` 对 token0/token1
 
-初始化得到的 lane 仅是链上旧状态：`lane_slot/quote_slot` 标 None（不可报价），
+初始化得到的 lane 仅是链上旧状态：冷启动的 `lane_slot/lane_block` 标 None（不可报价），
 等第一份 Titan snapshot 才变 fresh（与 Fermi/Stelaxis 一致）。
-`init_batch` 应支持一次把多 pool 的 laneFor / getState / 账户读取合并；
-不要每个池 N 次串行 eth_call。
+`init_one`/`init_batch` 同时承担 maintenance 刷新：若已有 live lane
+（`lane_slot + lane_block` 都在）且 oracle / lane_index 未变，只刷新 vault/oracle/
+lane_index/decimals/paused/openTakerAccess/余额，**不清 lane，不覆盖** mid/bands/
+lane_update_ts/lane_slot/lane_block/pair_sequence/lane_fill*；若无 live lane 或
+lane identity 变化才回到链上 bootstrap 并清 lane。maintenance coverage 与
+pending Resync 走专用 `execute_tempest_snapshot_reconcile`：锁外
+`init_one` → 写锁内对 current existing `apply_chain_refresh`，并再次检查
+`last_synced_block > target`（并发事件不会被旧快照覆盖）。`init_batch` 应支持一次
+把多 pool 的 laneFor / getState / 账户读取合并；不要每个池 N 次串行 eth_call。
 
 ## 5. Titan snapshot 应用（核心）
 
@@ -112,9 +119,12 @@ window: T - 3 <= lane_update_ts <= T + 12
 ## 6. 事件 / 缓存层
 
 - `OpenTakerAccessSet(bool)`：更新 open_taker_access。
-- `Swapped`：更新 vault 余额账本（tokenIn 增加、tokenOut 减少）。laneFill 同块
-  偏移由 `simulate_swap_mut` 推进（真实四笔回归测试已通过）；链上同块剩余报价的
-  精确 event 重放尚未接入。
+- `Swapped`：更新 vault 余额账本（tokenIn 增加、tokenOut 减少），并按事件顺序重放
+  同块 laneFill：bid（token0→token1）累加 `amountIn`；ask（token1→token0）先以
+  `amountIn` 在当前 lane/fill 状态上求 pre-fee token0 out，再累加（`amountOut` 对
+  非 allowed caller 已打过 999 折，不能直接反推）。只对 token 对完全匹配的池、且
+  `log.block == lane_block` 的当前 lane 生效；旧块/重复事件不得污染下一块 fill。
+  `simulate_swap_mut` 仍维护本地模拟的 fill 状态。
 - venue 不在 StateSpace key（key 是虚拟地址），需要
   `resolve_tempest_targets(venue, topics)`：
     - `Swapped` topic：`topics[2]` tokenIn、`topics[3]` tokenOut 匹配唯一 pair
@@ -169,8 +179,9 @@ window: T - 3 <= lane_update_ts <= T + 12
   - `titan_pool_addresses` 收 Tempest 虚拟地址
   - `apply_snapshot_to_state` 分支调用 `apply_titan_snapshot` 并累计 outcome
 - `sync_events` 至少包含 `Swapped`（以及 pause/upgrade 若确实有日志）
-- 快照/周期 fallback：低频 `getState`+balance 校准（实现时再定 interval；
-  不要拿 Fermi 的 30s 次数套用）
+- maintenance fallback：复用通用 `with_maintenance_interval`（消费方默认 360s），
+  不新增 Tempest 专用 timer；coverage / pending Resync 对 Tempest 走
+  `execute_tempest_snapshot_reconcile` 的字段级 merge，live lane 不会被清空。
 
 ## 10. 测试计划
 
@@ -189,8 +200,9 @@ window: T - 3 <= lane_update_ts <= T + 12
 ## 11. 暂不实现 / 风险
 
 - `laneFill` 同块偏移已实现（24-bit mantissa×10^exp；bid 消耗 amountIn，ask
-  消耗 pre-fee token0 out；从旧 decoded 值累加，ceil 重新编码）。block26698264
-  四笔真实成交已作为回归测试逐位通过。
+  消耗 pre-fee token0 out；从旧 decoded 值累加，ceil 重新编码），并已接到真实
+  `Swapped` 事件的顺序 replay。block26698264 四笔真实成交及 block26698472
+  non-allowed ask 均作为回归测试。
 - ask 跨 band 的 1–2 wei rounding 需要 trace 最终确认。
 - lane payload 是黑盒逆向（bytecode 未验证）：proxy upgrade 后可能变。
 - `stateOverride` 读 lane 时的 pair_sequences 与 snapshot 非全量，需要按 pair 合并。
