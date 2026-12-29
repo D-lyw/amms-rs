@@ -37,6 +37,7 @@ use crate::amms::{
 };
 
 mod batch;
+pub use batch::{fetch_reconcile_snapshot, FermiReconcileSnapshot};
 pub mod factory;
 pub mod titan;
 pub mod types;
@@ -810,9 +811,7 @@ impl FermiPropPool {
     /// Titan lane/sequence, event-owned `active`/last-trade, decimals and
     /// deployment addresses are deliberately never written here.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
-        if snapshot_block < self.metadata_snapshot_block {
-            return false;
-        }
+        let metadata_ok = snapshot_block >= self.metadata_snapshot_block;
         // Deployment identity is fixed for a constructed pool; reconcile must
         // not apply params/balances fetched from a different oracle or vault.
         if self.router_address != refreshed.router_address
@@ -823,6 +822,12 @@ impl FermiPropPool {
             || self.decimals_a != refreshed.decimals_a
             || self.decimals_b != refreshed.decimals_b
         {
+            tracing::warn!(
+                target: "amms::fermi_prop::reconcile",
+                pool = %self.virtual_address,
+                snapshot_block,
+                "fermi reconcile: static identity changed; skipping merge"
+            );
             return false;
         }
         let mut changed = false;
@@ -836,9 +841,11 @@ impl FermiPropPool {
             };
         }
 
-        assign_if_changed!(pair_params);
-        assign_if_changed!(max_output);
-        assign_if_changed!(max_output_b);
+        if metadata_ok {
+            assign_if_changed!(pair_params);
+            assign_if_changed!(max_output);
+            assign_if_changed!(max_output_b);
+        }
 
         // Vault is the cumulative exception: snapshot(S) is absolute truth and
         // Transfer deltas with block > S are preserved by the ledger.

@@ -715,9 +715,7 @@ impl KipseliPropPool {
     /// lane, event-owned A/B/badPenalty/used, decimals and deployment addresses
     /// are never written here.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
-        if snapshot_block < self.metadata_snapshot_block {
-            return false;
-        }
+        let metadata_ok = snapshot_block >= self.metadata_snapshot_block;
         // Static deployment identity is not refreshed by reconcile; a changed
         // wrapper/engine/adjuster/vault must go through maintenance/restart.
         if self.venue != refreshed.venue
@@ -732,10 +730,16 @@ impl KipseliPropPool {
             || self.decimals0 != refreshed.decimals0
             || self.decimals1 != refreshed.decimals1
         {
+            tracing::warn!(
+                target: "amms::kipseli_prop::reconcile",
+                pool = %self.virtual_address,
+                snapshot_block,
+                "kipseli reconcile: static identity changed; skipping merge"
+            );
             return false;
         }
         let mut changed = false;
-        let chunk_changed = self.chunk_index != refreshed.chunk_index;
+        let chunk_changed = metadata_ok && self.chunk_index != refreshed.chunk_index;
 
         macro_rules! assign_if_changed {
             ($field:ident) => {
@@ -746,14 +750,16 @@ impl KipseliPropPool {
             };
         }
 
-        assign_if_changed!(chunk_index);
-        assign_if_changed!(tier_buy_amounts);
-        assign_if_changed!(tier_buy_params);
-        assign_if_changed!(tier_sell_amounts);
-        assign_if_changed!(tier_sell_params);
-        assign_if_changed!(target_balance);
-        assign_if_changed!(cap_balance);
-        assign_if_changed!(min_slippage_in_bps);
+        if metadata_ok {
+            assign_if_changed!(chunk_index);
+            assign_if_changed!(tier_buy_amounts);
+            assign_if_changed!(tier_buy_params);
+            assign_if_changed!(tier_sell_amounts);
+            assign_if_changed!(tier_sell_params);
+            assign_if_changed!(target_balance);
+            assign_if_changed!(cap_balance);
+            assign_if_changed!(min_slippage_in_bps);
+        }
 
         if chunk_changed {
             if self.lane_slot.is_some()

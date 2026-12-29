@@ -209,8 +209,9 @@ query chunk 白名单时，日志永远收不到；没有任何 resolver 时，�
   tier；A/B/badPenalty/used 是事件主源，lane 是 Titan 主源；chunk 变化会清旧 lane/used，
   等下一份 Titan。`vault_snapshot_block` 继续防止同块 Transfer 重复入账。
 - **Goliath**（v1.30.0）：Titan slot0 为报价主源；`Swapped` vault ledger（checkpoint+redo）；
-  maintenance/周期 reconcile 用 `fetch_snapshot_at` → 锁内 `apply_snapshot` 字段级 merge，
-  周期 reconcile 只更新 vault 余额与无事件的 vault/engine/cap/guard/pair_listed；
+  maintenance/init 用 `fetch_snapshot_at` → 锁内 `apply_snapshot`；周期 reconcile 用
+  `fetch_reconcile_snapshot_at` → `apply_reconcile_snapshot`（不读 slot0、不写 Titan 字段），
+  只更新 vault 余额与无事件的 vault/engine/cap/guard/pair_listed；
   `chain_snapshot_block` 防旧元数据回卷，`quote_block`/expiry 守卫保留 live Titan quote。
   默认 reconcile 300s。
 - **TaurusFi**（v1.33.0）：Titan v2 venue lane 为报价主源；venue `Swapped` 维护同块
@@ -283,7 +284,7 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
 |---|---|---|---|
 | **Titan 流主源** | lane/quote、`pair_sequence`、Tempest lane、BopAmm book、Goliath slot0 | **否** | 下一份 Titan 或 sequence/freshness gate 负责；周期快照不能替代 next-block 报价 |
 | **事件主源** | `active`、`paused`、`open_taker_access`、last-trade、`CurveSet`/`BadPenaltySet`、同块 used/consumed/laneFill、MakerFill | **否（增量事件）** | 事件是实时权威；漏事件由 maintenance 整池重建兜底，不为此把事件字段变成双源。vault 的增量事件只写 ledger，vault 的周期校准见下面的特殊行 |
-| **静态身份 / 部署配置** | token 地址、decimals、venue、oracle、registry、quote_engine、quote_wrapper、adjuster、propAMM 等地址 | **否** | 不进入 merge、不周期写入；初始化时读取一次，基本不随运行变化；变更走重新初始化 / maintenance。共享批量读取适配器即使顺带读到这些值也会丢弃。Goliath 的 vault/priceEngine 可被 owner 热替换，属于下面“无事件可变字段”的例外 |
+| **静态身份 / 部署配置** | token 地址、decimals、venue、oracle、registry、quote_engine、quote_wrapper、adjuster、propAMM 等地址 | **否** | 不进入 merge、不周期写入；初始化时读取一次，基本不随运行变化；变更走重新初始化 / maintenance。reconcile 使用专用窄读取，只做 fail-closed/配置校验时才读取这些值，不作为更新目标；init/maintenance 的完整批量读取仍会读取它们。Goliath 的 vault/priceEngine 可被 owner 热替换，属于下面“无事件可变字段”的例外 |
 | **无事件链上可变参数 / 生命周期** | Fermi `pair_params`/`maxOutput`；Stelaxis outflow cap；Kipseli target/cap/minSlippage/tier/chunk；TaurusFi weights/params/priceScale；Jolt maxBalance/pair_listed；BopAmm asset config；Goliath 可热替换的 vault/engine/cap/guard/pair_listed | **是** | 没有 Titan/事件来源，又会影响报价有效性或风控；只能周期链上读 |
 | **累积 vault 余额** | Fermi/Tempest/Kipseli/TaurusFi/Jolt/Goliath 的 vault balances | **是（特殊）** | 事件只给增量；事件漏、事件未覆盖的 WETH 存取 / 非 swap transfer 只能由绝对 `balanceOf` 快照校准。必须用 ledger/anchor rebase，不能整字段覆盖 |
 
@@ -292,14 +293,10 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
 - **Titan 主源**：不使用链上旧 lane 周期回滚 live Titan lane；只在没有 live lane 的初始/bootstrap 场景使用链上值。
 - **事件主源**：字段由 `sync_events`/`sync` 实时写入。**不因为“怕漏事件”把它再塞进 reconcile**；
   maintenance 全量重建是异常兜底。若未来确实要把某个事件字段纳入 periodic repair，必须单独列出并给它自己的字段级事件水位，不能复用 `last_synced_block`。
-- **静态身份**：初始化和 maintenance 之外不周期写入、不参与 merge；共享 batch 适配器即使读取到也直接丢弃；不为这些地址/decimals 建水位。
+- **静态身份**：初始化和 maintenance 之外不周期写入、不参与 merge；reconcile 使用专用窄读取，只在 fail-closed/配置校验时读取身份字段，不写回；不为这些地址/decimals 建水位。
 - **像 UniswapV3 一样**：UniswapV3 的 `slot0/liquidity/ticks` 由事件更新，`token/decimals/fee/tickSpacing` 只初始化；本框架同样不为“Titan/事件/静态身份”做周期刷新。
-- **读取适配器边界**：Fermi/Kipseli/TaurusFi/Jolt/BopAmm 仍复用共享
-  `init_batch` 作为读取适配器（只操作克隆，未列入字段不写回）。这些读取本身如果
-  失败（RPC、静态配置校验、TaurusFi 链上 lane 无法解码、Kipseli 未支持的曲线
-  配置等），该池本轮会记 `failed` 并进入退避重试；不会改变 live 状态。Stelaxis/
-  Tempest/Goliath 已有专用窄读取。若后续要求 RPC 也严格只读子集，需要为这五个
-  协议拆窄读取函数。
+- **专用窄读取**：8 个协议的 reconcile 都有独立窄读取，只取 §6.2 所列字段；
+  不再复用完整 `init_batch`。完整的 `init_batch` 只用于初始化/maintenance。
 - **vault 的“特殊”含义**：vault 余额本身受事件增量维护，但绝对余额需要周期快照校准。校准规则是
   `balance(current) = snapshot(S) + Σ events(block > S)`；事件增量进 ledger，快照做 rebase，
   不能用 `last_synced_block` 做 gate，也不能拿旧快照覆盖较新事件。
@@ -312,7 +309,7 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
 |---|---|---|---|
 | **Fermi** | `vault_balances`；`pair_params`；`max_output`/`max_output_b` | vault：`balanceOf(vault)` 快照 S + ERC20 `Transfer` ledger/anchor rebase；参数：按块 S 读 Oracle 参数。写回用 `metadata_snapshot_block` 排序 | Titan：`lane`、`pair_sequence`。事件：`active`（PairActiveSet）、`last_trade_word`/`last_trade_rev_word`（Swapped）、vault 的 Transfer 增量。静态：`decimals_a/b`、token/oracle/router/vault 地址、`lane_index`、virtual address |
 | **Stelaxis** | `outflow_cap_token0`、`outflow_cap_token1` | 按块 S 读 venue `outflow(token).cap`；`metadata_snapshot_block` 排序 | Titan：anchor/block_tag/update_timestamp/两方向 levels、`quote_slot`、`pair_sequence`。事件：`paused`（Paused/Unpaused）、`same_block_*_used`（Swapped）。静态：venue/oracle/registry/token/lane_index |
-| **Goliath** | `vault_balance_base`/`vault_balance_quote`；`vault_address`、`price_engine_address`、`cap`、`price_min`/`price_max`、`pair_listed` | `fetch_snapshot_at(S)`：余额用 `balance_ledger` rebase；元数据用 `chain_snapshot_block` 排序。**Goliath 的 vault/priceEngine 不是不可变**：owner 可 `addPair` 替换 vault、`setPriceEngine` 热替换，且没有事件，所以必须周期对齐；cap/guard 随 engine 配置变化 | Titan：`price`/`fee`/`expiry`、`quote_slot`/`quote_block`/`pair_sequence`（仅无 live quote 的初始 bootstrap 用链上 slot0）。事件：`Swapped` vault ledger 增量。静态：router/token/base/quote/decimals |
+| **Goliath** | `vault_balance_base`/`vault_balance_quote`；`vault_address`、`price_engine_address`、`cap`、`price_min`/`price_max`、`pair_listed` | `fetch_reconcile_snapshot_at(S)` → `apply_reconcile_snapshot`：只读 vault/priceEngine/balances，不读 engine slot0；余额用 `balance_ledger` rebase，元数据用 `chain_snapshot_block` 排序。**Goliath 的 vault/priceEngine 不是不可变**：owner 可 `addPair` 替换 vault、`setPriceEngine` 热替换，且没有事件，所以必须周期对齐；cap/guard 随 engine 配置变化 | Titan：`price`/`fee`/`expiry`、`quote_slot`/`quote_block`/`pair_sequence`（仅无 live quote 的初始 bootstrap 用链上 slot0）。事件：`Swapped` vault ledger 增量。静态：router/token/base/quote/decimals |
 | **Tempest** | `vault_balance0`、`vault_balance1` | `balanceOf(vault)` 快照 S + `Swapped` ledger/anchor rebase；`Swapped` 不覆盖非 swap transfer / WETH 原生存取 / 漏事件，绝对快照是唯一校准 | Titan：`mid_scaled`、`num_bands`、`bands`、`lane_update_ts`、`lane_slot`/`lane_block`、`pair_sequence`。事件：`paused`、`open_taker_access`、`lane_fill0/1`、`Upgraded`、vault 的 Swapped 增量。静态：venue/vault/oracle/lane_index/decimals/tokens |
 | **Kipseli** | `vault_balance0`、`vault_balance1`；`chunk_index`（listedTokens 映射）；`target_balance`、`cap_balance`、`min_slippage_in_bps`、`tier_buy_amounts`/`tier_buy_params`/`tier_sell_amounts`/`tier_sell_params` | vault：`balanceOf(vault)` 快照 S + ERC20 `Transfer` ledger/anchor rebase；其余按块 S 读 quoteEngine/adjuster；`chunk_index` 变化时清旧 lane/used 等下一份 Titan | Titan：`price_q25`、`spread`、`lane_update_ts`/`lane_slot`/`lane_block`、`pair_sequence`。事件：`slippage_a/b`、`curve_supported`（CurveSet）、`bad_penalty_in_1m`（BadPenaltySet）、`used_block`/`block_used*`（quoteWrapper swap）、vault 的 Transfer 增量。静态：venue/prop_amm/quote_wrapper/quote_engine/adjuster/vault/oracle/decimals/tokens/curve_resolution |
 | **TaurusFi** | `vault_balance_base`/`vault_balance_quote`；`sell_weights`/`buy_weights`（及权重和）、`params`、`price_scale`、`default_step` | vault：`balanceOf(vault)` 快照 S + ERC20 `Transfer` ledger/anchor rebase；配置参数按块 S 读 `getPool`/`getLiquidity`/`getParams` | Titan：lane word（headerTs/numSlots/…）、`quote_slot`/`quote_block`/`pair_sequence`。事件：`consumed`/`consumed_block`（Swapped）、vault 的 Transfer 增量。静态：venue/oracle/registry/vault 地址、decimals、token/base/quote、virtual address |
@@ -323,11 +320,14 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
 
 1. **`last_synced_block` 只属于事件管线**：它是本地日志处理/幂等/reorg 水位。
    reconcile 不得写入它，也不得用它做 merge gate。把它写到链头会让事件管线跳过尚未处理的日志。
+   Tempest 的 maintenance refresh 也不再自行写它；maintenance 调用方按
+   `min(target_block, processed_head)` 推进，不会越过尚未处理的日志。
 2. **`metadata_snapshot_block`**（Goliath 用已有的 `chain_snapshot_block`）：有周期
    无事件 metadata 的协议各一个（Fermi/Stelaxis/Kipseli/TaurusFi/Jolt/BopAmm；
    Goliath 用 `chain_snapshot_block`），只做“较旧周期快照不得覆盖较新快照/维护结果”
-   的排序保护，不是字段新鲜度水位。旧于该水位的快照整次跳过。Tempest 的周期字段
-   只有 vault，不需要 `metadata_snapshot_block`。
+   的排序保护，不是字段新鲜度水位。旧于该水位的快照只跳过 metadata 字段；
+   vault ledger 仍按自己的 `anchor_block` 独立 rebase，两者不再耦合。Tempest
+   的周期字段只有 vault，不需要 `metadata_snapshot_block`。
 3. **vault 专用水位**：`vault_snapshot_block` 或 ledger 的 `anchor_block`。规则：
    - snapshot(S) 是绝对余额；事件增量为 `Σ(block > S)`；
    - 事件处理器对 `block <= anchor` 的迟到增量必须拒绝，避免双计；
@@ -347,9 +347,17 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
    按协议已有语义清旧 lane/book/used，等下一份 Titan；不能保留无法解释的旧 book。
 9. **静态身份变化 fail-closed**：刷新结果中的 router/venue/oracle/registry/vault/
    quote_engine/wrapper/quote_wrapper/adjuster/pricing/asset_id/tokens/decimals 若与
-   当前池不一致，merge 直接拒绝本次更新，不把新身份对应的参数或 vault 余额套到旧池；
+   当前池不一致，merge 记录 warning 并拒绝本次更新，不把新身份对应的参数或 vault 余额套到旧池；
    这类变更只走 maintenance 整池重建/重启。Goliath 的 vault/priceEngine 是协议允许
    owner 热替换且在 §6.2 列入 reconcile 的例外。
+10. **窄读取的静态身份边界**：reconcile 的窄读取使用当前池已构造的 router/oracle/
+    registry/vault/adjuster/pricing 等静态身份，不会主动重新发现链上身份替换；
+    这类变化仍由 maintenance 整池重建/重启处理。§6.3.9 的 identity guard 继续防御
+    调用方传入不同身份的 refreshed 对象。
+11. **in-scope 配置无法解析时 fail-closed**：Kipseli base 不在 listedTokens/
+    chunk index 超出布局、Goliath 未知 priceEngine、BopAmm asset config token 与
+    base 不一致等，属于“无法安全计算 §6.2 字段”，本轮记 `failed` 并退避重试，
+    不是被排除字段的读取耦合。
 
 ### 6.4 调度与失败语义
 
@@ -357,11 +365,12 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
   默认 **300s**，可用 `PropAmmReconcileConfig::with_interval` 覆盖。
 - 续期基于 wall-clock due，不使用 `last_synced_block`；不是 generic maintenance 的
   “每 tick 80 池、按 last_synced_block 排序”语义。
-- 快照块按 6.3 第 5 条钉住；每个 variant 到期时刷新该 variant 的全部池。
-- 部分失败隔离：批量 `init_batch` 整体失败时逐池回退；单池失败只记录该池，不阻断同 variant 其它池；
+- 快照块按 6.3 第 5 条钉住；首次到期时刷新该 variant 的全部池。
+- 每个协议使用专用窄读取逐池拉取；单池失败只记录该池，不阻断同 variant 其它池；
   成功池仍按 §6.2/§6.3 merge 并触发 hooks。
 - 有失败池时该 variant 首败 15s 后重试，连续失败每次翻倍，上限为该 variant interval；
-  全部恢复后清空退避；`get_block_number` 失败走同一退避。
+  **后续重试只处理上次失败的池地址，不重跑成功池**；全部恢复后清空退避；
+  `get_block_number` 失败走同一退避。
 - 默认 300s 的依据：Titan/事件主源字段由实时通道负责；周期只做 vault 绝对校准与无事件参数的
   稀疏读取，不是 next-block 报价 SLA。链上抽样显示这些字段变化稀疏（如 Kipseli listedTokens 约
   200k 块窗口不变、minSlippage 抽样 -3；Jolt 管理事件在 50k 块内 0 条），300s 是保守的有界陈旧窗口。
@@ -384,10 +393,13 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
 1. 先按 §6.1 给每个动态字段分类：Titan / 事件 / 静态身份 / 周期参数 / 累积 vault；
 2. **只把“无事件、无 Titan 来源且会变化”的字段放进 reconcile**；vault 单列为累积校准；
 3. 把 variant 加入 `ETHEREUM_PROPAMM_VARIANTS` 和默认周期；
-4. 实现字段级 merge（或复用 `apply_snapshot`/`apply_chain_refresh`），只写 §6.2 允许字段，
-   不整池替换，不复制 Titan lane，不写 `last_synced_block`；
+4. reconcile 实现专用字段级 merge（如 `apply_reconcile_snapshot`）；维护/初始化可以复用
+   `apply_snapshot`/`apply_chain_refresh`。reconcile 只写 §6.2 允许字段，不整池替换，
+   不复制 Titan lane，不写 `last_synced_block`；
 5. vault 使用 ledger/anchor rebase；事件处理器拒绝 `block <= anchor` 的迟到增量；
 6. 用协议级 `metadata_snapshot_block`（Goliath 复用 `chain_snapshot_block`）防旧快照乱序；
 7. 测试至少覆盖：Titan/事件/静态字段不被快照改变；vault 快照不丢快照后事件；旧快照不乱序；
    单池失败不阻断同 variant；变更才触发 hooks；
 8. 更新 §1、§1.1、§4 的摘要以及本节清单。
+9. 新 variant 必须同时加入 `titan_consumer::pool_requires_titan_stream`，否则
+   `has_titan_pamm` 检测不到它，默认不会启动 reconcile/Titan 任务。

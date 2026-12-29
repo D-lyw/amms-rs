@@ -220,6 +220,19 @@ pub struct GoliathSnapshot {
     pub bal_quote: U256,
 }
 
+/// Periodic-reconcile snapshot: chain metadata + vault balances only.
+///
+/// It deliberately excludes the priceEngine slot0 (Titan price/fee/expiry);
+/// reconcile must not poll or overwrite the next-block quote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoliathReconcileSnapshot {
+    pub block: u64,
+    pub vault_address: Address,
+    pub price_engine_address: Address,
+    pub bal_base: U256,
+    pub bal_quote: U256,
+}
+
 // ============================================================================
 // 合约 ABI
 // ============================================================================

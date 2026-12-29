@@ -138,6 +138,7 @@ pub async fn run_propamm_reconcile_task<N, P>(
         .map(|variant| (variant, Instant::now()))
         .collect();
     let mut retry_delay: HashMap<Variant, Duration> = HashMap::new();
+    let mut retry_failed: HashMap<Variant, HashSet<Address>> = HashMap::new();
 
     loop {
         let now = Instant::now();
@@ -171,7 +172,15 @@ pub async fn run_propamm_reconcile_task<N, P>(
             };
             let block = reconcile_snapshot_block(chain_head, processed_head);
 
-            let mut report = reconcile_variant(variant, block, &state, &provider).await;
+            let retry_filter = retry_failed.get(&variant).cloned();
+            let mut report = reconcile_variant(
+                variant,
+                block,
+                &state,
+                &provider,
+                retry_filter.as_ref(),
+            )
+            .await;
             report.affected.sort();
             report.affected.dedup();
             report.failed.sort();
@@ -188,6 +197,7 @@ pub async fn run_propamm_reconcile_task<N, P>(
             }
             if report.failed.is_empty() {
                 retry_delay.remove(&variant);
+                retry_failed.remove(&variant);
                 next_due.insert(variant, Instant::now() + interval);
             } else {
                 let (delay, next) = next_retry_delay(retry_delay.get(&variant).copied(), interval);
@@ -197,8 +207,9 @@ pub async fn run_propamm_reconcile_task<N, P>(
                     block,
                     failed = report.failed.len(),
                     retry_in_s = delay.as_secs(),
-                    "PropAMM partial reconcile failed; retrying failed family with backoff"
+                    "PropAMM partial reconcile failed; retrying failed pools with backoff"
                 );
+                retry_failed.insert(variant, report.failed.iter().copied().collect());
                 next_due.insert(variant, Instant::now() + delay);
                 retry_delay.insert(variant, next);
             }
@@ -223,137 +234,362 @@ async fn reconcile_variant<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
+    only: Option<&HashSet<Address>>,
 ) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
 {
     match variant {
-        Variant::FermiPropPool => {
-            reconcile_via_batch::<N, P>(variant, block, state, provider).await
+        Variant::FermiPropPool => reconcile_fermi::<N, P>(block, state, provider, only).await,
+        Variant::StelaxisPropPool => reconcile_stelaxis::<N, P>(block, state, provider, only).await,
+        Variant::GoliathPropPool => reconcile_goliath::<N, P>(block, state, provider, only).await,
+        Variant::TempestPropPool => {
+            reconcile_tempest_vault::<N, P>(block, state, provider, only).await
         }
-        Variant::StelaxisPropPool => reconcile_stelaxis::<N, P>(block, state, provider).await,
-        Variant::GoliathPropPool => reconcile_goliath::<N, P>(block, state, provider).await,
-        Variant::TempestPropPool => reconcile_tempest_vault::<N, P>(block, state, provider).await,
-        Variant::KipseliPropPool
-        | Variant::TaurusFiPropPool
-        | Variant::JoltPropPool
-        | Variant::BopAmmPropPool => {
-            reconcile_via_batch::<N, P>(variant, block, state, provider).await
-        }
+        Variant::KipseliPropPool => reconcile_kipseli::<N, P>(block, state, provider, only).await,
+        Variant::TaurusFiPropPool => reconcile_taurusfi::<N, P>(block, state, provider, only).await,
+        Variant::JoltPropPool => reconcile_jolt::<N, P>(block, state, provider, only).await,
+        Variant::BopAmmPropPool => reconcile_bopamm::<N, P>(block, state, provider, only).await,
         _ => ReconcileReport::default(),
     }
 }
 
-async fn collect_variant_clones(state: &Arc<RwLock<StateSpace>>, variant: Variant) -> Vec<AMM> {
+async fn collect_variant_clones(
+    state: &Arc<RwLock<StateSpace>>,
+    variant: Variant,
+    only: Option<&HashSet<Address>>,
+) -> Vec<AMM> {
     let guard = state.read().await;
     guard
         .state
-        .values()
-        .filter_map(|amm| (amm.variant() == variant).then(|| amm.as_ref().clone()))
+        .iter()
+        .filter_map(|(address, amm)| {
+            (amm.variant() == variant
+                && only.is_none_or(|addresses| addresses.contains(address)))
+            .then(|| amm.as_ref().clone())
+        })
         .collect()
 }
 
-async fn reconcile_via_batch<N, P>(
-    variant: Variant,
+async fn reconcile_fermi<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
+    only: Option<&HashSet<Address>>,
 ) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
 {
-    let pools = collect_variant_clones(state, variant).await;
-    if pools.is_empty() {
-        return ReconcileReport::default();
-    }
-    let input_addresses: Vec<Address> = pools.iter().map(|pool| pool.address()).collect();
-    let mut refreshed = Vec::new();
+    let block_id = BlockId::from(block);
+    let mut upcoming = Vec::new();
     let mut failed = Vec::new();
-    // Shared init_batch is reused as a fetch adapter for the protocols without
-    // a dedicated narrow reader. It runs on clones; merge_* below is the only
-    // write path and ignores every field outside the reconcile scope.
-    match variant
-        .init_batch::<N, P>(pools.clone(), BlockId::from(block), provider.clone())
+    for amm in collect_variant_clones(state, Variant::FermiPropPool, only).await {
+        let address = amm.address();
+        let AMM::FermiPropPool(live) = amm else {
+            continue;
+        };
+        match crate::amms::fermi_prop::fetch_reconcile_snapshot::<N, P>(
+            &live, block_id, provider,
+        )
         .await
-    {
-        Ok(pools) => refreshed = pools,
-        Err(batch_error) => {
-            warn!(
-                target: "state_space::propamm_reconcile",
-                ?variant,
-                error = %batch_error,
-                "PropAMM batch refresh failed; retrying pools independently"
-            );
-            for pool in pools {
-                let address = pool.address();
-                match variant
-                    .init_batch::<N, P>(vec![pool], BlockId::from(block), provider.clone())
-                    .await
-                {
-                    Ok(mut one) if !one.is_empty() => refreshed.append(&mut one),
-                    Ok(_) => failed.push(address),
-                    Err(e) => {
-                        warn!(
-                            target: "state_space::propamm_reconcile",
-                            ?variant,
-                            pool = %address,
-                            error = %e,
-                            "PropAMM per-pool refresh failed"
-                        );
-                        failed.push(address);
-                    }
-                }
+        {
+            Ok(snap) => {
+                let mut fresh = live.clone();
+                fresh.pair_params = snap.pair_params;
+                fresh.max_output = snap.max_output;
+                fresh.max_output_b = snap.max_output_b;
+                fresh
+                    .vault_balances
+                    .insert(fresh.token_a, snap.vault_balance_a);
+                fresh
+                    .vault_balances
+                    .insert(fresh.token_b, snap.vault_balance_b);
+                upcoming.push((address, fresh));
+            }
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %address,
+                    error = %e,
+                    "Fermi reconcile: narrow snapshot fetch failed"
+                );
+                failed.push(address);
             }
         }
     }
-    let returned: HashSet<Address> = refreshed.iter().map(|amm| amm.address()).collect();
-    failed.extend(
-        input_addresses
-            .into_iter()
-            .filter(|address| !returned.contains(address)),
-    );
-
     let mut guard = state.write().await;
     let mut affected = Vec::new();
-    for fresh in refreshed {
-        let address = fresh.address();
-        let Some(existing) = guard.get_mut_cow(&address) else {
+    for (address, fresh) in upcoming {
+        let Some(amm) = guard.get_mut_cow(&address) else {
             continue;
         };
-        if merge_batch_refreshed(existing, &fresh, block) {
+        let AMM::FermiPropPool(pool) = amm else {
+            continue;
+        };
+        if pool.merge_reconcile_snapshot(&fresh, block) {
             affected.push(address);
         }
     }
     ReconcileReport { affected, failed }
 }
 
-fn merge_batch_refreshed(existing: &mut AMM, refreshed: &AMM, block: u64) -> bool {
-    match (existing, refreshed) {
-        (AMM::FermiPropPool(pool), AMM::FermiPropPool(fresh)) => {
-            pool.merge_reconcile_snapshot(fresh, block)
+async fn reconcile_kipseli<N, P>(
+    block: u64,
+    state: &Arc<RwLock<StateSpace>>,
+    provider: &P,
+    only: Option<&HashSet<Address>>,
+) -> ReconcileReport
+where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    let block_id = BlockId::from(block);
+    let mut upcoming = Vec::new();
+    let mut failed = Vec::new();
+    for amm in collect_variant_clones(state, Variant::KipseliPropPool, only).await {
+        let address = amm.address();
+        let AMM::KipseliPropPool(live) = amm else {
+            continue;
+        };
+        match crate::amms::kipseli_prop::batch::fetch_reconcile_snapshot::<N, P>(
+            &live, block_id, provider,
+        )
+        .await
+        {
+            Ok(snap) => {
+                let mut fresh = live.clone();
+                fresh.chunk_index = snap.chunk_index;
+                fresh.tier_buy_amounts = snap.tier_buy_amounts;
+                fresh.tier_buy_params = snap.tier_buy_params;
+                fresh.tier_sell_amounts = snap.tier_sell_amounts;
+                fresh.tier_sell_params = snap.tier_sell_params;
+                fresh.target_balance = snap.target_balance;
+                fresh.cap_balance = snap.cap_balance;
+                fresh.min_slippage_in_bps = snap.min_slippage_in_bps;
+                fresh.vault_balance0 = snap.vault_balance0;
+                fresh.vault_balance1 = snap.vault_balance1;
+                upcoming.push((address, fresh));
+            }
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %address,
+                    error = %e,
+                    "Kipseli reconcile: narrow snapshot fetch failed"
+                );
+                failed.push(address);
+            }
         }
-        (AMM::KipseliPropPool(pool), AMM::KipseliPropPool(fresh)) => {
-            pool.merge_reconcile_snapshot(fresh, block)
-        }
-        (AMM::TaurusFiPropPool(pool), AMM::TaurusFiPropPool(fresh)) => {
-            pool.merge_reconcile_snapshot(fresh, block)
-        }
-        (AMM::JoltPropPool(pool), AMM::JoltPropPool(fresh)) => {
-            pool.merge_reconcile_snapshot(fresh, block)
-        }
-        (AMM::BopAmmPropPool(pool), AMM::BopAmmPropPool(fresh)) => {
-            pool.merge_reconcile_snapshot(fresh, block)
-        }
-        _ => false,
     }
+    let mut guard = state.write().await;
+    let mut affected = Vec::new();
+    for (address, fresh) in upcoming {
+        let Some(amm) = guard.get_mut_cow(&address) else {
+            continue;
+        };
+        let AMM::KipseliPropPool(pool) = amm else {
+            continue;
+        };
+        if pool.merge_reconcile_snapshot(&fresh, block) {
+            affected.push(address);
+        }
+    }
+    ReconcileReport { affected, failed }
+}
+
+async fn reconcile_taurusfi<N, P>(
+    block: u64,
+    state: &Arc<RwLock<StateSpace>>,
+    provider: &P,
+    only: Option<&HashSet<Address>>,
+) -> ReconcileReport
+where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    let block_id = BlockId::from(block);
+    let mut upcoming = Vec::new();
+    let mut failed = Vec::new();
+    for amm in collect_variant_clones(state, Variant::TaurusFiPropPool, only).await {
+        let address = amm.address();
+        let AMM::TaurusFiPropPool(live) = amm else {
+            continue;
+        };
+        match crate::amms::taurusfi_prop::batch::fetch_reconcile_snapshot::<N, P>(
+            &live, block_id, provider,
+        )
+        .await
+        {
+            Ok(snap) => {
+                let mut fresh = live.clone();
+                fresh.token_base = snap.token_base;
+                fresh.token_quote = snap.token_quote;
+                fresh.price_scale = snap.price_scale;
+                fresh.sell_weights = snap.sell_weights;
+                fresh.buy_weights = snap.buy_weights;
+                fresh.sell_weight_sum = snap.sell_weight_sum;
+                fresh.buy_weight_sum = snap.buy_weight_sum;
+                fresh.params = snap.params;
+                fresh.default_step = snap.default_step;
+                fresh.vault_balance_base = snap.vault_balance_base;
+                fresh.vault_balance_quote = snap.vault_balance_quote;
+                upcoming.push((address, fresh));
+            }
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %address,
+                    error = %e,
+                    "TaurusFi reconcile: narrow snapshot fetch failed"
+                );
+                failed.push(address);
+            }
+        }
+    }
+    let mut guard = state.write().await;
+    let mut affected = Vec::new();
+    for (address, fresh) in upcoming {
+        let Some(amm) = guard.get_mut_cow(&address) else {
+            continue;
+        };
+        let AMM::TaurusFiPropPool(pool) = amm else {
+            continue;
+        };
+        if pool.merge_reconcile_snapshot(&fresh, block) {
+            affected.push(address);
+        }
+    }
+    ReconcileReport { affected, failed }
+}
+
+async fn reconcile_jolt<N, P>(
+    block: u64,
+    state: &Arc<RwLock<StateSpace>>,
+    provider: &P,
+    only: Option<&HashSet<Address>>,
+) -> ReconcileReport
+where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    let block_id = BlockId::from(block);
+    let mut upcoming = Vec::new();
+    let mut failed = Vec::new();
+    for amm in collect_variant_clones(state, Variant::JoltPropPool, only).await {
+        let address = amm.address();
+        let AMM::JoltPropPool(live) = amm else {
+            continue;
+        };
+        match crate::amms::jolt_prop::batch::fetch_snapshot_at::<N, P>(
+            &live, block_id, provider,
+        )
+        .await
+        {
+            Ok(Some(snap)) => {
+                let mut fresh = live.clone();
+                fresh.pair_listed = true;
+                fresh.max_balance0 = snap.max_balance0;
+                fresh.max_balance1 = snap.max_balance1;
+                fresh.balance_ledger = crate::amms::jolt_prop::JoltVaultLedger::new();
+                fresh.balance_ledger.anchor(block, snap.bal0, snap.bal1);
+                upcoming.push((address, fresh));
+            }
+            Ok(None) => {
+                let mut fresh = live.clone();
+                fresh.pair_listed = false;
+                upcoming.push((address, fresh));
+            }
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %address,
+                    error = %e,
+                    "Jolt reconcile: narrow snapshot fetch failed"
+                );
+                failed.push(address);
+            }
+        }
+    }
+    let mut guard = state.write().await;
+    let mut affected = Vec::new();
+    for (address, fresh) in upcoming {
+        let Some(amm) = guard.get_mut_cow(&address) else {
+            continue;
+        };
+        let AMM::JoltPropPool(pool) = amm else {
+            continue;
+        };
+        if pool.merge_reconcile_snapshot(&fresh, block) {
+            affected.push(address);
+        }
+    }
+    ReconcileReport { affected, failed }
+}
+
+async fn reconcile_bopamm<N, P>(
+    block: u64,
+    state: &Arc<RwLock<StateSpace>>,
+    provider: &P,
+    only: Option<&HashSet<Address>>,
+) -> ReconcileReport
+where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    let block_id = BlockId::from(block);
+    let mut upcoming = Vec::new();
+    let mut failed = Vec::new();
+    for amm in collect_variant_clones(state, Variant::BopAmmPropPool, only).await {
+        let address = amm.address();
+        let AMM::BopAmmPropPool(live) = amm else {
+            continue;
+        };
+        match crate::amms::bopamm_prop::batch::fetch_reconcile_snapshot::<N, P>(
+            &live, block_id, provider,
+        )
+        .await
+        {
+            Ok(snap) => {
+                let mut fresh = live.clone();
+                fresh.tick_size = snap.tick_size;
+                fresh.lot_size = snap.lot_size;
+                fresh.asset_min_base = snap.asset_min_base;
+                upcoming.push((address, fresh));
+            }
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %address,
+                    error = %e,
+                    "BopAmm reconcile: narrow snapshot fetch failed"
+                );
+                failed.push(address);
+            }
+        }
+    }
+    let mut guard = state.write().await;
+    let mut affected = Vec::new();
+    for (address, fresh) in upcoming {
+        let Some(amm) = guard.get_mut_cow(&address) else {
+            continue;
+        };
+        let AMM::BopAmmPropPool(pool) = amm else {
+            continue;
+        };
+        if pool.merge_reconcile_snapshot(&fresh, block) {
+            affected.push(address);
+        }
+    }
+    ReconcileReport { affected, failed }
 }
 
 async fn reconcile_stelaxis<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
+    only: Option<&HashSet<Address>>,
 ) -> ReconcileReport
 where
     N: Network,
@@ -365,7 +601,11 @@ where
             .state
             .iter()
             .filter_map(|(addr, amm)| match amm.as_ref() {
-                AMM::StelaxisPropPool(pool) => Some((*addr, pool.venue, pool.token0, pool.token1)),
+                AMM::StelaxisPropPool(pool)
+                    if only.is_none_or(|addresses| addresses.contains(addr)) =>
+                {
+                    Some((*addr, pool.venue, pool.token0, pool.token1))
+                }
                 _ => None,
             })
             .collect()
@@ -424,6 +664,7 @@ async fn reconcile_tempest_vault<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
+    only: Option<&HashSet<Address>>,
 ) -> ReconcileReport
 where
     N: Network,
@@ -435,7 +676,11 @@ where
             .state
             .iter()
             .filter_map(|(addr, amm)| match amm.as_ref() {
-                AMM::TempestPropPool(pool) => Some((*addr, pool.vault, pool.token0, pool.token1)),
+                AMM::TempestPropPool(pool)
+                    if only.is_none_or(|addresses| addresses.contains(addr)) =>
+                {
+                    Some((*addr, pool.vault, pool.token0, pool.token1))
+                }
                 _ => None,
             })
             .collect()
@@ -504,6 +749,7 @@ async fn reconcile_goliath<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
+    only: Option<&HashSet<Address>>,
 ) -> ReconcileReport
 where
     N: Network,
@@ -515,7 +761,11 @@ where
             .state
             .iter()
             .filter_map(|(addr, amm)| match amm.as_ref() {
-                AMM::GoliathPropPool(pool) => Some((*addr, pool.clone())),
+                AMM::GoliathPropPool(pool)
+                    if only.is_none_or(|addresses| addresses.contains(addr)) =>
+                {
+                    Some((*addr, pool.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -524,7 +774,7 @@ where
     let mut affected = Vec::new();
     let mut failed = Vec::new();
     for (addr, probe) in pools {
-        let snapshot = match crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
+        let snapshot = match crate::amms::goliath_prop::batch::fetch_reconcile_snapshot_at::<N, P>(
             &probe, block_id, provider,
         )
         .await
@@ -548,19 +798,16 @@ where
         let AMM::GoliathPropPool(pool) = amm else {
             continue;
         };
-        let before = goliath_hook_stamp(pool);
         let result = if let Some(snapshot) = snapshot {
-            pool.apply_snapshot(&snapshot)
+            pool.apply_reconcile_snapshot(&snapshot)
         } else {
+            let before = goliath_hook_stamp(pool);
             pool.apply_unlisted_snapshot(block);
-            Ok(())
+            Ok(goliath_hook_stamp(pool) != before)
         };
         match result {
-            Ok(()) => {
-                if goliath_hook_stamp(pool) != before {
-                    affected.push(addr);
-                }
-            }
+            Ok(true) => affected.push(addr),
+            Ok(false) => {}
             Err(e) => {
                 warn!(
                     target: "state_space::propamm_reconcile",
@@ -583,12 +830,6 @@ struct GoliathHookStamp {
     cap: Option<U256>,
     price_min: U256,
     price_max: U256,
-    price: u128,
-    fee: u64,
-    expiry: u64,
-    quote_slot: Option<u64>,
-    quote_block: Option<u64>,
-    pair_sequence: U256,
     bal_base: i128,
     bal_quote: i128,
 }
@@ -602,12 +843,6 @@ fn goliath_hook_stamp(pool: &crate::amms::goliath_prop::GoliathPropPool) -> Goli
         cap: pool.cap,
         price_min: pool.price_min,
         price_max: pool.price_max,
-        price: pool.price,
-        fee: pool.fee,
-        expiry: pool.expiry,
-        quote_slot: pool.quote_slot,
-        quote_block: pool.quote_block,
-        pair_sequence: pool.pair_sequence,
         bal_base,
         bal_quote,
     }
@@ -679,6 +914,35 @@ mod tests {
             next_retry_delay(Some(Duration::from_secs(300)), interval),
             (Duration::from_secs(300), Duration::from_secs(300))
         );
+    }
+
+    #[tokio::test]
+    async fn retry_filter_reconciles_only_failed_pools() {
+        let failed = address!("00000000000000000000000000000000000000f1");
+        let healthy = address!("00000000000000000000000000000000000000f2");
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let mut failed_pool = StelaxisPropPool::new(Address::ZERO, token_a, token_b);
+        failed_pool.virtual_address = failed;
+        let mut healthy_pool = StelaxisPropPool::new(Address::ZERO, token_a, token_b);
+        healthy_pool.virtual_address = healthy;
+
+        let mut state = StateSpace::default();
+        state
+            .state
+            .insert(failed, Arc::new(AMM::StelaxisPropPool(failed_pool)));
+        state
+            .state
+            .insert(healthy, Arc::new(AMM::StelaxisPropPool(healthy_pool)));
+        let state = Arc::new(RwLock::new(state));
+
+        let only = HashSet::from([failed]);
+        let selected = collect_variant_clones(&state, Variant::StelaxisPropPool, Some(&only)).await;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].address(), failed);
+
+        let all = collect_variant_clones(&state, Variant::StelaxisPropPool, None).await;
+        assert_eq!(all.len(), 2);
     }
 
     #[test]
@@ -820,9 +1084,34 @@ mod tests {
             .balance_ledger
             .rebase(100, U256::from(1_000u64), U256::from(2_000u64));
         assert_eq!(fresh.bal0(), U256::from(1_010u64));
-        assert!(live.merge_reconcile_snapshot(&fresh, 100));
+        assert!(!live.merge_reconcile_snapshot(&fresh, 100));
         assert_eq!(live.bal0(), U256::from(1_010u64));
         assert_eq!(live.bal1(), U256::from(2_000u64));
+    }
+
+    #[test]
+    fn jolt_reconcile_same_value_snapshot_is_not_affected() {
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let mut live = JoltPropPool::new(
+            address!("00000000000000000000000000000000000000f1"),
+            token_a,
+            token_b,
+        );
+        live.balance_ledger
+            .anchor(100, U256::from(1_000u64), U256::from(2_000u64));
+        live.max_balance0 = U256::from(7u64);
+        live.pair_listed = true;
+        let mut fresh = live.clone();
+        fresh
+            .balance_ledger
+            .anchor(100, U256::from(1_000u64), U256::from(2_000u64));
+
+        assert!(!live.merge_reconcile_snapshot(&fresh, 100));
+        assert_eq!(live.bal0(), U256::from(1_000u64));
+        assert_eq!(live.bal1(), U256::from(2_000u64));
+        assert_eq!(live.max_balance0, U256::from(7u64));
+        assert!(live.pair_listed);
     }
 
     #[test]
@@ -886,6 +1175,32 @@ mod tests {
         assert_eq!(live.venue, Address::with_last_byte(0x11));
         assert_eq!(live.metadata_snapshot_block, 100);
         assert_eq!(live.last_synced_block, 101);
+    }
+
+    #[test]
+    fn reconcile_decouples_vault_from_metadata_watermark() {
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let mut live = KipseliPropPool::new(KIPSELI_VENUE_ADDRESS, token_a, token_b);
+        live.metadata_snapshot_block = 200;
+        live.vault_snapshot_block = 100;
+        live.vault_ledger
+            .anchor(100, U256::from(1_000u64), U256::from(2_000u64));
+        live.vault_balance0 = U256::from(1_000u64);
+        live.vault_balance1 = U256::from(2_000u64);
+        live.cap_balance = U256::from(5u64);
+
+        let mut fresh = live.clone();
+        fresh.cap_balance = U256::from(999u64);
+        fresh.vault_balance0 = U256::from(1_500u64);
+        fresh.vault_balance1 = U256::from(2_000u64);
+        fresh.vault_snapshot_block = 150;
+
+        assert!(live.merge_reconcile_snapshot(&fresh, 150));
+        assert_eq!(live.cap_balance, U256::from(5u64));
+        assert_eq!(live.metadata_snapshot_block, 200);
+        assert_eq!(live.vault_balance0, U256::from(1_500u64));
+        assert_eq!(live.vault_snapshot_block, 150);
     }
 
     #[test]

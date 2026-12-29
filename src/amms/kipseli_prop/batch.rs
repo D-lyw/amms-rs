@@ -52,6 +52,108 @@ where
         .map_err(|e| AMMError::Msg(format!("kipseli: raw eth_call failed: {e}")))
 }
 
+/// Fields fetched by the periodic reconcile path (no wrapper/lane/A-B reads).
+pub struct KipseliReconcileSnapshot {
+    pub chunk_index: u8,
+    pub tier_buy_amounts: [U256; super::types::KIPSELI_TIER_COUNT],
+    pub tier_buy_params: [U256; super::types::KIPSELI_TIER_COUNT],
+    pub tier_sell_amounts: [U256; super::types::KIPSELI_TIER_COUNT],
+    pub tier_sell_params: [U256; super::types::KIPSELI_TIER_COUNT],
+    pub target_balance: U256,
+    pub cap_balance: U256,
+    pub min_slippage_in_bps: i64,
+    pub vault_balance0: U256,
+    pub vault_balance1: U256,
+}
+
+/// Read only the fields owned by periodic reconcile: listed-token index, tier
+/// config, adjuster caps/target/min-slippage and the two vault balances.
+pub async fn fetch_reconcile_snapshot<N, P>(
+    pool: &KipseliPropPool,
+    block: BlockId,
+    provider: &P,
+) -> Result<KipseliReconcileSnapshot, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let base = pool.base_token();
+    if base == KIPSELI_USDC || base == Address::ZERO {
+        return Err(AMMError::Msg("kipseli: pool must be base/USDC".to_string()));
+    }
+    let engine = IKipseliQuoteEngine::new(pool.quote_engine, provider.clone());
+    let listed = engine
+        .getListedTokens()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: getListedTokens failed: {e}")))?;
+    let chunk_index = listed.iter().position(|t| *t == base).ok_or_else(|| {
+        AMMError::Msg(format!("kipseli: base token {base} not in getListedTokens"))
+    })?;
+    if chunk_index >= super::types::KIPSELI_CHUNK_COUNT {
+        return Err(AMMError::Msg(format!(
+            "kipseli: listed token index {chunk_index} exceeds the supported {} slot1 chunks",
+            super::types::KIPSELI_CHUNK_COUNT
+        )));
+    }
+    let raw = raw_call::<N, P>(provider, pool.quote_engine, kipseli_tier_call(base), block).await?;
+    if raw.len() < 21 * 32 {
+        return Err(AMMError::Msg(format!(
+            "kipseli: tier config returned {} bytes (need >= 672)",
+            raw.len()
+        )));
+    }
+    let words: Vec<U256> = raw.chunks_exact(32).map(U256::from_be_slice).collect();
+    let tier = decode_kipseli_tier_config(&words)
+        .ok_or_else(|| AMMError::Msg("kipseli: malformed tier config".to_string()))?;
+    let adjuster = IKipseliAdjuster::new(pool.adjuster, provider.clone());
+    let cap_balance = adjuster
+        .caps(base)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: caps failed: {e}")))?;
+    let target_balance = adjuster
+        .tokenTargetBalance(base)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: tokenTargetBalance failed: {e}")))?;
+    let min_slippage = adjuster
+        .minSlippageInBps()
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: minSlippageInBps failed: {e}")))?;
+    let min_slippage_in_bps = i64::try_from(min_slippage)
+        .map_err(|e| AMMError::Msg(format!("kipseli: minSlippageInBps out of range: {e}")))?;
+    let vault_balance0 = IKipseliToken::new(pool.token0, provider.clone())
+        .balanceOf(pool.vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: vault balance0 failed: {e}")))?;
+    let vault_balance1 = IKipseliToken::new(pool.token1, provider.clone())
+        .balanceOf(pool.vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("kipseli: vault balance1 failed: {e}")))?;
+    Ok(KipseliReconcileSnapshot {
+        chunk_index: chunk_index as u8,
+        tier_buy_amounts: tier.buy_amounts,
+        tier_buy_params: tier.buy_params,
+        tier_sell_amounts: tier.sell_amounts,
+        tier_sell_params: tier.sell_params,
+        target_balance,
+        cap_balance,
+        min_slippage_in_bps,
+        vault_balance0,
+        vault_balance1,
+    })
+}
+
 pub async fn init_one<N, P>(
     pool: &mut KipseliPropPool,
     block: BlockId,

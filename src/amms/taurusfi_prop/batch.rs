@@ -11,7 +11,12 @@
 //! 说明：初始化拿到的 lane 通常是当前块（不是 next-block），因此设置
 //! `quote_slot=None / quote_block=None`，必须等下一份 Titan 快照才能报价。
 
-use alloy::{eips::BlockId, network::Network, primitives::U256, providers::Provider};
+use alloy::{
+    eips::BlockId,
+    network::Network,
+    primitives::{Address, U256},
+    providers::Provider,
+};
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -30,6 +35,99 @@ fn read_weights(words: &[U256; 16], offset: usize) -> [u64; TAURUSFI_LEVELS] {
 
 fn sum_weights(w: &[u64; TAURUSFI_LEVELS]) -> u64 {
     w.iter().fold(0u64, |a, b| a.saturating_add(*b))
+}
+
+/// Fields fetched by the periodic reconcile path (no venue/lane/decimals reads).
+pub struct TaurusFiReconcileSnapshot {
+    pub token_base: Address,
+    pub token_quote: Address,
+    pub price_scale: U256,
+    pub sell_weights: [u64; TAURUSFI_LEVELS],
+    pub buy_weights: [u64; TAURUSFI_LEVELS],
+    pub sell_weight_sum: u64,
+    pub buy_weight_sum: u64,
+    pub params: [U256; 19],
+    pub default_step: u32,
+    pub vault_balance_base: U256,
+    pub vault_balance_quote: U256,
+}
+
+/// Read only reconcile-owned configuration and vault balances. Token
+/// orientation is returned so the merge can fail closed on an identity change.
+pub async fn fetch_reconcile_snapshot<N, P>(
+    pool: &TaurusFiPropPool,
+    block: BlockId,
+    provider: &P,
+) -> Result<TaurusFiReconcileSnapshot, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let oracle = ITaurusFiPricingEngine::new(pool.oracle, provider.clone());
+    let p = oracle
+        .getPool(pool.token_base, pool.token_quote)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("taurusfi: getPool failed: {e}")))?;
+    let liquidity: [U256; 16] = oracle
+        .getLiquidity(pool.token_base, pool.token_quote)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("taurusfi: getLiquidity failed: {e}")))?;
+    let sell_weights = read_weights(&liquidity, 0);
+    let buy_weights = read_weights(&liquidity, 8);
+    let sum_sell = sum_weights(&sell_weights);
+    let sum_buy = sum_weights(&buy_weights);
+    let params = oracle
+        .getParams(pool.token_base, pool.token_quote)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("taurusfi: getParams failed: {e}")))?;
+    let cached_sell = u64::try_from(params[6]).unwrap_or(u64::MAX);
+    let cached_buy = u64::try_from(params[7]).unwrap_or(u64::MAX);
+    let default_step = {
+        let max = U256::from(u32::MAX);
+        let v = if params[0] > max { max } else { params[0] };
+        v.to::<u32>()
+    };
+    let token_base = ITaurusFiToken::new(pool.token_base, provider.clone());
+    let token_quote = ITaurusFiToken::new(pool.token_quote, provider.clone());
+    let vault_balance_base = token_base
+        .balanceOf(pool.vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("taurusfi: vault base balance failed: {e}")))?;
+    let vault_balance_quote = token_quote
+        .balanceOf(pool.vault)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("taurusfi: vault quote balance failed: {e}")))?;
+    Ok(TaurusFiReconcileSnapshot {
+        token_base: p.base,
+        token_quote: p.quote,
+        price_scale: p.priceScale,
+        sell_weights,
+        buy_weights,
+        sell_weight_sum: if cached_sell == 0 {
+            sum_sell
+        } else {
+            cached_sell
+        },
+        buy_weight_sum: if cached_buy == 0 {
+            sum_buy
+        } else {
+            cached_buy
+        },
+        params,
+        default_step,
+        vault_balance_base,
+        vault_balance_quote,
+    })
 }
 
 /// 初始化单个 TaurusFi pool。`block` 应为显式块（不要用 latest）。

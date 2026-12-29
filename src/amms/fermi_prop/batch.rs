@@ -26,7 +26,8 @@ use super::{
     types::{
         FermiBatchCurveSegment, FermiBatchPairParams, FermiBatchSnapshot, GetFermiPropStateBatchRequest,
         fermi_last_trade_slot, fermi_oracle_lane_base_slot, fermi_oracle_max_output_slot,
-        fermi_oracle_meta_slot, fermi_oracle_price_slot, fermi_virtual_address,
+        fermi_oracle_meta_slot, fermi_oracle_price_slot, fermi_virtual_address, IFermiEngine,
+        IFermiERC20,
     },
 };
 
@@ -64,6 +65,99 @@ fn convert_params(params: &FermiBatchPairParams) -> FermiPairParams {
         c1: params.c1.iter().map(convert_segment).collect(),
         c2: params.c2.iter().map(convert_segment).collect(),
     }
+}
+
+fn convert_engine_segment(seg: &IFermiEngine::CurveSegment) -> FermiCurveSegment {
+    FermiCurveSegment {
+        x: seg.y,
+        y: seg.x,
+        a: seg.a,
+        b: seg.b,
+        c: seg.c,
+        d: seg.d,
+    }
+}
+
+fn convert_engine_params(params: &IFermiEngine::PairParams) -> FermiPairParams {
+    FermiPairParams {
+        a: params.a,
+        b: params.b,
+        c: params.c,
+        d: params.d,
+        e: params.e,
+        f: params.f,
+        g: params.g,
+        h: params.h,
+        c1: params.c1.iter().map(convert_engine_segment).collect(),
+        c2: params.c2.iter().map(convert_engine_segment).collect(),
+    }
+}
+
+/// Fields fetched by the periodic reconcile path: Oracle pair params,
+/// maxOutput and the two vault balances. Lane/last-trade/decimals/active are
+/// deliberately not read here.
+pub struct FermiReconcileSnapshot {
+    pub pair_params: FermiPairParams,
+    pub max_output: U256,
+    pub max_output_b: U256,
+    pub vault_balance_a: U256,
+    pub vault_balance_b: U256,
+}
+
+pub async fn fetch_reconcile_snapshot<N, P>(
+    pool: &FermiPropPool,
+    block: BlockId,
+    provider: &P,
+) -> Result<FermiReconcileSnapshot, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let engine = IFermiEngine::new(pool.oracle_address, provider.clone());
+    let params = engine
+        .getPairParams(pool.token_a, pool.token_b)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("fermi: getPairParams failed: {e}")))?;
+    let slots = [
+        fermi_oracle_max_output_slot(pool.token_a),
+        fermi_oracle_max_output_slot(pool.token_b),
+    ];
+    let values = storage_slots_at_chunked::<N, P>(
+        provider,
+        pool.oracle_address,
+        &slots,
+        block,
+    )
+    .await?;
+    if values.len() != 2 {
+        return Err(AMMError::Msg(format!(
+            "fermi: maxOutput returned {} values, expected 2",
+            values.len()
+        )));
+    }
+    let t0 = IFermiERC20::new(pool.token_a, provider.clone());
+    let t1 = IFermiERC20::new(pool.token_b, provider.clone());
+    let vault_balance_a = t0
+        .balanceOf(pool.vault_address)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("fermi: vault balance a failed: {e}")))?;
+    let vault_balance_b = t1
+        .balanceOf(pool.vault_address)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("fermi: vault balance b failed: {e}")))?;
+    Ok(FermiReconcileSnapshot {
+        pair_params: convert_engine_params(&params),
+        max_output: values[0],
+        max_output_b: values[1],
+        vault_balance_a,
+        vault_balance_b,
+    })
 }
 
 async fn raw_states<N, P>(

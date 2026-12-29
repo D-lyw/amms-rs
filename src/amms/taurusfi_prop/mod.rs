@@ -666,9 +666,7 @@ impl TaurusFiPropPool {
     /// decimals, oracle/registry/vault addresses, quote identity and consumed
     /// overlay are never written here.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
-        if snapshot_block < self.metadata_snapshot_block {
-            return false;
-        }
+        let metadata_ok = snapshot_block >= self.metadata_snapshot_block;
         let mut changed = false;
         if self.venue != refreshed.venue
             || self.oracle != refreshed.oracle
@@ -679,6 +677,12 @@ impl TaurusFiPropPool {
             || self.decimals_base != refreshed.decimals_base
             || self.decimals_quote != refreshed.decimals_quote
         {
+            tracing::warn!(
+                target: "amms::taurusfi_prop::reconcile",
+                pool = %self.virtual_address,
+                snapshot_block,
+                "taurusfi reconcile: static identity changed; skipping merge"
+            );
             return false;
         }
 
@@ -691,13 +695,15 @@ impl TaurusFiPropPool {
             };
         }
 
-        assign_if_changed!(price_scale);
-        assign_if_changed!(sell_weights);
-        assign_if_changed!(buy_weights);
-        assign_if_changed!(sell_weight_sum);
-        assign_if_changed!(buy_weight_sum);
-        assign_if_changed!(params);
-        assign_if_changed!(default_step);
+        if metadata_ok {
+            assign_if_changed!(price_scale);
+            assign_if_changed!(sell_weights);
+            assign_if_changed!(buy_weights);
+            assign_if_changed!(sell_weight_sum);
+            assign_if_changed!(buy_weight_sum);
+            assign_if_changed!(params);
+            assign_if_changed!(default_step);
+        }
 
         let (cur0, cur1) = (self.vault_balance_base, self.vault_balance_quote);
         let (snap0, snap1) = (refreshed.vault_balance_base, refreshed.vault_balance_quote);

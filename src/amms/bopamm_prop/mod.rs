@@ -347,6 +347,12 @@ impl BopAmmPropPool {
             || self.decimals0 != refreshed.decimals0
             || self.decimals1 != refreshed.decimals1
         {
+            tracing::warn!(
+                target: "amms::bopamm_prop::reconcile",
+                pool = %self.virtual_address,
+                snapshot_block,
+                "bopamm reconcile: static identity changed; skipping merge"
+            );
             return false;
         }
         let mut changed = false;

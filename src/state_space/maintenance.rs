@@ -1091,6 +1091,14 @@ impl<N, P> StateSpaceManager<N, P> {
             provider,
         )
         .await?;
+        // `last_synced_block` is the event-pipeline watermark. Never move it
+        // past the block whose logs have actually been processed.
+        let processed_head = state.read().await.realtime_head.load(Ordering::Relaxed);
+        let applied_watermark = if processed_head == 0 {
+            target_block
+        } else {
+            target_block.min(processed_head)
+        };
 
         let mut guard = state.write().await;
         let Some(existing) = guard.get_mut_cow(&address) else {
@@ -1105,7 +1113,7 @@ impl<N, P> StateSpaceManager<N, P> {
             ));
         }
         existing.apply_chain_refresh(&refreshed);
-        existing.set_last_synced_block(target_block);
+        existing.set_last_synced_block(applied_watermark);
         Ok(PendingExecutionOutcome::Applied)
     }
 

@@ -17,6 +17,42 @@ use super::types::{
 };
 use super::BopAmmPropPool;
 
+/// Fields fetched by the periodic reconcile path (no paused/decimals/book).
+pub struct BopAmmReconcileSnapshot {
+    pub tick_size: u32,
+    pub lot_size: U256,
+    pub asset_min_base: U256,
+}
+
+pub async fn fetch_reconcile_snapshot<N, P>(
+    pool: &BopAmmPropPool,
+    block: BlockId,
+    provider: &P,
+) -> Result<BopAmmReconcileSnapshot, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let pricing = IBopAmmPricing::new(pool.pricing, provider.clone());
+    let cfg = pricing
+        .getAssetConfig(pool.asset_id)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("bopamm: getAssetConfig failed: {e}")))?;
+    if cfg.tokenAddress != pool.base_token {
+        return Err(AMMError::Msg(format!(
+            "bopamm: assetId {} token {} != base {}",
+            pool.asset_id, cfg.tokenAddress, pool.base_token
+        )));
+    }
+    Ok(BopAmmReconcileSnapshot {
+        tick_size: cfg.tickSize,
+        lot_size: U256::from(cfg.lotSize),
+        asset_min_base: U256::from(cfg.assetMinBase),
+    })
+}
+
 pub async fn init_one<N, P>(
     mut pool: BopAmmPropPool,
     block: BlockId,

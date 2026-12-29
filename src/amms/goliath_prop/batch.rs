@@ -23,8 +23,8 @@ use alloy::{
 use tracing::warn;
 
 use super::types::{
-    decode_goliath_slot0, goliath_engine_config, GoliathSlot0, GoliathSnapshot, IGoliathAmm,
-    IGoliathErc20,
+    decode_goliath_slot0, goliath_engine_config, GoliathReconcileSnapshot, GoliathSlot0,
+    GoliathSnapshot, IGoliathAmm, IGoliathErc20,
 };
 use super::GoliathPropPool;
 
@@ -99,6 +99,70 @@ where
         price: slot0.price,
         fee: slot0.fee,
         expiry: slot0.expiry,
+        bal_base,
+        bal_quote,
+    }))
+}
+
+/// Read only the fields owned by periodic reconcile: current vault/priceEngine
+/// plus vault balances. Does not read engine slot0 (Titan price/fee/expiry).
+pub async fn fetch_reconcile_snapshot_at<N, P>(
+    pool: &GoliathPropPool,
+    block: BlockId,
+    provider: &P,
+) -> Result<Option<GoliathReconcileSnapshot>, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let block_num = block.as_u64().ok_or_else(|| {
+        AMMError::Msg("goliath: reconcile block must be pinned to a number".to_string())
+    })?;
+    let router = IGoliathAmm::new(pool.goliath_address, provider.clone());
+    let vault_address = router
+        .getVault(pool.token0, pool.token1)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("goliath: getVault failed: {e}")))?;
+    if vault_address.is_zero() {
+        return Ok(None);
+    }
+
+    let vault_slot1 = B256::from(U256::from(1u64).to_be_bytes::<32>());
+    let words =
+        storage_slots_at_chunked::<N, P>(provider, vault_address, &[vault_slot1], block).await?;
+    let engine_word = words
+        .first()
+        .copied()
+        .ok_or_else(|| AMMError::Msg("goliath: missing vault slot1".to_string()))?;
+    let engine_bytes = engine_word.to_be_bytes::<32>();
+    let price_engine_address = Address::from_slice(&engine_bytes[12..]);
+    if price_engine_address.is_zero() {
+        return Err(AMMError::Msg(format!(
+            "goliath: vault {vault_address} has no priceEngine"
+        )));
+    }
+
+    let base = IGoliathErc20::new(pool.base_token, provider.clone());
+    let quote = IGoliathErc20::new(pool.quote_token, provider.clone());
+    let bal_base = base
+        .balanceOf(vault_address)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("goliath: base balanceOf failed: {e}")))?;
+    let bal_quote = quote
+        .balanceOf(vault_address)
+        .block(block)
+        .call()
+        .await
+        .map_err(|e| AMMError::Msg(format!("goliath: quote balanceOf failed: {e}")))?;
+
+    Ok(Some(GoliathReconcileSnapshot {
+        block: block_num,
+        vault_address,
+        price_engine_address,
         bal_base,
         bal_quote,
     }))

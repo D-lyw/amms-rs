@@ -200,10 +200,6 @@ impl TempestPropPool {
             refreshed.vault_balance0,
             refreshed.vault_balance1,
         );
-        // A applied chain snapshot is also a block-level local watermark; it
-        // prevents an older full-pool maintenance rebuild from replacing a
-        // newer field-level refresh.
-        self.last_synced_block = self.last_synced_block.max(refreshed.vault_snapshot_block);
         self.refresh_virtual_address();
 
         if identity_changed || !has_live_lane {

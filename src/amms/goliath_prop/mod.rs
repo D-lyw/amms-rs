@@ -51,8 +51,9 @@ pub use ledger::{GoliathLedgerApply, GoliathVaultDelta, GoliathVaultLedger};
 pub use types::{
     decode_goliath_slot0, encode_goliath_slot0, goliath_block_time, goliath_engine_config,
     goliath_slot_deadline, goliath_virtual_address, infer_goliath_base_quote,
-    sorted_goliath_tokens, GoliathEngineConfig, GoliathSlot0, GoliathSnapshot, IGoliathAmm,
-    IGoliathErc20, IGoliathPriceEngine, GOLIATH_AMM_ADDRESS, GOLIATH_BEACON_GENESIS_TS,
+    sorted_goliath_tokens, GoliathEngineConfig, GoliathReconcileSnapshot, GoliathSlot0,
+    GoliathSnapshot, IGoliathAmm, IGoliathErc20, IGoliathPriceEngine, GOLIATH_AMM_ADDRESS,
+    GOLIATH_BEACON_GENESIS_TS,
     GOLIATH_CHAIN_ID, GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT,
     GOLIATH_ENGINE_WETH_USDT, GOLIATH_QUOTE_TOKENS, GOLIATH_SECS_PER_SLOT, GOLIATH_SWAPPED_EVENT,
     GOLIATH_UPDATER_ADDRESS, GOLIATH_USDC, GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH,
@@ -357,6 +358,59 @@ impl GoliathPropPool {
         self.pair_listed = true;
         self.chain_snapshot_block = snap.block;
         Ok(())
+    }
+
+    /// Periodic reconcile merge: only vault/engine/cap/guard/pair_listed and
+    /// vault balances. Titan price/fee/expiry/quote identity are never touched.
+    pub fn apply_reconcile_snapshot(
+        &mut self,
+        snap: &GoliathReconcileSnapshot,
+    ) -> Result<bool, AMMError> {
+        let snap_block = snap.block;
+        if snap_block < self.chain_snapshot_block {
+            let before = self.balance_ledger.current();
+            let _ = self
+                .balance_ledger
+                .rebase(snap_block, snap.bal_base, snap.bal_quote);
+            return Ok(self.balance_ledger.current() != before);
+        }
+        let cfg = self.engine_config_checked(snap.price_engine_address)?;
+        let mut changed = false;
+        let vault_changed = snap.vault_address != self.vault_address;
+        if vault_changed {
+            self.vault_address = snap.vault_address;
+            self.balance_ledger = GoliathVaultLedger::new();
+            changed = true;
+        }
+        if snap.price_engine_address != self.price_engine_address
+            || self.cap != cfg.cap
+            || self.price_min != cfg.price_min
+            || self.price_max != cfg.price_max
+        {
+            self.price_engine_address = snap.price_engine_address;
+            self.cap = cfg.cap;
+            self.price_min = cfg.price_min;
+            self.price_max = cfg.price_max;
+            changed = true;
+        }
+        if !self.pair_listed {
+            self.pair_listed = true;
+            changed = true;
+        }
+        let before = self.balance_ledger.current();
+        if vault_changed {
+            self.balance_ledger
+                .anchor(snap_block, snap.bal_base, snap.bal_quote);
+        } else {
+            let _ = self
+                .balance_ledger
+                .rebase(snap_block, snap.bal_base, snap.bal_quote);
+        }
+        if self.balance_ledger.current() != before {
+            changed = true;
+        }
+        self.chain_snapshot_block = snap_block;
+        Ok(changed)
     }
 
     /// 校验 engine 的 base/quote 与当前池一致；未知 engine 拒绝（表需维护）。
@@ -976,6 +1030,42 @@ mod tests {
                 quote_before.to::<u128>() as i128 - 20
             )
         );
+    }
+
+    #[test]
+    fn reconcile_snapshot_never_touches_titan_quote_fields() {
+        let mut p = next_block_quote_pool();
+        let before = (
+            p.price,
+            p.fee,
+            p.expiry,
+            p.quote_slot,
+            p.quote_block,
+            p.pair_sequence,
+            p.last_synced_block,
+        );
+        let snap = GoliathReconcileSnapshot {
+            block: 26_693_492,
+            vault_address: p.vault_address,
+            price_engine_address: p.price_engine_address,
+            bal_base: U256::from(111u64),
+            bal_quote: U256::from(222u64),
+        };
+        assert!(p.apply_reconcile_snapshot(&snap).unwrap());
+        assert_eq!(
+            (
+                p.price,
+                p.fee,
+                p.expiry,
+                p.quote_slot,
+                p.quote_block,
+                p.pair_sequence,
+                p.last_synced_block,
+            ),
+            before
+        );
+        assert_eq!(p.bal_base(), U256::from(111u64));
+        assert_eq!(p.bal_quote(), U256::from(222u64));
     }
 
     #[test]

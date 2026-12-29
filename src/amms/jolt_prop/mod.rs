@@ -343,9 +343,7 @@ impl JoltPropPool {
     /// was initially unlisted, which Titan snapshots alone cannot do because
     /// they do not own `pair_listed`.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
-        if snapshot_block < self.metadata_snapshot_block {
-            return false;
-        }
+        let metadata_ok = snapshot_block >= self.metadata_snapshot_block;
         // Static identity is not a reconcile responsibility.
         if self.venue_address != refreshed.venue_address
             || self.vault_address != refreshed.vault_address
@@ -354,6 +352,12 @@ impl JoltPropPool {
             || self.decimals0 != refreshed.decimals0
             || self.decimals1 != refreshed.decimals1
         {
+            tracing::warn!(
+                target: "amms::jolt_prop::reconcile",
+                pool = %self.virtual_address,
+                snapshot_block,
+                "jolt reconcile: static identity changed; skipping merge"
+            );
             return false;
         }
         let mut changed = false;
@@ -367,8 +371,10 @@ impl JoltPropPool {
             };
         }
 
-        assign_if_changed!(max_balance0);
-        assign_if_changed!(max_balance1);
+        if metadata_ok {
+            assign_if_changed!(max_balance0);
+            assign_if_changed!(max_balance1);
+        }
 
         // The refreshed pool was produced by init_batch at this exact block and
         // its ledger may already carry redo entries newer than snapshot_block.
@@ -377,11 +383,13 @@ impl JoltPropPool {
         // a second time.
         if refreshed.balance_ledger.anchor_block() == snapshot_block {
             let (snap0, snap1) = refreshed.balance_ledger.anchor_balances();
+            let before = self.balance_ledger.current();
             let apply = self.balance_ledger.rebase(snapshot_block, snap0, snap1);
             if !matches!(
                 apply,
                 JoltLedgerApply::SkippedStale | JoltLedgerApply::SkippedNoBlock
-            ) {
+            ) && self.balance_ledger.current() != before
+            {
                 changed = true;
             }
         }
@@ -389,14 +397,16 @@ impl JoltPropPool {
         // A chain lane present at the pinned block proves the pair is active.
         // If the chain lane is absent, only clear the flag when there is no
         // already-fresh Titan quote to preserve.
-        if refreshed.pair_listed {
-            if !self.pair_listed {
-                self.pair_listed = true;
+        if metadata_ok {
+            if refreshed.pair_listed {
+                if !self.pair_listed {
+                    self.pair_listed = true;
+                    changed = true;
+                }
+            } else if self.pair_listed && !self.quote_is_fresh() {
+                self.pair_listed = false;
                 changed = true;
             }
-        } else if self.pair_listed && !self.quote_is_fresh() {
-            self.pair_listed = false;
-            changed = true;
         }
 
         self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
