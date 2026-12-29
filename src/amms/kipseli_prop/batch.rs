@@ -261,6 +261,8 @@ where
             Ok(()) => {
                 // The balanceOf reads inside init_one are block-end at block_num;
                 // transfers at or before this block must not be replayed.
+                pool.vault_ledger
+                    .anchor(block_num, pool.vault_balance0, pool.vault_balance1);
                 pool.vault_snapshot_block = block_num;
                 pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
                 pool.set_last_synced_block(block_num);

@@ -136,7 +136,9 @@ where
         .await
         .map_err(|e| AMMError::Msg(format!("tempest: vault balance1 failed: {e}")))?;
     if let Some(block_num) = block.as_u64() {
-        pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
+        pool.vault_ledger
+            .anchor(block_num, pool.vault_balance0, pool.vault_balance1);
+        pool.vault_snapshot_block = block_num;
     }
     pool.refresh_virtual_address();
     Ok(())

@@ -31,6 +31,7 @@ use std::sync::{
 use crate::amms::{
     amm::{AutomatedMarketMaker, SyncAction},
     error::AMMError,
+    vault_delta_ledger::{VaultDeltaLedger, VaultLedgerApply},
 };
 
 pub mod batch;
@@ -118,7 +119,10 @@ pub struct TaurusFiPropPool {
     /// Transfer 已包含在快照里，不能再叠加。
     #[serde(default)]
     pub vault_snapshot_block: u64,
-    /// 最近一次链上 metadata 快照（weights/params/priceScale/oracle 等）的块。
+    /// vault 余额的 checkpoint + redo 账本。
+    #[serde(default)]
+    pub vault_ledger: VaultDeltaLedger,
+    /// 最近一次链上 metadata 快照（weights/params/priceScale/defaultStep）的块。
     #[serde(default)]
     pub metadata_snapshot_block: u64,
 
@@ -197,6 +201,7 @@ impl TaurusFiPropPool {
             vault_balance_base: U256::ZERO,
             vault_balance_quote: U256::ZERO,
             vault_snapshot_block: 0,
+            vault_ledger: VaultDeltaLedger::new(),
             metadata_snapshot_block: 0,
             consumed: [U256::ZERO; 2],
             consumed_block: 0,
@@ -656,21 +661,18 @@ impl TaurusFiPropPool {
     /// Merge a pinned chain snapshot into this live pool without touching the
     /// Titan quote identity or per-block consumed overlay.
     ///
-    /// The reconcile owns configuration (weights/params/price scale/decimals),
-    /// oracle/registry/vault address refresh and vault balance repair. If the
-    /// token orientation changed, parameter arrays from the refreshed snapshot
-    /// are not applied to the old virtual pool.
-    pub fn merge_reconcile_snapshot(
-        &mut self,
-        refreshed: &Self,
-        snapshot_block: u64,
-    ) -> bool {
+    /// The reconcile owns only eventless configuration (weights/params/
+    /// price_scale/default_step) and vault balance calibration. Tokens,
+    /// decimals, oracle/registry/vault addresses, quote identity and consumed
+    /// overlay are never written here.
+    pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
         let mut changed = false;
-        let same_tokens = self.token_base == refreshed.token_base
-            && self.token_quote == refreshed.token_quote;
+        if self.token_base != refreshed.token_base || self.token_quote != refreshed.token_quote {
+            return false;
+        }
 
         macro_rules! assign_if_changed {
             ($field:ident) => {
@@ -681,31 +683,58 @@ impl TaurusFiPropPool {
             };
         }
 
-        assign_if_changed!(oracle);
-        assign_if_changed!(registry);
-        assign_if_changed!(vault);
+        assign_if_changed!(price_scale);
+        assign_if_changed!(sell_weights);
+        assign_if_changed!(buy_weights);
+        assign_if_changed!(sell_weight_sum);
+        assign_if_changed!(buy_weight_sum);
+        assign_if_changed!(params);
+        assign_if_changed!(default_step);
 
-        if same_tokens {
-            assign_if_changed!(decimals_base);
-            assign_if_changed!(decimals_quote);
-            assign_if_changed!(price_scale);
-            assign_if_changed!(sell_weights);
-            assign_if_changed!(buy_weights);
-            assign_if_changed!(sell_weight_sum);
-            assign_if_changed!(buy_weight_sum);
-            assign_if_changed!(params);
-            assign_if_changed!(default_step);
+        let (cur0, cur1) = (self.vault_balance_base, self.vault_balance_quote);
+        let (snap0, snap1) = (refreshed.vault_balance_base, refreshed.vault_balance_quote);
+        if !self.vault_ledger.is_anchored() {
+            if self.vault_snapshot_block == 0 {
+                let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+                if !matches!(
+                    apply,
+                    VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+                ) {
+                    let (b0, b1) = self.vault_ledger.current();
+                    if self.vault_balance_base != b0 {
+                        self.vault_balance_base = b0;
+                        changed = true;
+                    }
+                    if self.vault_balance_quote != b1 {
+                        self.vault_balance_quote = b1;
+                        changed = true;
+                    }
+                    self.vault_snapshot_block = self.vault_ledger.anchor_block();
+                }
+            } else {
+                let anchor_block = self.vault_snapshot_block.max(snapshot_block);
+                self.vault_ledger.anchor_current(anchor_block, cur0, cur1);
+                self.vault_snapshot_block = anchor_block;
+            }
+        } else {
+            let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+            if !matches!(
+                apply,
+                VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+            ) {
+                let (bal0, bal1) = self.vault_ledger.current();
+                if self.vault_balance_base != bal0 {
+                    self.vault_balance_base = bal0;
+                    changed = true;
+                }
+                if self.vault_balance_quote != bal1 {
+                    self.vault_balance_quote = bal1;
+                    changed = true;
+                }
+                self.vault_snapshot_block = self.vault_ledger.anchor_block();
+            }
         }
 
-        // Vault balances are event-ledgered. Do not let an older snapshot
-        // overwrite a transfer that arrived while the RPC was in flight.
-        if self.last_synced_block <= snapshot_block {
-            assign_if_changed!(vault_balance_base);
-            assign_if_changed!(vault_balance_quote);
-            self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
-        }
-
-        self.last_synced_block = self.last_synced_block.max(snapshot_block);
         self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
@@ -790,6 +819,16 @@ impl AutomatedMarketMaker for TaurusFiPropPool {
                     } else {
                         self.vault_balance_quote = self.vault_balance_quote.saturating_add(amount);
                     }
+                }
+                if let Some(block) = log.block_number {
+                    self.vault_ledger.record_transfer(
+                        block,
+                        token == self.token_base,
+                        from,
+                        to,
+                        amount,
+                        self.vault,
+                    );
                 }
                 return Ok(SyncAction::None);
             }

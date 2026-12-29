@@ -120,7 +120,7 @@ pub struct StelaxisPropPool {
     pub chain_id: u64,
     pub created_block: u64,
     pub last_synced_block: u64,
-    /// 最近一次链上 metadata 快照（paused/outflow caps）的块；旧快照必须跳过。
+    /// 最近一次链上 metadata 快照（outflow caps）的块；旧快照必须跳过。
     #[serde(default)]
     pub metadata_snapshot_block: u64,
     /// 绑定的 StateSpace 已处理链头 N；读时现取，不缓存。
@@ -561,6 +561,23 @@ impl StelaxisPropPool {
         } else {
             Ok(0.0)
         }
+    }
+
+    /// Periodic reconcile owns only the two venue outflow caps. Titan lane,
+    /// event-owned paused state, same-block used and deployment metadata are
+    /// intentionally not refreshed here.
+    pub fn merge_reconcile_caps(&mut self, caps: [U256; 2], snapshot_block: u64) -> bool {
+        if snapshot_block < self.metadata_snapshot_block {
+            return false;
+        }
+        let mut changed = false;
+        if self.outflow_cap_token0 != caps[0] || self.outflow_cap_token1 != caps[1] {
+            self.outflow_cap_token0 = caps[0];
+            self.outflow_cap_token1 = caps[1];
+            changed = true;
+        }
+        self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
+        changed
     }
 }
 

@@ -169,7 +169,9 @@ where
     pool.consumed = [U256::ZERO; 2];
     pool.consumed_block = 0;
     if let Some(block_num) = block.as_u64() {
-        pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
+        pool.vault_ledger
+            .anchor(block_num, pool.vault_balance_base, pool.vault_balance_quote);
+        pool.vault_snapshot_block = block_num;
         pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
     }
 

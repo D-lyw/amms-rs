@@ -286,7 +286,6 @@ impl GoliathPropPool {
             self.mark_unlisted();
             self.chain_snapshot_block = block;
         }
-        self.last_synced_block = self.last_synced_block.max(block);
     }
 
     /// 合并一次锚定块 `snap.block` 的**链上 bootstrap 快照**。
@@ -308,7 +307,6 @@ impl GoliathPropPool {
             let _ = self
                 .balance_ledger
                 .rebase(snap.block, snap.bal_base, snap.bal_quote);
-            self.last_synced_block = self.last_synced_block.max(snap.block);
             return Ok(());
         }
         if snap.vault_address.is_zero() {
@@ -358,7 +356,6 @@ impl GoliathPropPool {
 
         self.pair_listed = true;
         self.chain_snapshot_block = snap.block;
-        self.last_synced_block = self.last_synced_block.max(snap.block);
         Ok(())
     }
 

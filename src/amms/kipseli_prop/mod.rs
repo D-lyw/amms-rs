@@ -23,6 +23,7 @@ use std::sync::{
 use crate::amms::{
     amm::{AutomatedMarketMaker, SyncAction},
     error::AMMError,
+    vault_delta_ledger::{VaultDeltaLedger, VaultLedgerApply},
 };
 
 pub mod batch;
@@ -143,7 +144,10 @@ pub struct KipseliPropPool {
     /// `snapshot(S) + Σ Transit(block > S)`.
     #[serde(default)]
     pub vault_snapshot_block: u64,
-    /// 最近一次链上 metadata 快照（wrapper/listedTokens/chunk/caps/tier 等）的块。
+    /// vault 余额的 checkpoint + redo 账本。
+    #[serde(default)]
+    pub vault_ledger: VaultDeltaLedger,
+    /// 最近一次链上 metadata 快照（listedTokens/chunk、caps/target/minSlippage/tier）的块。
     #[serde(default)]
     pub metadata_snapshot_block: u64,
     /// StateSpace key, aligned with dex-arbitrage pools_index.
@@ -202,6 +206,7 @@ impl KipseliPropPool {
             vault_balance0: U256::ZERO,
             vault_balance1: U256::ZERO,
             vault_snapshot_block: 0,
+            vault_ledger: VaultDeltaLedger::new(),
             metadata_snapshot_block: 0,
             virtual_address: kipseli_virtual_address(KIPSELI_QUOTE_ENGINE_ADDRESS, token0, token1),
             chain_id: KIPSELI_CHAIN_ID,
@@ -652,6 +657,15 @@ impl KipseliPropPool {
         } else {
             *balance = balance.saturating_sub(amount);
         }
+        if let Some(block) = log.block_number {
+            if token == self.token0 {
+                self.vault_ledger
+                    .record_transfer(block, true, from, to, amount, self.vault);
+            } else {
+                self.vault_ledger
+                    .record_transfer(block, false, from, to, amount, self.vault);
+            }
+        }
     }
 
     /// `BadPenaltySet(uint256,address)` is global for all bases. The value is
@@ -696,28 +710,24 @@ impl KipseliPropPool {
     /// Merge a pinned chain metadata/balance snapshot into the live pool.
     ///
     /// This is the periodic-reconcile counterpart of the event paths:
-    /// - identity/config metadata is refreshed;
-    /// - a live Titan lane and per-block `used` are preserved when the lane
-    ///   identity (`quote_engine`/`oracle`/tokens/chunk) is unchanged;
-    /// - `listedTokens` reorder or a wrapper/propAMM change invalidates the old
-    ///   lane/used so the pool must wait for the next Titan snapshot;
-    /// - vault balances are only replaced when no newer local event exists, and
-    ///   `vault_snapshot_block` blocks late same-block Transfer replay.
+    /// Reconcile owns only eventless chain parameters (listedTokens/chunk,
+    /// target/caps/minSlippage/tier) and the cumulative vault balance. Titan
+    /// lane, event-owned A/B/badPenalty/used, decimals and deployment addresses
+    /// are never written here.
     pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
-        let mut changed = false;
-        let identity_changed = self.venue != refreshed.venue
-            || self.prop_amm != refreshed.prop_amm
-            || self.quote_wrapper != refreshed.quote_wrapper
-            || self.quote_engine != refreshed.quote_engine
-            || self.adjuster != refreshed.adjuster
-            || self.vault != refreshed.vault
-            || self.oracle != refreshed.oracle
+        // quote_engine/tokens are the StateSpace key; static identity is not
+        // refreshed by reconcile.
+        if self.quote_engine != refreshed.quote_engine
             || self.token0 != refreshed.token0
             || self.token1 != refreshed.token1
-            || self.chunk_index != refreshed.chunk_index;
+        {
+            return false;
+        }
+        let mut changed = false;
+        let chunk_changed = self.chunk_index != refreshed.chunk_index;
 
         macro_rules! assign_if_changed {
             ($field:ident) => {
@@ -728,19 +738,6 @@ impl KipseliPropPool {
             };
         }
 
-        // Metadata and adjuster config: no per-block event overlay, overwrite
-        // with the pinned snapshot whenever it differs.
-        assign_if_changed!(venue);
-        assign_if_changed!(prop_amm);
-        assign_if_changed!(quote_wrapper);
-        assign_if_changed!(quote_engine);
-        assign_if_changed!(adjuster);
-        assign_if_changed!(vault);
-        assign_if_changed!(oracle);
-        assign_if_changed!(token0);
-        assign_if_changed!(token1);
-        assign_if_changed!(decimals0);
-        assign_if_changed!(decimals1);
         assign_if_changed!(chunk_index);
         assign_if_changed!(tier_buy_amounts);
         assign_if_changed!(tier_buy_params);
@@ -748,18 +745,9 @@ impl KipseliPropPool {
         assign_if_changed!(tier_sell_params);
         assign_if_changed!(target_balance);
         assign_if_changed!(cap_balance);
-        assign_if_changed!(curve_resolution);
         assign_if_changed!(min_slippage_in_bps);
-        if self.last_synced_block <= snapshot_block {
-            // CurveSet/BadPenaltySet are event-primary; an event newer than the
-            // snapshot wins over the chain-read values.
-            assign_if_changed!(slippage_a);
-            assign_if_changed!(slippage_b);
-            assign_if_changed!(curve_supported);
-            assign_if_changed!(bad_penalty_in_1m);
-        }
 
-        if identity_changed {
+        if chunk_changed {
             if self.lane_slot.is_some()
                 || self.lane_block.is_some()
                 || self.price_q25 != U256::ZERO
@@ -781,15 +769,50 @@ impl KipseliPropPool {
             self.block_used1 = U256::ZERO;
         }
 
-        // Vault balances are event-ledgered. Preserve a newer transfer; equal
-        // block is already in the snapshot and is protected by the watermark.
-        if self.last_synced_block <= snapshot_block {
-            assign_if_changed!(vault_balance0);
-            assign_if_changed!(vault_balance1);
-            self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+        let (cur0, cur1) = (self.vault_balance0, self.vault_balance1);
+        let (snap0, snap1) = (refreshed.vault_balance0, refreshed.vault_balance1);
+        if !self.vault_ledger.is_anchored() {
+            if self.vault_snapshot_block == 0 {
+                let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+                if !matches!(
+                    apply,
+                    VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+                ) {
+                    let (b0, b1) = self.vault_ledger.current();
+                    if self.vault_balance0 != b0 {
+                        self.vault_balance0 = b0;
+                        changed = true;
+                    }
+                    if self.vault_balance1 != b1 {
+                        self.vault_balance1 = b1;
+                        changed = true;
+                    }
+                    self.vault_snapshot_block = self.vault_ledger.anchor_block();
+                }
+            } else {
+                let anchor_block = self.vault_snapshot_block.max(snapshot_block);
+                self.vault_ledger.anchor_current(anchor_block, cur0, cur1);
+                self.vault_snapshot_block = anchor_block;
+            }
+        } else {
+            let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+            if !matches!(
+                apply,
+                VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+            ) {
+                let (bal0, bal1) = self.vault_ledger.current();
+                if self.vault_balance0 != bal0 {
+                    self.vault_balance0 = bal0;
+                    changed = true;
+                }
+                if self.vault_balance1 != bal1 {
+                    self.vault_balance1 = bal1;
+                    changed = true;
+                }
+                self.vault_snapshot_block = self.vault_ledger.anchor_block();
+            }
         }
 
-        self.last_synced_block = self.last_synced_block.max(snapshot_block);
         self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
@@ -1578,6 +1601,8 @@ mod tests {
         let mut p = current_snapshot_fixture(CBBTC);
         p.vault_snapshot_block = 100;
         let before = p.vault_balance0;
+        let before1 = p.vault_balance1;
+        p.vault_ledger.anchor(100, before, before1);
         let recipient = Address::from([0x55u8; 20]);
         // Block 100 is already included in the snapshot → must be ignored.
         p.sync(&vault_transfer_log(
@@ -1599,6 +1624,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(p.vault_balance0, before - U256::from(5u64));
+        assert_eq!(
+            p.vault_ledger.current(),
+            (before - U256::from(5u64), before1)
+        );
     }
 
     #[test]

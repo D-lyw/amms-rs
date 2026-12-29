@@ -33,24 +33,24 @@ use tracing::instrument;
 use crate::amms::{
     amm::{AutomatedMarketMaker, SyncAction, AMM},
     error::AMMError,
+    vault_delta_ledger::{VaultDeltaLedger, VaultLedgerApply},
 };
 
+mod batch;
 pub mod factory;
 pub mod titan;
 pub mod types;
-mod batch;
 
 pub use types::{
-    fermi_engine_last_trade_slot, fermi_last_trade_slot, fermi_lane_index, fermi_max_output_slot,
+    fermi_engine_last_trade_slot, fermi_lane_index, fermi_last_trade_slot, fermi_max_output_slot,
     fermi_oracle_decimals_slot, fermi_oracle_lane_base_slot, fermi_oracle_max_output_slot,
-    fermi_oracle_meta_slot,
-    fermi_oracle_price_slot, fermi_registry_lane_slot, fermi_virtual_address, sorted_tokens,
-    FermiCurveSegment, FermiDeployment, FermiLane, FermiPairParams, IFermiERC20, IFermiEngine,
-    IFermiRegistry, ERC20_TRANSFER_EVENT, FERMI_CHAIN_ID, FERMI_ORACLE_ADDRESS,
-    FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_PAIR_REGISTERED_EVENT, FERMI_PAIR_UNREGISTERED_EVENT,
-    FERMI_ROUTER_ADDRESS, FERMI_SWAPPED_EVENT, FERMI_V1_ENGINE_ADDRESS,
-    FERMI_V1_REGISTRY_ADDRESS, FERMI_V1_SWAPPER_ADDRESS, FERMI_V1_WRAPPER_ADDRESS,
-    FERMI_VAULT_ADDRESS,
+    fermi_oracle_meta_slot, fermi_oracle_price_slot, fermi_registry_lane_slot,
+    fermi_virtual_address, sorted_tokens, FermiCurveSegment, FermiDeployment, FermiLane,
+    FermiPairParams, IFermiERC20, IFermiEngine, IFermiRegistry, ERC20_TRANSFER_EVENT,
+    FERMI_CHAIN_ID, FERMI_ORACLE_ADDRESS, FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_PAIR_REGISTERED_EVENT,
+    FERMI_PAIR_UNREGISTERED_EVENT, FERMI_ROUTER_ADDRESS, FERMI_SWAPPED_EVENT,
+    FERMI_V1_ENGINE_ADDRESS, FERMI_V1_REGISTRY_ADDRESS, FERMI_V1_SWAPPER_ADDRESS,
+    FERMI_V1_WRAPPER_ADDRESS, FERMI_VAULT_ADDRESS,
 };
 
 // ============================================================================
@@ -108,7 +108,11 @@ pub struct FermiPropPool {
     /// 缺省为 0，保持兼容）。
     #[serde(default)]
     pub vault_snapshot_block: u64,
-    /// 最近一次链上 metadata 快照（pair_params/maxOutput/decimals 等）的块。
+    /// vault 余额的 checkpoint + redo 账本；周期快照按
+    /// `snapshot(S) + ΣTransfer(block > S)` rebase，不能用块级水位跳过快照。
+    #[serde(default)]
+    pub vault_ledger: VaultDeltaLedger,
+    /// 最近一次链上 metadata 快照（pair_params/maxOutput 等）的块。
     /// 旧于该水位的通用 reconcile 快照必须整体跳过，不能用旧值回卷已应用的
     /// metadata；maintenance 全量重建也会把它推进到重建块。
     #[serde(default)]
@@ -156,11 +160,7 @@ impl FermiPropPool {
     /// Oracle、vault 由 `init` / `init_batch` 通过 Router 的 `fermi()` /
     /// `traderVault()` 获取；`virtual_address` 在 Oracle 解析后派生；pair_params、
     /// lane、decimals、vault 余额、maxOutput、last-trade 均由初始化入口拉取。
-    pub fn new(
-        router_address: Address,
-        token_a: Address,
-        token_b: Address,
-    ) -> Self {
+    pub fn new(router_address: Address, token_a: Address, token_b: Address) -> Self {
         Self {
             oracle_address: Address::ZERO,
             router_address,
@@ -358,6 +358,7 @@ impl Default for FermiPropPool {
             active: false,
             vault_balances: HashMap::new(),
             vault_snapshot_block: 0,
+            vault_ledger: VaultDeltaLedger::new(),
             metadata_snapshot_block: 0,
             max_output: U256::ZERO,
             max_output_b: U256::ZERO,
@@ -478,16 +479,10 @@ impl FermiPropPool {
         // 随后按与当前 Oracle 相同的整数顺序折算 L2 = base * lane / scale。
         let (base_mid, quote_mid) = if forward {
             let q_half = half.checked_mul(lane)? / scale;
-            (
-                vault_a.checked_add(half)?,
-                vault_b.saturating_sub(q_half),
-            )
+            (vault_a.checked_add(half)?, vault_b.saturating_sub(q_half))
         } else {
             let b_half = half.checked_mul(scale)? / lane;
-            (
-                vault_a.saturating_sub(b_half),
-                vault_b.checked_add(half)?,
-            )
+            (vault_a.saturating_sub(b_half), vault_b.checked_add(half)?)
         };
         let l2 = base_mid.checked_mul(lane)? / scale;
         let l1 = quote_mid;
@@ -735,10 +730,7 @@ impl FermiPropPool {
             self.max_output_b
         };
         if !max_in.is_zero() {
-            if vault_in
-                .checked_add(amount_in)
-                .map_or(true, |v| v > max_in)
-            {
+            if vault_in.checked_add(amount_in).map_or(true, |v| v > max_in) {
                 return None;
             }
         }
@@ -793,18 +785,13 @@ fn find_segment<'a>(
     segments: &'a [FermiCurveSegment],
     value: i128,
 ) -> Option<&'a FermiCurveSegment> {
-    segments
-        .iter()
-        .find(|s| s.y <= value && value <= s.x)
+    segments.iter().find(|s| s.y <= value && value <= s.x)
 }
 
 /// 曲线段内 delta：`c * p / 1e18 + d`，`p = (value - y) * 1e18 / (x - y)`。
 fn segment_delta(seg: &FermiCurveSegment, value: i128) -> Option<i128> {
     let one_e18: i128 = 1_000_000_000_000_000_000;
-    let p = value
-        .checked_sub(seg.y)?
-        .checked_mul(one_e18)?
-        / seg.x.checked_sub(seg.y)?;
+    let p = value.checked_sub(seg.y)?.checked_mul(one_e18)? / seg.x.checked_sub(seg.y)?;
     Some(seg.c.checked_mul(p)? / one_e18 + seg.d)
 }
 
@@ -818,17 +805,11 @@ fn c2_delta(m: i128, c2: &[FermiCurveSegment]) -> Option<i128> {
 impl FermiPropPool {
     /// Merge one chain-anchored periodic reconcile snapshot into this live pool.
     ///
-    /// The periodic reconcile owns chain-derived non-Titan fields: pair params,
-    /// maxOutput, active-state fallback, vault balances and last-trade repair.
-    /// The Titan lane (`lane`, `pair_sequence`) is deliberately left untouched
-    /// so a periodic refresh never invalidates a fresh next-block quote.
-    /// Event-owned state is only taken when the local event watermark has not
-    /// moved past `snapshot_block`; otherwise the newer event state wins.
-    pub fn merge_reconcile_snapshot(
-        &mut self,
-        refreshed: &Self,
-        snapshot_block: u64,
-    ) -> bool {
+    /// The periodic reconcile owns only eventless chain parameters
+    /// (`pair_params`, `max_output`) and the vault balance calibration.
+    /// Titan lane/sequence, event-owned `active`/last-trade, decimals and
+    /// deployment addresses are deliberately never written here.
+    pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
@@ -844,28 +825,85 @@ impl FermiPropPool {
         }
 
         assign_if_changed!(pair_params);
-        assign_if_changed!(decimals_a);
-        assign_if_changed!(decimals_b);
         assign_if_changed!(max_output);
         assign_if_changed!(max_output_b);
-        assign_if_changed!(vault_address);
 
-        // active / last-trade / vault are also maintained by events. A snapshot
-        // anchored before newer local events must not roll them back.
-        if self.last_synced_block <= snapshot_block {
-            assign_if_changed!(active);
-            assign_if_changed!(last_trade_word);
-            assign_if_changed!(last_trade_rev_word);
-            assign_if_changed!(vault_balances);
-            self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+        // Vault is the cumulative exception: snapshot(S) is absolute truth and
+        // Transfer deltas with block > S are preserved by the ledger.
+        let cur0 = self
+            .vault_balances
+            .get(&self.token_a)
+            .copied()
+            .unwrap_or_default();
+        let cur1 = self
+            .vault_balances
+            .get(&self.token_b)
+            .copied()
+            .unwrap_or_default();
+        let snap0 = refreshed
+            .vault_balances
+            .get(&refreshed.token_a)
+            .copied()
+            .unwrap_or(cur0);
+        let snap1 = refreshed
+            .vault_balances
+            .get(&refreshed.token_b)
+            .copied()
+            .unwrap_or(cur1);
+        if !self.vault_ledger.is_anchored() {
+            // Fresh pool: rebase the snapshot while preserving any already
+            // recorded events after S. Migration from persisted pre-ledger
+            // state adopts current local balances and skips this snapshot.
+            if self.vault_snapshot_block == 0 {
+                let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+                if matches!(
+                    apply,
+                    VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+                ) {
+                    self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+                } else {
+                    let (b0, b1) = self.vault_ledger.current();
+                    if self.vault_balances.get(&self.token_a).copied() != Some(b0) {
+                        self.vault_balances.insert(self.token_a, b0);
+                        changed = true;
+                    }
+                    if self.vault_balances.get(&self.token_b).copied() != Some(b1) {
+                        self.vault_balances.insert(self.token_b, b1);
+                        changed = true;
+                    }
+                    self.vault_snapshot_block = self.vault_ledger.anchor_block();
+                }
+            } else {
+                let anchor_block = self.vault_snapshot_block.max(snapshot_block);
+                self.vault_ledger.anchor_current(anchor_block, cur0, cur1);
+                self.vault_snapshot_block = anchor_block;
+            }
+        } else {
+            let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+            if matches!(
+                apply,
+                VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+            ) {
+                self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
+                return changed;
+            }
+            let (bal0, bal1) = self.vault_ledger.current();
+            if self.vault_balances.get(&self.token_a).copied() != Some(bal0) {
+                self.vault_balances.insert(self.token_a, bal0);
+                changed = true;
+            }
+            if self.vault_balances.get(&self.token_b).copied() != Some(bal1) {
+                self.vault_balances.insert(self.token_b, bal1);
+                changed = true;
+            }
+            self.vault_snapshot_block = self.vault_ledger.anchor_block();
+            self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
+            return changed;
         }
-
-        self.last_synced_block = self.last_synced_block.max(snapshot_block);
         self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }
 }
-
 // ============================================================================
 // AutomatedMarketMaker
 // ============================================================================
@@ -954,8 +992,7 @@ impl AutomatedMarketMaker for FermiPropPool {
                     let amount_in = U256::from_be_slice(&data[..32]);
                     let block_word = U256::from(block);
                     if token_in == self.token_a && token_out == self.token_b {
-                        let dec_diff =
-                            self.decimals_a.saturating_sub(self.decimals_b) as u32;
+                        let dec_diff = self.decimals_a.saturating_sub(self.decimals_b) as u32;
                         let scale = U256::from(10u128.pow(8 + dec_diff));
                         let lane = U256::from(self.lane.fair_price_e8);
                         if let Some(notional) = amount_in.checked_mul(lane) {
@@ -963,8 +1000,7 @@ impl AutomatedMarketMaker for FermiPropPool {
                             self.last_trade_word = (x << U256::from(64)) | block_word;
                         }
                     } else if token_in == self.token_b && token_out == self.token_a {
-                        self.last_trade_rev_word =
-                            (amount_in << U256::from(64)) | block_word;
+                        self.last_trade_rev_word = (amount_in << U256::from(64)) | block_word;
                     }
                 }
             }
@@ -996,6 +1032,27 @@ impl AutomatedMarketMaker for FermiPropPool {
                     self.vault_balances
                         .insert(token, bal.saturating_add(amount));
                 }
+                if let Some(block) = log.block_number {
+                    if token == self.token_a {
+                        self.vault_ledger.record_transfer(
+                            block,
+                            true,
+                            from,
+                            to,
+                            amount,
+                            self.vault_address,
+                        );
+                    } else if token == self.token_b {
+                        self.vault_ledger.record_transfer(
+                            block,
+                            false,
+                            from,
+                            to,
+                            amount,
+                            self.vault_address,
+                        );
+                    }
+                }
             }
             return Ok(SyncAction::None);
         }
@@ -1022,7 +1079,9 @@ impl AutomatedMarketMaker for FermiPropPool {
             return Err(AMMError::Msg("fermi: stale lane (SP)".to_string()));
         }
         if !self.lane_price_within_pair_bounds() {
-            return Err(AMMError::Msg("fermi: price outside pair bounds (PB)".to_string()));
+            return Err(AMMError::Msg(
+                "fermi: price outside pair bounds (PB)".to_string(),
+            ));
         }
         let price_e8 = self.lane.fair_price_e8 as f64 / FERMI_PRICE_E8_SCALE as f64;
         let (p, dec_base, dec_quote) = if base_token == self.token_a {
@@ -1144,13 +1203,62 @@ mod tests {
 
     fn weth_usdt_c1() -> Vec<FermiCurveSegment> {
         let raw: [(i128, i128, i128, i128, i128, i128); 7] = [
-            (3_333_333_333_333_334, 6_666_666_667, 0, 0, 0, 500_000_000_000_000_000),
-            (33_333_333_333_333_332, 3_333_333_333_333_334, 0, 0, 500_000_000_000_000_000, 500_000_000_000_000_000),
-            (66_666_666_666_666_664, 33_333_333_333_333_332, 0, 0, 500_000_000_000_000_000, 1_000_000_000_000_000_000),
-            (200_000_000_000_000_000, 66_666_666_666_666_664, 0, 0, 1_000_000_000_000_000_000, 1_500_000_000_000_000_000),
-            (333_333_333_333_333_312, 200_000_000_000_000_000, 0, 0, 2_500_000_000_000_000_000, 2_500_000_000_000_000_000),
-            (666_666_666_666_666_624, 333_333_333_333_333_312, 0, 0, 3_000_000_000_000_000_000, 5_000_000_000_000_000_000),
-            (1_000_000_000_000_000_000, 666_666_666_666_666_624, 0, 0, 2_000_000_000_000_000_000, 8_000_000_000_000_000_000),
+            (
+                3_333_333_333_333_334,
+                6_666_666_667,
+                0,
+                0,
+                0,
+                500_000_000_000_000_000,
+            ),
+            (
+                33_333_333_333_333_332,
+                3_333_333_333_333_334,
+                0,
+                0,
+                500_000_000_000_000_000,
+                500_000_000_000_000_000,
+            ),
+            (
+                66_666_666_666_666_664,
+                33_333_333_333_333_332,
+                0,
+                0,
+                500_000_000_000_000_000,
+                1_000_000_000_000_000_000,
+            ),
+            (
+                200_000_000_000_000_000,
+                66_666_666_666_666_664,
+                0,
+                0,
+                1_000_000_000_000_000_000,
+                1_500_000_000_000_000_000,
+            ),
+            (
+                333_333_333_333_333_312,
+                200_000_000_000_000_000,
+                0,
+                0,
+                2_500_000_000_000_000_000,
+                2_500_000_000_000_000_000,
+            ),
+            (
+                666_666_666_666_666_624,
+                333_333_333_333_333_312,
+                0,
+                0,
+                3_000_000_000_000_000_000,
+                5_000_000_000_000_000_000,
+            ),
+            (
+                1_000_000_000_000_000_000,
+                666_666_666_666_666_624,
+                0,
+                0,
+                2_000_000_000_000_000_000,
+                8_000_000_000_000_000_000,
+            ),
         ];
         raw.iter()
             .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
@@ -1159,11 +1267,46 @@ mod tests {
 
     fn weth_usdt_c2() -> Vec<FermiCurveSegment> {
         let raw: [(i128, i128, i128, i128, i128, i128); 5] = [
-            (-250_000_000_000_000_000, -1_000_000_000_000_000_000, 0, 0, 0, 900_000_000_000_000_000),
-            (-100_000_000_000_000_000, -250_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 900_000_000_000_000_000),
-            (100_000_000_000_000_000, -100_000_000_000_000_000, 0, 0, 0, 0),
-            (250_000_000_000_000_000, 100_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 0),
-            (1_000_000_000_000_000_000, 250_000_000_000_000_000, 0, 0, 0, -900_000_000_000_000_000),
+            (
+                -250_000_000_000_000_000,
+                -1_000_000_000_000_000_000,
+                0,
+                0,
+                0,
+                900_000_000_000_000_000,
+            ),
+            (
+                -100_000_000_000_000_000,
+                -250_000_000_000_000_000,
+                0,
+                0,
+                -900_000_000_000_000_000,
+                900_000_000_000_000_000,
+            ),
+            (
+                100_000_000_000_000_000,
+                -100_000_000_000_000_000,
+                0,
+                0,
+                0,
+                0,
+            ),
+            (
+                250_000_000_000_000_000,
+                100_000_000_000_000_000,
+                0,
+                0,
+                -900_000_000_000_000_000,
+                0,
+            ),
+            (
+                1_000_000_000_000_000_000,
+                250_000_000_000_000_000,
+                0,
+                0,
+                0,
+                -900_000_000_000_000_000,
+            ),
         ];
         raw.iter()
             .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
@@ -1172,13 +1315,62 @@ mod tests {
 
     fn cbbtc_usdt_c1() -> Vec<FermiCurveSegment> {
         let raw: [(i128, i128, i128, i128, i128, i128); 7] = [
-            (5_000_000_000_000_000, 10_000_000_000, 0, 0, 0, 1_000_000_000_000_000_000),
-            (50_000_000_000_000_000, 5_000_000_000_000_000, 0, 0, 0, 1_000_000_000_000_000_000),
-            (100_000_000_000_000_000, 50_000_000_000_000_000, 0, 0, 500_000_000_000_000_000, 1_000_000_000_000_000_000),
-            (300_000_000_000_000_000, 100_000_000_000_000_000, 0, 0, 1_000_000_000_000_000_000, 1_500_000_000_000_000_000),
-            (500_000_000_000_000_000, 300_000_000_000_000_000, 0, 0, 2_500_000_000_000_000_000, 2_500_000_000_000_000_000),
-            (1_000_000_000_000_000_000, 500_000_000_000_000_000, 0, 0, 3_000_000_000_000_000_000, 5_000_000_000_000_000_000),
-            (1_500_000_000_000_000_000, 1_000_000_000_000_000_000, 0, 0, 2_000_000_000_000_000_000, 8_000_000_000_000_000_000),
+            (
+                5_000_000_000_000_000,
+                10_000_000_000,
+                0,
+                0,
+                0,
+                1_000_000_000_000_000_000,
+            ),
+            (
+                50_000_000_000_000_000,
+                5_000_000_000_000_000,
+                0,
+                0,
+                0,
+                1_000_000_000_000_000_000,
+            ),
+            (
+                100_000_000_000_000_000,
+                50_000_000_000_000_000,
+                0,
+                0,
+                500_000_000_000_000_000,
+                1_000_000_000_000_000_000,
+            ),
+            (
+                300_000_000_000_000_000,
+                100_000_000_000_000_000,
+                0,
+                0,
+                1_000_000_000_000_000_000,
+                1_500_000_000_000_000_000,
+            ),
+            (
+                500_000_000_000_000_000,
+                300_000_000_000_000_000,
+                0,
+                0,
+                2_500_000_000_000_000_000,
+                2_500_000_000_000_000_000,
+            ),
+            (
+                1_000_000_000_000_000_000,
+                500_000_000_000_000_000,
+                0,
+                0,
+                3_000_000_000_000_000_000,
+                5_000_000_000_000_000_000,
+            ),
+            (
+                1_500_000_000_000_000_000,
+                1_000_000_000_000_000_000,
+                0,
+                0,
+                2_000_000_000_000_000_000,
+                8_000_000_000_000_000_000,
+            ),
         ];
         raw.iter()
             .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
@@ -1187,11 +1379,39 @@ mod tests {
 
     fn cbbtc_usdt_c2() -> Vec<FermiCurveSegment> {
         let raw: [(i128, i128, i128, i128, i128, i128); 5] = [
-            (-150_000_000_000_000_000, -1_000_000_000_000_000_000, 0, 0, 0, 900_000_000_000_000_000),
-            (-60_000_000_000_000_000, -150_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 900_000_000_000_000_000),
+            (
+                -150_000_000_000_000_000,
+                -1_000_000_000_000_000_000,
+                0,
+                0,
+                0,
+                900_000_000_000_000_000,
+            ),
+            (
+                -60_000_000_000_000_000,
+                -150_000_000_000_000_000,
+                0,
+                0,
+                -900_000_000_000_000_000,
+                900_000_000_000_000_000,
+            ),
             (60_000_000_000_000_000, -60_000_000_000_000_000, 0, 0, 0, 0),
-            (200_000_000_000_000_000, 60_000_000_000_000_000, 0, 0, -900_000_000_000_000_000, 0),
-            (1_000_000_000_000_000_000, 200_000_000_000_000_000, 0, 0, 0, -900_000_000_000_000_000),
+            (
+                200_000_000_000_000_000,
+                60_000_000_000_000_000,
+                0,
+                0,
+                -900_000_000_000_000_000,
+                0,
+            ),
+            (
+                1_000_000_000_000_000_000,
+                200_000_000_000_000_000,
+                0,
+                0,
+                0,
+                -900_000_000_000_000_000,
+            ),
         ];
         raw.iter()
             .map(|&(x, y, a, b, c, d)| FermiCurveSegment { x, y, a, b, c, d })
@@ -1232,8 +1452,10 @@ mod tests {
         pool.pair_params.h = 2_000_000_000_000_000_000;
         pool.pair_params.c1 = weth_usdt_c1();
         pool.pair_params.c2 = weth_usdt_c2();
-        pool.vault_balances.insert(weth, U256::from(WETH_USDT_VAULT_WETH));
-        pool.vault_balances.insert(usdt, U256::from(WETH_USDT_VAULT_USDT));
+        pool.vault_balances
+            .insert(weth, U256::from(WETH_USDT_VAULT_WETH));
+        pool.vault_balances
+            .insert(usdt, U256::from(WETH_USDT_VAULT_USDT));
         pool
     }
 
@@ -1292,8 +1514,10 @@ mod tests {
         pool.pair_params.h = 2_000_000_000_000_000_000;
         pool.pair_params.c1 = cbbtc_usdt_c1();
         pool.pair_params.c2 = cbbtc_usdt_c2();
-        pool.vault_balances.insert(cbbtc, U256::from(CBBTC_USDT_VAULT_CBBTC));
-        pool.vault_balances.insert(usdt, U256::from(CBBTC_USDT_VAULT_USDT));
+        pool.vault_balances
+            .insert(cbbtc, U256::from(CBBTC_USDT_VAULT_CBBTC));
+        pool.vault_balances
+            .insert(usdt, U256::from(CBBTC_USDT_VAULT_USDT));
         pool
     }
 
@@ -1335,11 +1559,8 @@ mod tests {
     fn engine_quote_forward_cbbtc_usdt_matches_chain() {
         let pool = cbbtc_usdt_pool();
         let (cbbtc, usdt) = (pool.token_a, pool.token_b);
-        let cases: [(u128, u128); 3] = [
-            (1_000, 451_632),
-            (10_000, 4_516_323),
-            (100_000, 45_163_238),
-        ];
+        let cases: [(u128, u128); 3] =
+            [(1_000, 451_632), (10_000, 4_516_323), (100_000, 45_163_238)];
         for (a, expected) in cases {
             let out = pool
                 .engine_quote(cbbtc, usdt, U256::from(a))
@@ -1494,9 +1715,7 @@ mod tests {
         let (weth, usdt) = (pool.token_a, pool.token_b);
         assert!(pool.engine_quote(weth, usdt, U256::ZERO).is_none());
         assert!(pool.engine_quote(usdt, weth, U256::ZERO).is_none());
-        assert!(pool
-            .engine_quote_signed(weth, usdt, I256::ZERO)
-            .is_none());
+        assert!(pool.engine_quote_signed(weth, usdt, I256::ZERO).is_none());
         assert!(pool
             .engine_quote_exact_out(weth, usdt, U256::ZERO)
             .is_none());
@@ -1541,23 +1760,35 @@ mod tests {
         let (weth, usdt) = (weth_pool.token_a, weth_pool.token_b);
         // 正向低金额：div1=10000 → a_norm=6,666,666,666 < 下界 6,666,666,667。
         let a_min = 6_676_836_827_861u128;
-        assert!(weth_pool.engine_quote(weth, usdt, U256::from(a_min - 1)).is_none());
+        assert!(weth_pool
+            .engine_quote(weth, usdt, U256::from(a_min - 1))
+            .is_none());
         assert_eq!(
-            weth_pool.engine_quote(weth, usdt, U256::from(a_min)).unwrap(),
+            weth_pool
+                .engine_quote(weth, usdt, U256::from(a_min))
+                .unwrap(),
             U256::from(10_000u128)
         );
         // 反向：A=10000 → a_norm=6,666,666,666 < 下界；A=10001 起可报价。
-        assert!(weth_pool.engine_quote(usdt, weth, U256::from(10_000u128)).is_none());
+        assert!(weth_pool
+            .engine_quote(usdt, weth, U256::from(10_000u128))
+            .is_none());
         assert_eq!(
-            weth_pool.engine_quote(usdt, weth, U256::from(10_001u128)).unwrap(),
+            weth_pool
+                .engine_quote(usdt, weth, U256::from(10_001u128))
+                .unwrap(),
             U256::from(6_676_202_588_624u128)
         );
 
         let cbbtc_pool = cbbtc_usdt_pool();
         let (cbbtc, usdt2) = (cbbtc_pool.token_a, cbbtc_pool.token_b);
-        assert!(cbbtc_pool.engine_quote(cbbtc, usdt2, U256::from(22u128)).is_none());
+        assert!(cbbtc_pool
+            .engine_quote(cbbtc, usdt2, U256::from(22u128))
+            .is_none());
         assert_eq!(
-            cbbtc_pool.engine_quote(cbbtc, usdt2, U256::from(23u128)).unwrap(),
+            cbbtc_pool
+                .engine_quote(cbbtc, usdt2, U256::from(23u128))
+                .unwrap(),
             U256::from(10_387u128)
         );
     }
@@ -1569,9 +1800,7 @@ mod tests {
 
         // 正向：maxOutput[WETH] = 1e18；vault(WETH)+A > 1e18 → IL。
         let fwd_ok = WETH_USDT_MAX_WETH - WETH_USDT_VAULT_WETH;
-        assert!(pool
-            .engine_quote(weth, usdt, U256::from(fwd_ok))
-            .is_some());
+        assert!(pool.engine_quote(weth, usdt, U256::from(fwd_ok)).is_some());
         assert!(pool
             .engine_quote(weth, usdt, U256::from(fwd_ok + 1))
             .is_none());
@@ -1641,7 +1870,8 @@ mod tests {
     fn engine_quote_cbbtc_imbalance_segment4_matches_chain() {
         let mut pool = cbbtc_usdt_pool();
         let (cbbtc, usdt) = (pool.token_a, pool.token_b);
-        pool.vault_balances.insert(usdt, U256::from(10_000_000_000u128));
+        pool.vault_balances
+            .insert(usdt, U256::from(10_000_000_000u128));
         // M 落入 c2 第 4 段（d=-0.9e18）；a=5e17 使 delta1+a 放大。
         let out = pool
             .engine_quote(cbbtc, usdt, U256::from(100_000u128))
@@ -1656,23 +1886,23 @@ mod tests {
 
         // 正向：同块 last-trade x 加到 div1，改变 c1 分档。
         // 链上 stateOverride @block26678637: x=1e12 → out=14969；x=1.5e12 → COR。
-        pool.last_trade_word = (U256::from(1_000_000_000_000u128) << U256::from(64))
-            | U256::from(BLOCK);
+        pool.last_trade_word =
+            (U256::from(1_000_000_000_000u128) << U256::from(64)) | U256::from(BLOCK);
         assert_eq!(
             pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
                 .unwrap(),
             U256::from(14_969u128)
         );
-        pool.last_trade_word = (U256::from(1_500_000_000_000u128) << U256::from(64))
-            | U256::from(BLOCK);
+        pool.last_trade_word =
+            (U256::from(1_500_000_000_000u128) << U256::from(64)) | U256::from(BLOCK);
         assert!(pool
             .engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
             .is_none());
 
         // 反向：同块 last-trade x 只参与重新分档，a_eff 保持原输入。
         let mut pool = weth_usdt_pool();
-        pool.last_trade_rev_word = (U256::from(10_000_000_000u128) << U256::from(64))
-            | U256::from(BLOCK);
+        pool.last_trade_rev_word =
+            (U256::from(10_000_000_000u128) << U256::from(64)) | U256::from(BLOCK);
         assert_eq!(
             pool.engine_quote(usdt, weth, U256::from(1_000_000u128))
                 .unwrap(),
@@ -1681,8 +1911,8 @@ mod tests {
 
         // 块号不同则不触发（fixture 初始字为 0，本条验证显式非当前块）。
         let mut pool = weth_usdt_pool();
-        pool.last_trade_word = (U256::from(1_000_000_000_000u128) << U256::from(64))
-            | U256::from(BLOCK - 1);
+        pool.last_trade_word =
+            (U256::from(1_000_000_000_000u128) << U256::from(64)) | U256::from(BLOCK - 1);
         assert_eq!(
             pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
                 .unwrap(),
@@ -1695,8 +1925,10 @@ mod tests {
         let mut pool = weth_usdt_pool();
         let (weth, usdt) = (pool.token_a, pool.token_b);
         // 放大 base vault，避免输出被 vault 余额截断，观察 c1 上界封顶本身。
-        pool.vault_balances
-            .insert(weth, U256::from(1_000_000_000_000_000_000_000_000_000_000u128));
+        pool.vault_balances.insert(
+            weth,
+            U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+        );
         let a = 3_000_000_000_000u128;
         let out = pool.engine_quote(usdt, weth, U256::from(a)).unwrap();
         assert_eq!(out, U256::from(1_000_624_881_740_005_971_484u128));
@@ -1844,11 +2076,7 @@ mod tests {
 
     fn transfer_log(token: Address, from: Address, to: Address, amount: U256) -> Log {
         let data = amount.to_be_bytes::<32>().to_vec();
-        let topics = vec![
-            ERC20_TRANSFER_EVENT,
-            address_topic(from),
-            address_topic(to),
-        ];
+        let topics = vec![ERC20_TRANSFER_EVENT, address_topic(from), address_topic(to)];
         let log_data =
             alloy::primitives::LogData::new(topics, alloy::primitives::Bytes::from(data))
                 .expect("test log data");
@@ -1876,18 +2104,21 @@ mod tests {
         let before_weth = pool.vault_balances[&weth];
         let before_usdt = pool.vault_balances[&usdt];
         let amount = U256::from(123_456_789u128);
+        pool.vault_ledger
+            .anchor(BLOCK.saturating_sub(1), before_weth, before_usdt);
 
         // token 转入 vault：增加余额；token 转出 vault：减少余额。
-        let _ = pool
-            .sync(&transfer_log(weth, user, vault, amount))
-            .unwrap();
+        let _ = pool.sync(&transfer_log(weth, user, vault, amount)).unwrap();
         assert_eq!(pool.vault_balances[&weth], before_weth + amount);
         assert_eq!(pool.vault_balances[&usdt], before_usdt);
+        assert_eq!(
+            pool.vault_ledger.current(),
+            (before_weth + amount, before_usdt)
+        );
 
-        let _ = pool
-            .sync(&transfer_log(weth, vault, user, amount))
-            .unwrap();
+        let _ = pool.sync(&transfer_log(weth, vault, user, amount)).unwrap();
         assert_eq!(pool.vault_balances[&weth], before_weth);
+        assert_eq!(pool.vault_ledger.current(), (before_weth, before_usdt));
 
         // 其它 token 流入 vault 也加入本地账本（共享 vault 可能收取其它 token）。
         let other = address!("0x00000000000000000000000000000000000000bb");
@@ -1895,11 +2126,10 @@ mod tests {
             .sync(&transfer_log(other, user, vault, U256::from(7u64)))
             .unwrap();
         assert_eq!(pool.vault_balances[&other], U256::from(7u64));
+        assert_eq!(pool.vault_ledger.current(), (before_weth, before_usdt));
 
         // 与 vault 无关的 Transfer 不改变余额。
-        let _ = pool
-            .sync(&transfer_log(weth, user, other, amount))
-            .unwrap();
+        let _ = pool.sync(&transfer_log(weth, user, other, amount)).unwrap();
         assert_eq!(pool.vault_balances[&weth], before_weth);
     }
 
@@ -1935,8 +2165,16 @@ mod tests {
             let got = pool
                 .engine_quote_signed(weth, usdt, signed_amount(target))
                 .unwrap_or_else(|| panic!("exact-out fwd target={target} returned None"));
-            assert_eq!(got.0, U256::from(expected_in), "exact-out fwd in target={target}");
-            assert_eq!(got.1, U256::from(expected_out), "exact-out fwd out target={target}");
+            assert_eq!(
+                got.0,
+                U256::from(expected_in),
+                "exact-out fwd in target={target}"
+            );
+            assert_eq!(
+                got.1,
+                U256::from(expected_out),
+                "exact-out fwd out target={target}"
+            );
             assert_eq!(
                 pool.engine_quote_exact_out(weth, usdt, U256::from(target)),
                 Some(U256::from(expected_in)),
@@ -1948,9 +2186,18 @@ mod tests {
         let rev: [(u128, Option<(u128, u128)>); 7] = [
             (1_000_000_000_000, None),
             (100_000_000_000_000, Some((149_212, 100_000_000_000_000))),
-            (1_000_000_000_000_000, Some((1_492_112, 1_000_000_000_000_000))),
-            (10_000_000_000_000_000, Some((14_921_113, 10_000_000_000_000_000))),
-            (100_000_000_000_000_000, Some((149_211_125, 100_000_000_000_000_000))),
+            (
+                1_000_000_000_000_000,
+                Some((1_492_112, 1_000_000_000_000_000)),
+            ),
+            (
+                10_000_000_000_000_000,
+                Some((14_921_113, 10_000_000_000_000_000)),
+            ),
+            (
+                100_000_000_000_000_000,
+                Some((149_211_125, 100_000_000_000_000_000)),
+            ),
             (
                 1_000_000_000_000_000_000,
                 Some((398_612_724, 267_137_437_920_637_046)),
@@ -1965,7 +2212,8 @@ mod tests {
             match expected {
                 None => assert!(got.is_none(), "exact-out rev target={target} should be COR"),
                 Some((expected_in, expected_out)) => {
-                    let got = got.unwrap_or_else(|| panic!("exact-out rev target={target} returned None"));
+                    let got = got
+                        .unwrap_or_else(|| panic!("exact-out rev target={target} returned None"));
                     assert_eq!(
                         got.0,
                         U256::from(expected_in),
@@ -1996,8 +2244,7 @@ mod tests {
         ];
         for (x, expected) in cases {
             let mut pool = weth_usdt_exact_out_pool();
-            pool.last_trade_word =
-                (U256::from(x) << U256::from(64)) | U256::from(EXACT_OUT_BLOCK);
+            pool.last_trade_word = (U256::from(x) << U256::from(64)) | U256::from(EXACT_OUT_BLOCK);
             let got = pool.engine_quote_signed(weth, usdt, signed_amount(1_000_000));
             match expected {
                 None => assert!(got.is_none(), "fwd last-trade x={x} should be COR"),
@@ -2034,7 +2281,8 @@ mod tests {
         // 提高 USDT vault 使 vault 不再先截断，验证 c1 上限直接生效。
         let mut pool = weth_usdt_exact_out_pool();
         let (weth, usdt) = (pool.token_a, pool.token_b);
-        pool.vault_balances.insert(usdt, U256::from(100_000_000_000_000_000_000u128));
+        pool.vault_balances
+            .insert(usdt, U256::from(100_000_000_000_000_000_000u128));
         pool.max_output = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
         let got = pool
             .engine_quote_signed(weth, usdt, signed_amount(100_000_000_000_000))
@@ -2050,8 +2298,10 @@ mod tests {
         // 反向：提高 WETH vault/maxOutput_b，允许请求超过 c1 上限；
         // 实际输出被 c1 上限折算到 base：1.5e12*scale/lane。
         let mut pool = weth_usdt_exact_out_pool();
-        pool.vault_balances
-            .insert(weth, U256::from(1_000_000_000_000_000_000_000_000_000_000u128));
+        pool.vault_balances.insert(
+            weth,
+            U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
+        );
         pool.max_output_b = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
         let got = pool
             .engine_quote_signed(usdt, weth, signed_amount(2_000_000_000_000_000_000_000))
@@ -2118,5 +2368,4 @@ mod tests {
             .engine_quote_signed(usdt, weth, signed_amount(100_000_000_000_000))
             .is_none());
     }
-
 }

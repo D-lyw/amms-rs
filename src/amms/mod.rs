@@ -59,6 +59,7 @@ pub mod tick_span_table;
 pub mod uniswap_v2;
 pub mod uniswap_v3;
 pub mod uniswap_v4;
+pub mod vault_delta_ledger;
 
 sol! {
     #[sol(rpc)]

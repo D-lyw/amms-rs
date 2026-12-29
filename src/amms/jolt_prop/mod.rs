@@ -72,7 +72,7 @@ pub struct JoltPropPool {
     pub chain_id: u64,
     #[serde(default = "default_true")]
     pub pair_listed: bool,
-    /// 最近一次链上 metadata 快照（maxBalance/decimals/pair_listed）的块。
+    /// 最近一次链上 metadata 快照（maxBalance/pair_listed）的块。
     #[serde(default)]
     pub metadata_snapshot_block: u64,
     #[serde(skip)]
@@ -342,19 +342,19 @@ impl JoltPropPool {
     /// fields. A valid chain lane from the refresh can reactivate a pair that
     /// was initially unlisted, which Titan snapshots alone cannot do because
     /// they do not own `pair_listed`.
-    pub fn merge_reconcile_snapshot(
-        &mut self,
-        refreshed: &Self,
-        snapshot_block: u64,
-    ) -> bool {
+    pub fn merge_reconcile_snapshot(&mut self, refreshed: &Self, snapshot_block: u64) -> bool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
-        let mut changed = false;
-        let identity_changed = self.venue_address != refreshed.venue_address
+        // Static identity is not a reconcile responsibility.
+        if self.venue_address != refreshed.venue_address
             || self.vault_address != refreshed.vault_address
             || self.token0 != refreshed.token0
-            || self.token1 != refreshed.token1;
+            || self.token1 != refreshed.token1
+        {
+            return false;
+        }
+        let mut changed = false;
 
         macro_rules! assign_if_changed {
             ($field:ident) => {
@@ -365,12 +365,6 @@ impl JoltPropPool {
             };
         }
 
-        assign_if_changed!(venue_address);
-        assign_if_changed!(vault_address);
-        assign_if_changed!(token0);
-        assign_if_changed!(token1);
-        assign_if_changed!(decimals0);
-        assign_if_changed!(decimals1);
         assign_if_changed!(max_balance0);
         assign_if_changed!(max_balance1);
 
@@ -381,12 +375,11 @@ impl JoltPropPool {
         // a second time.
         if refreshed.balance_ledger.anchor_block() == snapshot_block {
             let (snap0, snap1) = refreshed.balance_ledger.anchor_balances();
-            if identity_changed {
-                self.balance_ledger = JoltVaultLedger::new();
-            }
             let apply = self.balance_ledger.rebase(snapshot_block, snap0, snap1);
-            if !matches!(apply, JoltLedgerApply::SkippedStale | JoltLedgerApply::SkippedNoBlock)
-            {
+            if !matches!(
+                apply,
+                JoltLedgerApply::SkippedStale | JoltLedgerApply::SkippedNoBlock
+            ) {
                 changed = true;
             }
         }
@@ -404,19 +397,6 @@ impl JoltPropPool {
             changed = true;
         }
 
-        if identity_changed {
-            if self.quote_slot.is_some()
-                || self.quote_block.is_some()
-                || self.pair_sequence != U256::ZERO
-            {
-                changed = true;
-            }
-            self.quote_slot = None;
-            self.quote_block = None;
-            self.pair_sequence = U256::ZERO;
-        }
-
-        self.last_synced_block = self.last_synced_block.max(snapshot_block);
         self.metadata_snapshot_block = self.metadata_snapshot_block.max(snapshot_block);
         changed
     }

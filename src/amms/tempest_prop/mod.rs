@@ -24,6 +24,7 @@ use std::sync::{
 use crate::amms::{
     amm::{AutomatedMarketMaker, SyncAction},
     error::AMMError,
+    vault_delta_ledger::{signed_amount, VaultDeltaLedger, VaultLedgerApply},
 };
 
 pub mod batch;
@@ -94,6 +95,9 @@ pub struct TempestPropPool {
     /// `block <= S` 的 Swapped 结算，迟到的同块日志不能再叠加余额。
     #[serde(default)]
     pub vault_snapshot_block: u64,
+    /// vault 余额的 checkpoint + redo 账本。
+    #[serde(default)]
+    pub vault_ledger: VaultDeltaLedger,
     /// Cumulative token0 amount filled in the current block on this lane,
     /// already decoded from laneFill (direction 0: token0->token1).
     #[serde(default)]
@@ -146,6 +150,7 @@ impl TempestPropPool {
             vault_balance0: U256::ZERO,
             vault_balance1: U256::ZERO,
             vault_snapshot_block: 0,
+            vault_ledger: VaultDeltaLedger::new(),
             lane_fill0: U256::ZERO,
             lane_fill1: U256::ZERO,
             lane_fill_block: None,
@@ -162,17 +167,10 @@ impl TempestPropPool {
         self.virtual_address = tempest_virtual_address(self.venue, self.token0, self.token1);
     }
 
-    /// Merge a chain-derived refresh (from `batch::init_one`) into an existing
-    /// pool without rolling back a live Titan lane. Chain metadata and shared
-    /// vault balances are refreshed; if lane identity (`oracle`/lane index) is
-    /// unchanged and this pool has a live lane, `mid/bands/lane_update_ts/
-    /// lane_slot/lane_block/pair_sequence/lane_fill*` are preserved.
-    /// Without a live lane (or after lane identity changed) chain lane data is
-    /// only bootstrap (`lane_slot/lane_block` stay None).
+    /// Maintenance/init full field refresh. Keeps a live Titan lane when the
+    /// lane identity is unchanged; otherwise chain lane data is bootstrap only.
+    /// Vault balances use the shared ledger rebase rule.
     pub fn apply_chain_refresh(&mut self, refreshed: &TempestPropPool) -> bool {
-        // `vault_snapshot_block` is the block watermark of the whole chain
-        // snapshot delivered by init_one; older snapshots must not roll back
-        // metadata that a newer chain refresh (or maintenance rebuild) applied.
         if refreshed.vault_snapshot_block < self.vault_snapshot_block {
             return false;
         }
@@ -197,17 +195,15 @@ impl TempestPropPool {
         assign_if_changed!(decimals1);
         assign_if_changed!(paused);
         assign_if_changed!(open_taker_access);
-        assign_if_changed!(vault_balance0);
-        assign_if_changed!(vault_balance1);
-        self.vault_snapshot_block = self
-            .vault_snapshot_block
-            .max(refreshed.vault_snapshot_block);
+        changed |= self.rebase_vault(
+            refreshed.vault_snapshot_block,
+            refreshed.vault_balance0,
+            refreshed.vault_balance1,
+        );
         // A applied chain snapshot is also a block-level local watermark; it
         // prevents an older full-pool maintenance rebuild from replacing a
         // newer field-level refresh.
-        self.last_synced_block = self
-            .last_synced_block
-            .max(refreshed.vault_snapshot_block);
+        self.last_synced_block = self.last_synced_block.max(refreshed.vault_snapshot_block);
         self.refresh_virtual_address();
 
         if identity_changed || !has_live_lane {
@@ -233,6 +229,89 @@ impl TempestPropPool {
                 self.pair_sequence = U256::ZERO;
             }
         }
+        changed
+    }
+
+    /// Periodic reconcile owns only the cumulative vault balance. Titan lane,
+    /// event-owned paused/open_taker/lane_fill and deployment metadata are
+    /// intentionally not touched here.
+    pub fn merge_reconcile_snapshot(
+        &mut self,
+        refreshed: &TempestPropPool,
+        snapshot_block: u64,
+    ) -> bool {
+        self.rebase_vault(
+            snapshot_block,
+            refreshed.vault_balance0,
+            refreshed.vault_balance1,
+        )
+    }
+
+    /// Narrow periodic-reconcile entry point: callers may fetch only the two
+    /// `balanceOf(vault)` values at the pinned block.
+    pub fn merge_reconcile_vault(
+        &mut self,
+        vault_balance0: U256,
+        vault_balance1: U256,
+        snapshot_block: u64,
+    ) -> bool {
+        self.rebase_vault(snapshot_block, vault_balance0, vault_balance1)
+    }
+
+    fn rebase_vault(&mut self, snapshot_block: u64, snap0: U256, snap1: U256) -> bool {
+        if snapshot_block == 0 || snapshot_block < self.vault_snapshot_block {
+            return false;
+        }
+        if !self.vault_ledger.is_anchored() {
+            if self.vault_snapshot_block == 0 {
+                let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+                if matches!(
+                    apply,
+                    VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+                ) {
+                    self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
+                    return false;
+                }
+                let (bal0, bal1) = self.vault_ledger.current();
+                let mut changed = false;
+                if self.vault_balance0 != bal0 {
+                    self.vault_balance0 = bal0;
+                    changed = true;
+                }
+                if self.vault_balance1 != bal1 {
+                    self.vault_balance1 = bal1;
+                    changed = true;
+                }
+                self.vault_snapshot_block = self.vault_ledger.anchor_block();
+                return changed;
+            }
+            let anchor_block = self.vault_snapshot_block.max(snapshot_block);
+            self.vault_ledger.anchor_current(
+                anchor_block,
+                self.vault_balance0,
+                self.vault_balance1,
+            );
+            self.vault_snapshot_block = anchor_block;
+            return false;
+        }
+        let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
+        if matches!(
+            apply,
+            VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
+        ) {
+            return false;
+        }
+        let (bal0, bal1) = self.vault_ledger.current();
+        let mut changed = false;
+        if self.vault_balance0 != bal0 {
+            self.vault_balance0 = bal0;
+            changed = true;
+        }
+        if self.vault_balance1 != bal1 {
+            self.vault_balance1 = bal1;
+            changed = true;
+        }
+        self.vault_snapshot_block = self.vault_ledger.anchor_block();
         changed
     }
 
@@ -797,6 +876,23 @@ impl AutomatedMarketMaker for TempestPropPool {
                     } else if token_out == self.token1 {
                         self.vault_balance1 = self.vault_balance1.saturating_sub(amount_out);
                     }
+                    if let Some(block) = log.block_number {
+                        let mut d0 = 0i128;
+                        let mut d1 = 0i128;
+                        if token_in == self.token0 {
+                            d0 = d0.saturating_add(signed_amount(amount_in, true));
+                        } else if token_in == self.token1 {
+                            d1 = d1.saturating_add(signed_amount(amount_in, true));
+                        }
+                        if token_out == self.token0 {
+                            d0 = d0.saturating_add(signed_amount(amount_out, false));
+                        } else if token_out == self.token1 {
+                            d1 = d1.saturating_add(signed_amount(amount_out, false));
+                        }
+                        if d0 != 0 || d1 != 0 {
+                            self.vault_ledger.record(block, d0, d1);
+                        }
+                    }
                 }
             }
         }
@@ -1203,6 +1299,7 @@ mod tests {
         refreshed.open_taker_access = true;
         refreshed.vault_balance0 = U256::from(7u128);
         refreshed.vault_balance1 = U256::from(9u128);
+        refreshed.vault_snapshot_block = 100;
 
         p.apply_chain_refresh(&refreshed);
 
@@ -1361,10 +1458,16 @@ mod tests {
         let mut p = fixture();
         let b0 = p.vault_balance0;
         let b1 = p.vault_balance1;
+        p.vault_ledger.anchor(26_698_503, b0, b1);
+        p.vault_snapshot_block = 26_698_503;
         p.sync(&swapped_log(USDC, WETH, 1_000_000, 646_000_000_000_000))
             .unwrap();
         assert_eq!(p.vault_balance0, b0 + U256::from(1_000_000u64));
         assert_eq!(p.vault_balance1, b1 - U256::from(646_000_000_000_000u64));
+        assert_eq!(
+            p.vault_ledger.current(),
+            (p.vault_balance0, p.vault_balance1)
+        );
         let pause = Log {
             inner: alloy::primitives::Log {
                 address: TEMPEST_VENUE_ADDRESS,

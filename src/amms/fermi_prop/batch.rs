@@ -162,8 +162,13 @@ fn apply(pool: &mut FermiPropPool, snapshot: &FermiBatchSnapshot, index: usize, 
     pool.vault_balances.insert(pool.token_a, snapshot.vault_balances_a[index]);
     pool.vault_balances.insert(pool.token_b, snapshot.vault_balances_b[index]);
     if let BlockId::Number(BlockNumberOrTag::Number(n)) = block {
-        pool.vault_snapshot_block = pool.vault_snapshot_block.max(n);
         pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(n);
+        pool.vault_ledger.anchor(
+            n,
+            snapshot.vault_balances_a[index],
+            snapshot.vault_balances_b[index],
+        );
+        pool.vault_snapshot_block = n;
     }
     pool.max_output = raw.max_output;
     pool.max_output_b = raw.max_output_b;

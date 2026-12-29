@@ -1,12 +1,12 @@
 //! Periodic reconciliation for Ethereum Titan-v2 PropAMM pools.
 //!
-//! The Titan stream owns next-block quote state. This task owns the *other*
-//! chain-derived dynamic fields that are either eventless (caps, params,
-//! listed tokens, asset config) or event-primary but need a periodic repair
-//! path (vault balances after a missed Transfer/Swapped). It deliberately
-//! performs field-level merges: it never replaces a live Titan lane, the
-//! per-block used/consumed overlay, or a protocol's quote identity unless the
-//! protocol identity itself changed.
+//! The Titan stream owns next-block quote state and events own their live
+//! fields. This task reconciles only **eventless changing chain state**
+//! (caps/params/asset config/listed-token mapping) plus the cumulative vault
+//! balance calibration (`snapshot(S) + Σ events(block > S)` via a ledger).
+//! It never writes Titan fields, event-owned fields, static deployment
+//! identity/decimals, or the per-block used/consumed overlay. Field-level
+//! merges are a hard requirement; whole-pool replacement is forbidden.
 //!
 //! The scheduler is one loop with **per-protocol policies**. It must not use
 //! `last_synced_block` as its due timestamp: that watermark is advanced by
@@ -15,22 +15,19 @@
 //! variant is due; there is no fixed 80-pool global batch.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy::eips::BlockId;
 use alloy::network::Network;
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 use crate::amms::amm::{AutomatedMarketMaker, Variant, AMM};
-use crate::amms::fermi_prop::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane};
-use crate::amms::stelaxis_prop::types::{
-    decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisVenue, STELAXIS_BEACON_GENESIS_TS,
-    STELAXIS_SECS_PER_SLOT,
-};
+use crate::amms::stelaxis_prop::types::IStelaxisVenue;
 
 use super::hooks::HookRegistry;
 use super::StateSpace;
@@ -79,6 +76,17 @@ fn next_retry_delay(current: Option<Duration>, interval: Duration) -> (Duration,
     let delay = current.unwrap_or(RECONCILE_RETRY).min(interval);
     let next = delay.saturating_mul(2).min(interval);
     (delay, next)
+}
+
+/// Pin the chain read to a block whose logs have been processed. A raw
+/// `eth_blockNumber` may be ahead of `StateSpace::realtime_head`; stale event
+/// state must not be stamped by a newer chain snapshot.
+fn reconcile_snapshot_block(chain_head: u64, processed_head: u64) -> u64 {
+    if processed_head == 0 {
+        chain_head
+    } else {
+        chain_head.min(processed_head)
+    }
 }
 
 impl Default for PropAmmReconcileConfig {
@@ -141,7 +149,7 @@ pub async fn run_propamm_reconcile_task<N, P>(
 
         for variant in due {
             let interval = config.interval_for(variant);
-            let block = match provider.get_block_number().await {
+            let chain_head = match provider.get_block_number().await {
                 Ok(block) => block,
                 Err(e) => {
                     warn!(
@@ -157,6 +165,11 @@ pub async fn run_propamm_reconcile_task<N, P>(
                     continue;
                 }
             };
+            let processed_head = {
+                let guard = state.read().await;
+                guard.realtime_head.load(Ordering::Relaxed)
+            };
+            let block = reconcile_snapshot_block(chain_head, processed_head);
 
             let mut report = reconcile_variant(variant, block, &state, &provider).await;
             report.affected.sort();
@@ -217,16 +230,12 @@ where
 {
     match variant {
         Variant::FermiPropPool => {
-            let mut report = reconcile_via_batch::<N, P>(variant, block, state, provider).await;
-            let lane = reconcile_fermi_lanes::<N, P>(block, state, provider).await;
-            report.affected.extend(lane.0);
-            report.failed.extend(lane.1);
-            report
+            reconcile_via_batch::<N, P>(variant, block, state, provider).await
         }
         Variant::StelaxisPropPool => reconcile_stelaxis::<N, P>(block, state, provider).await,
         Variant::GoliathPropPool => reconcile_goliath::<N, P>(block, state, provider).await,
-        Variant::TempestPropPool
-        | Variant::KipseliPropPool
+        Variant::TempestPropPool => reconcile_tempest_vault::<N, P>(block, state, provider).await,
+        Variant::KipseliPropPool
         | Variant::TaurusFiPropPool
         | Variant::JoltPropPool
         | Variant::BopAmmPropPool => {
@@ -262,6 +271,9 @@ where
     let input_addresses: Vec<Address> = pools.iter().map(|pool| pool.address()).collect();
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
+    // Shared init_batch is reused as a fetch adapter for the protocols without
+    // a dedicated narrow reader. It runs on clones; merge_* below is the only
+    // write path and ignores every field outside the reconcile scope.
     match variant
         .init_batch::<N, P>(pools.clone(), BlockId::from(block), provider.clone())
         .await
@@ -323,13 +335,7 @@ fn merge_batch_refreshed(existing: &mut AMM, refreshed: &AMM, block: u64) -> boo
             pool.merge_reconcile_snapshot(fresh, block)
         }
         (AMM::TempestPropPool(pool), AMM::TempestPropPool(fresh)) => {
-            // A chain snapshot older than a local event must not roll back
-            // vault/paused/openTaker state.
-            if pool.last_synced_block() > block {
-                false
-            } else {
-                pool.apply_chain_refresh(fresh)
-            }
+            pool.merge_reconcile_snapshot(fresh, block)
         }
         (AMM::KipseliPropPool(pool), AMM::KipseliPropPool(fresh)) => {
             pool.merge_reconcile_snapshot(fresh, block)
@@ -347,11 +353,11 @@ fn merge_batch_refreshed(existing: &mut AMM, refreshed: &AMM, block: u64) -> boo
     }
 }
 
-async fn reconcile_fermi_lanes<N, P>(
+async fn reconcile_stelaxis<N, P>(
     block: u64,
     state: &Arc<RwLock<StateSpace>>,
     provider: &P,
-) -> (Vec<Address>, Vec<Address>)
+) -> ReconcileReport
 where
     N: Network,
     P: Provider<N> + Clone + 'static,
@@ -362,98 +368,7 @@ where
             .state
             .iter()
             .filter_map(|(addr, amm)| match amm.as_ref() {
-                AMM::FermiPropPool(pool) => {
-                    Some((*addr, pool.oracle_address, pool.token_a, pool.token_b))
-                }
-                _ => None,
-            })
-            .collect()
-    };
-    if pools.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let block_id = BlockId::from(block);
-    let mut lanes = HashMap::new();
-    let mut failed = Vec::new();
-    for (addr, oracle, token_a, token_b) in pools {
-        let price_slot = fermi_oracle_price_slot(token_a, token_b);
-        let meta_slot = fermi_oracle_meta_slot(token_a, token_b);
-        let price_word = match provider
-            .get_storage_at(oracle, U256::from_be_bytes(price_slot.0))
-            .block_id(block_id)
-            .await
-        {
-            Ok(word) => word,
-            Err(e) => {
-                warn!(
-                    target: "state_space::propamm_reconcile",
-                    pool = %addr,
-                    error = %e,
-                    "Fermi reconcile: oracle lane price read failed"
-                );
-                failed.push(addr);
-                continue;
-            }
-        };
-        let meta_word = provider
-            .get_storage_at(oracle, U256::from_be_bytes(meta_slot.0))
-            .block_id(block_id)
-            .await
-            .ok();
-        if let Some(lane) = FermiLane::from_v2_slots(price_word, meta_word, 1) {
-            lanes.insert(addr, lane);
-        }
-    }
-
-    let mut guard = state.write().await;
-    let mut affected = Vec::new();
-    for (addr, lane) in lanes {
-        let Some(amm) = guard.get_mut_cow(&addr) else {
-            continue;
-        };
-        let AMM::FermiPropPool(pool) = amm else {
-            continue;
-        };
-        if lane.update_block > pool.lane.update_block && pool.apply_titan_lane(lane, None) {
-            affected.push(addr);
-        }
-    }
-    (affected, failed)
-}
-
-fn stelaxis_slot_from_timestamp(ts: u64) -> Option<u64> {
-    if ts < STELAXIS_BEACON_GENESIS_TS {
-        return None;
-    }
-    let delta = ts - STELAXIS_BEACON_GENESIS_TS;
-    (delta % STELAXIS_SECS_PER_SLOT == 0).then_some(delta / STELAXIS_SECS_PER_SLOT)
-}
-
-async fn reconcile_stelaxis<N, P>(
-    block: u64,
-    state: &Arc<RwLock<StateSpace>>,
-    provider: &P,
-) -> ReconcileReport
-where
-    N: Network,
-    P: Provider<N> + Clone + 'static,
-{
-    let pools: Vec<(Address, Address, Address, Address, u16, Address, Address)> = {
-        let guard = state.read().await;
-        guard
-            .state
-            .iter()
-            .filter_map(|(addr, amm)| match amm.as_ref() {
-                AMM::StelaxisPropPool(pool) => Some((
-                    *addr,
-                    pool.venue,
-                    pool.oracle,
-                    pool.registry,
-                    pool.lane_index,
-                    pool.token0,
-                    pool.token1,
-                )),
+                AMM::StelaxisPropPool(pool) => Some((*addr, pool.venue, pool.token0, pool.token1)),
                 _ => None,
             })
             .collect()
@@ -464,114 +379,124 @@ where
     let block_id = BlockId::from(block);
     let mut upcoming = Vec::new();
     let mut failed = Vec::new();
-
-    for (addr, venue_addr, oracle, registry, lane_index, token0, token1) in pools {
-        let base = stelaxis_lane_slot(oracle, lane_index as u64);
-        let slot1 = B256::from(U256::from_be_slice(base.as_slice()) + U256::from(1u8));
-        let word0 = match provider
-            .get_storage_at(registry, U256::from_be_bytes(base.0))
-            .block_id(block_id)
-            .await
-        {
-            Ok(w) => w,
-            Err(e) => {
-                warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: lane slot0 read failed");
-                failed.push(addr);
-                continue;
-            }
-        };
-        let word1 = match provider
-            .get_storage_at(registry, U256::from_be_bytes(slot1.0))
-            .block_id(block_id)
-            .await
-        {
-            Ok(w) => w,
-            Err(e) => {
-                warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: lane slot1 read failed");
-                failed.push(addr);
-                continue;
-            }
-        };
-        let Some(lane) = decode_stelaxis_lane(word0, word1) else {
-            failed.push(addr);
-            continue;
-        };
+    for (addr, venue_addr, token0, token1) in pools {
         let venue = IStelaxisVenue::new(venue_addr, provider.clone());
-        let paused = match venue.paused().block(block_id).call().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: paused() failed");
-                failed.push(addr);
-                continue;
-            }
-        };
         let mut caps = [U256::ZERO; 2];
-        let mut cap_ok = true;
+        let mut ok = true;
         for (i, token) in [token0, token1].into_iter().enumerate() {
             match venue.outflow(token).block(block_id).call().await {
                 Ok(out) => caps[i] = out.cap,
                 Err(e) => {
-                    warn!(target: "state_space::propamm_reconcile", pool = %addr, error = %e, "Stelaxis reconcile: outflow() failed");
+                    warn!(
+                        target: "state_space::propamm_reconcile",
+                        pool = %addr,
+                        error = %e,
+                        "Stelaxis reconcile: outflow() failed"
+                    );
                     failed.push(addr);
-                    cap_ok = false;
+                    ok = false;
                     break;
                 }
             }
         }
-        if cap_ok {
-            upcoming.push((addr, lane, paused, caps));
+        if ok {
+            upcoming.push((addr, caps));
         }
     }
 
     let mut guard = state.write().await;
     let mut affected = Vec::new();
-    for (addr, lane, paused, caps) in upcoming {
+    for (addr, caps) in upcoming {
         let Some(amm) = guard.get_mut_cow(&addr) else {
             continue;
         };
         let AMM::StelaxisPropPool(pool) = amm else {
             continue;
         };
-        // Older chain metadata must not overwrite a newer snapshot/full rebuild;
-        // an event newer than the pinned block also wins over this snapshot.
-        if block < pool.metadata_snapshot_block || pool.last_synced_block > block {
-            continue;
+        if pool.merge_reconcile_caps(caps, block) {
+            affected.push(addr);
         }
-        let slot = stelaxis_slot_from_timestamp(lane.update_timestamp);
-        let local_block = pool.block_tag & 0xffff_ffff;
-        let chain_block = lane.block_tag & 0xffff_ffff;
-        let same_lane = pool.anchor == lane.anchor
-            && pool.block_tag == lane.block_tag
-            && pool.update_timestamp == lane.update_timestamp
-            && pool.sell_levels == lane.sell_levels
-            && pool.buy_levels == lane.buy_levels;
-        let mut changed = false;
-        if chain_block > local_block
-            || (chain_block == local_block && (!same_lane || pool.quote_slot != slot))
+    }
+    ReconcileReport { affected, failed }
+}
+
+/// Tempest's reconcile scope is only the cumulative vault balance. Fetching
+/// just `balanceOf(vault)` avoids the full `init_batch` path (lane/decimals/
+/// paused/open_taker and deployment metadata are not reconcile-owned).
+async fn reconcile_tempest_vault<N, P>(
+    block: u64,
+    state: &Arc<RwLock<StateSpace>>,
+    provider: &P,
+) -> ReconcileReport
+where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    let pools: Vec<(Address, Address, Address, Address)> = {
+        let guard = state.read().await;
+        guard
+            .state
+            .iter()
+            .filter_map(|(addr, amm)| match amm.as_ref() {
+                AMM::TempestPropPool(pool) => Some((*addr, pool.vault, pool.token0, pool.token1)),
+                _ => None,
+            })
+            .collect()
+    };
+    if pools.is_empty() {
+        return ReconcileReport::default();
+    }
+    let block_id = BlockId::from(block);
+    let mut upcoming = Vec::new();
+    let mut failed = Vec::new();
+    for (addr, vault, token0, token1) in pools {
+        let bal0 = match crate::amms::tempest_prop::batch::fetch_vault_balance::<N, P>(
+            token0, vault, block_id, provider,
+        )
+        .await
         {
-            pool.anchor = lane.anchor;
-            pool.block_tag = lane.block_tag;
-            pool.update_timestamp = lane.update_timestamp;
-            pool.sell_levels = lane.sell_levels;
-            pool.buy_levels = lane.buy_levels;
-            pool.quote_slot = slot;
-            changed = true;
-        }
-        if pool.paused != paused {
-            pool.paused = paused;
-            changed = true;
-        }
-        if pool.outflow_cap_token0 != caps[0] || pool.outflow_cap_token1 != caps[1] {
-            pool.outflow_cap_token0 = caps[0];
-            pool.outflow_cap_token1 = caps[1];
-            changed = true;
-        }
-        pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block);
-        // Make the chain snapshot a block-level watermark too, so a later
-        // maintenance rebuild targeting an older block defers instead of
-        // clobbering this newer field-level refresh.
-        pool.last_synced_block = pool.last_synced_block.max(block);
-        if changed {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %addr,
+                    error = %e,
+                    "Tempest reconcile: vault balance0 read failed"
+                );
+                failed.push(addr);
+                continue;
+            }
+        };
+        let bal1 = match crate::amms::tempest_prop::batch::fetch_vault_balance::<N, P>(
+            token1, vault, block_id, provider,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    target: "state_space::propamm_reconcile",
+                    pool = %addr,
+                    error = %e,
+                    "Tempest reconcile: vault balance1 read failed"
+                );
+                failed.push(addr);
+                continue;
+            }
+        };
+        upcoming.push((addr, bal0, bal1));
+    }
+
+    let mut guard = state.write().await;
+    let mut affected = Vec::new();
+    for (addr, bal0, bal1) in upcoming {
+        let Some(amm) = guard.get_mut_cow(&addr) else {
+            continue;
+        };
+        let AMM::TempestPropPool(pool) = amm else {
+            continue;
+        };
+        if pool.merge_reconcile_vault(bal0, bal1, block) {
             affected.push(addr);
         }
     }
@@ -626,6 +551,7 @@ where
         let AMM::GoliathPropPool(pool) = amm else {
             continue;
         };
+        let before = goliath_hook_stamp(pool);
         let result = if let Some(snapshot) = snapshot {
             pool.apply_snapshot(&snapshot)
         } else {
@@ -633,7 +559,11 @@ where
             Ok(())
         };
         match result {
-            Ok(()) => affected.push(addr),
+            Ok(()) => {
+                if goliath_hook_stamp(pool) != before {
+                    affected.push(addr);
+                }
+            }
             Err(e) => {
                 warn!(
                     target: "state_space::propamm_reconcile",
@@ -648,6 +578,44 @@ where
     ReconcileReport { affected, failed }
 }
 
+#[derive(PartialEq, Eq)]
+struct GoliathHookStamp {
+    pair_listed: bool,
+    vault_address: Address,
+    price_engine_address: Address,
+    cap: Option<U256>,
+    price_min: U256,
+    price_max: U256,
+    price: u128,
+    fee: u64,
+    expiry: u64,
+    quote_slot: Option<u64>,
+    quote_block: Option<u64>,
+    pair_sequence: U256,
+    bal_base: i128,
+    bal_quote: i128,
+}
+
+fn goliath_hook_stamp(pool: &crate::amms::goliath_prop::GoliathPropPool) -> GoliathHookStamp {
+    let (bal_base, bal_quote) = pool.balance_ledger.current_signed();
+    GoliathHookStamp {
+        pair_listed: pool.pair_listed,
+        vault_address: pool.vault_address,
+        price_engine_address: pool.price_engine_address,
+        cap: pool.cap,
+        price_min: pool.price_min,
+        price_max: pool.price_max,
+        price: pool.price,
+        fee: pool.fee,
+        expiry: pool.expiry,
+        quote_slot: pool.quote_slot,
+        quote_block: pool.quote_block,
+        pair_sequence: pool.pair_sequence,
+        bal_base,
+        bal_quote,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +623,7 @@ mod tests {
     use crate::amms::fermi_prop::{FermiLane, FermiPairParams, FermiPropPool};
     use crate::amms::jolt_prop::JoltPropPool;
     use crate::amms::kipseli_prop::{KipseliPropPool, KIPSELI_VENUE_ADDRESS};
+    use crate::amms::stelaxis_prop::StelaxisPropPool;
     use crate::amms::taurusfi_prop::TaurusFiPropPool;
     use crate::amms::tempest_prop::TempestPropPool;
     use alloy::primitives::address;
@@ -716,6 +685,13 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_block_is_pinned_to_processed_head() {
+        assert_eq!(reconcile_snapshot_block(200, 150), 150);
+        assert_eq!(reconcile_snapshot_block(100, 150), 100);
+        assert_eq!(reconcile_snapshot_block(200, 0), 200);
+    }
+
+    #[test]
     fn fermi_merge_preserves_titan_lane_and_older_event_state() {
         let token_a = address!("00000000000000000000000000000000000000a1");
         let token_b = address!("00000000000000000000000000000000000000b2");
@@ -724,6 +700,7 @@ mod tests {
         live.token_a = token_a;
         live.token_b = token_b;
         live.vault_address = vault;
+        live.decimals_a = 6;
         live.lane = FermiLane {
             update_block: 101,
             fair_price_e8: 123,
@@ -743,6 +720,8 @@ mod tests {
         fresh.pair_sequence = U256::from(99u64);
         fresh.pair_params.a = 42;
         fresh.max_output = U256::from(77u64);
+        fresh.decimals_a = 18;
+        fresh.vault_address = Address::with_last_byte(0x99);
         fresh.active = true;
         fresh.vault_balances.insert(token_a, U256::from(11u64));
         fresh.vault_balances.insert(token_b, U256::from(22u64));
@@ -752,25 +731,37 @@ mod tests {
         assert_eq!(live.pair_sequence, U256::from(7u64));
         assert_eq!(live.pair_params.a, 42);
         assert_eq!(live.max_output, U256::from(77u64));
+        assert_eq!(live.decimals_a, 6, "decimals is static metadata");
+        assert_eq!(
+            live.vault_address, vault,
+            "vault address is static metadata"
+        );
         assert_eq!(live.vault_snapshot_block, 100);
         assert_eq!(
             live.vault_balances.get(&token_a).copied(),
             Some(U256::from(11u64))
         );
-        assert!(live.active);
+        assert!(!live.active, "active is event-owned");
+        assert_eq!(live.last_synced_block, 100);
+        let last_trade_before = live.last_trade_word;
 
-        // A later local event must win over an older anchored snapshot.
-        live.last_synced_block = 101;
-        live.vault_balances.insert(token_a, U256::from(5u64));
-        let mut older = fresh.clone();
-        older.vault_balances.insert(token_a, U256::from(999u64));
-        older.max_output = U256::from(88u64);
-        assert!(live.merge_reconcile_snapshot(&older, 100));
+        // A Transfer after the snapshot is kept by the vault ledger; the next
+        // snapshot must not double-count it.
+        assert!(live.vault_ledger.record(101, 5, 0));
+        live.vault_balances.insert(token_a, U256::from(16u64));
+        let mut newer = fresh.clone();
+        newer.vault_balances.insert(token_a, U256::from(16u64));
+        newer.max_output = U256::from(88u64);
+        newer.last_trade_word = U256::from(123_456u64);
+        assert!(live.merge_reconcile_snapshot(&newer, 101));
         assert_eq!(
             live.vault_balances.get(&token_a).copied(),
-            Some(U256::from(5u64))
+            Some(U256::from(16u64))
         );
+        assert_eq!(live.vault_snapshot_block, 101);
         assert_eq!(live.max_output, U256::from(88u64));
+        assert_eq!(live.last_trade_word, last_trade_before);
+        assert_eq!(live.last_synced_block, 100);
 
         // A metadata snapshot older than the accepted watermark is ignored,
         // even for fields that have no event watermark of their own.
@@ -792,8 +783,11 @@ mod tests {
             token_b,
         );
         live.pair_listed = false;
+        live.decimals0 = 6;
+        live.last_synced_block = 101;
         let mut fresh = live.clone();
         fresh.pair_listed = true;
+        fresh.decimals0 = 18;
         fresh.max_balance0 = U256::from(123u64);
         fresh.max_balance1 = U256::from(456u64);
         fresh
@@ -803,6 +797,8 @@ mod tests {
         assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert!(live.pair_listed);
         assert_eq!(live.max_balance0, U256::from(123u64));
+        assert_eq!(live.decimals0, 6, "decimals is static metadata");
+        assert_eq!(live.last_synced_block, 101);
         assert_eq!(live.bal0(), U256::from(1_000u64));
         assert_eq!(live.bal1(), U256::from(2_000u64));
 
@@ -883,6 +879,8 @@ mod tests {
         live.curve_supported = false;
         live.bad_penalty_in_1m = U256::from(11u64);
         live.cap_balance = U256::from(100u64);
+        live.decimals0 = 6;
+        live.venue = Address::with_last_byte(0x11);
         live.last_synced_block = 101;
 
         let mut fresh = live.clone();
@@ -890,13 +888,18 @@ mod tests {
         fresh.curve_supported = true;
         fresh.bad_penalty_in_1m = U256::from(22u64);
         fresh.cap_balance = U256::from(200u64);
+        fresh.decimals0 = 18;
+        fresh.venue = Address::with_last_byte(0x22);
 
         assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert_eq!(live.slippage_a, U256::from(5u64));
         assert!(!live.curve_supported);
         assert_eq!(live.bad_penalty_in_1m, U256::from(11u64));
         assert_eq!(live.cap_balance, U256::from(200u64));
+        assert_eq!(live.decimals0, 6, "decimals is static metadata");
+        assert_eq!(live.venue, Address::with_last_byte(0x11));
         assert_eq!(live.metadata_snapshot_block, 100);
+        assert_eq!(live.last_synced_block, 101);
     }
 
     #[test]
@@ -915,6 +918,9 @@ mod tests {
         live.consumed_block = 100;
         live.vault_balance_base = U256::from(1_000u64);
         live.vault_balance_quote = U256::from(2_000u64);
+        live.decimals_base = 6;
+        live.oracle = Address::with_last_byte(0x33);
+        live.last_synced_block = 101;
 
         let mut fresh = live.clone();
         fresh.sell_weights = [9u64; 5];
@@ -926,6 +932,8 @@ mod tests {
         fresh.vault_balance_base = U256::from(111u64);
         fresh.vault_balance_quote = U256::from(222u64);
         fresh.vault_snapshot_block = 100;
+        fresh.decimals_base = 18;
+        fresh.oracle = Address::with_last_byte(0x44);
 
         assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert_eq!(live.quote_slot, Some(7));
@@ -938,6 +946,9 @@ mod tests {
         assert_eq!(live.vault_balance_base, U256::from(111u64));
         assert_eq!(live.vault_balance_quote, U256::from(222u64));
         assert_eq!(live.vault_snapshot_block, 100);
+        assert_eq!(live.decimals_base, 6, "decimals is static metadata");
+        assert_eq!(live.oracle, Address::with_last_byte(0x33));
+        assert_eq!(live.last_synced_block, 101);
 
         let mut ancient = fresh.clone();
         ancient.sell_weights = [1u64; 5];
@@ -957,23 +968,31 @@ mod tests {
         live.lane_slot = Some(1);
         live.lane_block = Some(100);
         live.mid_scaled = U256::from(500u64);
+        live.decimals0 = 6;
+        live.vault = Address::with_last_byte(0x55);
         let mut fresh = live.clone();
         fresh.mid_scaled = U256::from(999u64);
+        fresh.paused = true;
+        fresh.decimals0 = 18;
+        fresh.vault = Address::with_last_byte(0x66);
         fresh.vault_balance0 = U256::from(11u64);
         fresh.vault_balance1 = U256::from(22u64);
         fresh.vault_snapshot_block = 100;
 
-        assert!(live.apply_chain_refresh(&fresh));
+        assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert_eq!(live.mid_scaled, U256::from(500u64));
         assert_eq!(live.vault_balance0, U256::from(11u64));
         assert_eq!(live.vault_balance1, U256::from(22u64));
         assert_eq!(live.vault_snapshot_block, 100);
-        assert_eq!(live.last_synced_block, 100);
+        assert_eq!(live.last_synced_block, 0);
+        assert!(!live.paused, "paused is event-owned");
+        assert_eq!(live.decimals0, 6, "decimals is static metadata");
+        assert_eq!(live.vault, Address::with_last_byte(0x55));
 
         let mut ancient = live.clone();
         ancient.vault_snapshot_block = 99;
         ancient.paused = !live.paused;
-        assert!(!live.apply_chain_refresh(&ancient));
+        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
         assert_eq!(live.vault_balance0, U256::from(11u64));
     }
 
@@ -982,13 +1001,20 @@ mod tests {
         let base = address!("00000000000000000000000000000000000000a1");
         let mut live = BopAmmPropPool::new(BOPAMM_VENUE_ADDRESS, base, BOPAMM_USDC_ADDRESS);
         live.last_synced_block = 101;
+        live.decimals0 = 6;
+        live.venue = Address::with_last_byte(0x77);
         assert!(!live.paused);
         let mut fresh = live.clone();
         fresh.paused = true;
+        fresh.decimals0 = 18;
+        fresh.venue = Address::with_last_byte(0x88);
 
         let _ = live.merge_reconcile_snapshot(&fresh, 100);
         assert!(!live.paused);
+        assert_eq!(live.decimals0, 6, "decimals is static metadata");
+        assert_eq!(live.venue, Address::with_last_byte(0x77));
         assert_eq!(live.metadata_snapshot_block, 100);
+        assert_eq!(live.last_synced_block, 101);
     }
 
     #[test]
@@ -1014,5 +1040,30 @@ mod tests {
         let mut ancient = changed.clone();
         ancient.tick_size = live.tick_size.saturating_add(99);
         assert!(!live.merge_reconcile_snapshot(&ancient, 99));
+    }
+
+    #[test]
+    fn stelaxis_reconcile_only_updates_outflow_caps() {
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let mut live = StelaxisPropPool::new(Address::ZERO, token_a, token_b);
+        live.paused = true;
+        live.last_synced_block = 101;
+        live.anchor = 7;
+        live.block_tag = 8;
+        live.quote_slot = Some(9);
+
+        assert!(live.merge_reconcile_caps([U256::from(1u64), U256::from(2u64)], 100));
+        assert_eq!(live.outflow_cap_token0, U256::from(1u64));
+        assert_eq!(live.outflow_cap_token1, U256::from(2u64));
+        assert!(live.paused, "paused is event-owned");
+        assert_eq!(live.last_synced_block, 101);
+        assert_eq!(live.anchor, 7);
+        assert_eq!(live.block_tag, 8);
+        assert_eq!(live.quote_slot, Some(9));
+        assert_eq!(live.metadata_snapshot_block, 100);
+
+        assert!(!live.merge_reconcile_caps([U256::from(3u64), U256::from(4u64)], 99));
+        assert_eq!(live.outflow_cap_token0, U256::from(1u64));
     }
 }
