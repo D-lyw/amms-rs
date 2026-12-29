@@ -294,6 +294,12 @@ eth_getCode 为空**，两地址从 block 68366609/68366610（2026-08-19）才�
   maintenance 全量重建是异常兜底。若未来确实要把某个事件字段纳入 periodic repair，必须单独列出并给它自己的字段级事件水位，不能复用 `last_synced_block`。
 - **静态身份**：初始化和 maintenance 之外不周期写入、不参与 merge；共享 batch 适配器即使读取到也直接丢弃；不为这些地址/decimals 建水位。
 - **像 UniswapV3 一样**：UniswapV3 的 `slot0/liquidity/ticks` 由事件更新，`token/decimals/fee/tickSpacing` 只初始化；本框架同样不为“Titan/事件/静态身份”做周期刷新。
+- **读取适配器边界**：Fermi/Kipseli/TaurusFi/Jolt/BopAmm 仍复用共享
+  `init_batch` 作为读取适配器（只操作克隆，未列入字段不写回）。这些读取本身如果
+  失败（RPC、静态配置校验、TaurusFi 链上 lane 无法解码、Kipseli 未支持的曲线
+  配置等），该池本轮会记 `failed` 并进入退避重试；不会改变 live 状态。Stelaxis/
+  Tempest/Goliath 已有专用窄读取。若后续要求 RPC 也严格只读子集，需要为这五个
+  协议拆窄读取函数。
 - **vault 的“特殊”含义**：vault 余额本身受事件增量维护，但绝对余额需要周期快照校准。校准规则是
   `balance(current) = snapshot(S) + Σ events(block > S)`；事件增量进 ledger，快照做 rebase，
   不能用 `last_synced_block` 做 gate，也不能拿旧快照覆盖较新事件。
