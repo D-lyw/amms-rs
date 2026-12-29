@@ -838,8 +838,8 @@ impl<N, P> StateSpaceManager<N, P> {
                 .clone()
                 .unwrap_or_else(|| {
                     let mut config = PropAmmReconcileConfig::default();
-                    // Preserve the historical TitanPammStreamConfig knob for
-                    // Fermi's chain-lane fallback when no explicit PropAMM
+                    // Preserve the historical TitanPammStreamConfig knob as
+                    // Fermi's reconcile interval when no explicit PropAMM
                     // policy was supplied.
                     if let Some(titan) = &titan_config {
                         config.set_interval(

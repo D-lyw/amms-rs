@@ -335,6 +335,20 @@ impl BopAmmPropPool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
+        // Static deployment identity is not reconciled.
+        if self.venue != refreshed.venue
+            || self.pricing != refreshed.pricing
+            || self.registry != refreshed.registry
+            || self.usdc != refreshed.usdc
+            || self.token0 != refreshed.token0
+            || self.token1 != refreshed.token1
+            || self.base_token != refreshed.base_token
+            || self.asset_id != refreshed.asset_id
+            || self.decimals0 != refreshed.decimals0
+            || self.decimals1 != refreshed.decimals1
+        {
+            return false;
+        }
         let mut changed = false;
         let config_changed = self.tick_size != refreshed.tick_size
             || self.lot_size != refreshed.lot_size

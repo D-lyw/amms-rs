@@ -670,7 +670,15 @@ impl TaurusFiPropPool {
             return false;
         }
         let mut changed = false;
-        if self.token_base != refreshed.token_base || self.token_quote != refreshed.token_quote {
+        if self.venue != refreshed.venue
+            || self.oracle != refreshed.oracle
+            || self.registry != refreshed.registry
+            || self.vault != refreshed.vault
+            || self.token_base != refreshed.token_base
+            || self.token_quote != refreshed.token_quote
+            || self.decimals_base != refreshed.decimals_base
+            || self.decimals_quote != refreshed.decimals_quote
+        {
             return false;
         }
 

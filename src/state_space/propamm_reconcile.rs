@@ -334,9 +334,6 @@ fn merge_batch_refreshed(existing: &mut AMM, refreshed: &AMM, block: u64) -> boo
         (AMM::FermiPropPool(pool), AMM::FermiPropPool(fresh)) => {
             pool.merge_reconcile_snapshot(fresh, block)
         }
-        (AMM::TempestPropPool(pool), AMM::TempestPropPool(fresh)) => {
-            pool.merge_reconcile_snapshot(fresh, block)
-        }
         (AMM::KipseliPropPool(pool), AMM::KipseliPropPool(fresh)) => {
             pool.merge_reconcile_snapshot(fresh, block)
         }
@@ -700,7 +697,6 @@ mod tests {
         live.token_a = token_a;
         live.token_b = token_b;
         live.vault_address = vault;
-        live.decimals_a = 6;
         live.lane = FermiLane {
             update_block: 101,
             fair_price_e8: 123,
@@ -720,8 +716,6 @@ mod tests {
         fresh.pair_sequence = U256::from(99u64);
         fresh.pair_params.a = 42;
         fresh.max_output = U256::from(77u64);
-        fresh.decimals_a = 18;
-        fresh.vault_address = Address::with_last_byte(0x99);
         fresh.active = true;
         fresh.vault_balances.insert(token_a, U256::from(11u64));
         fresh.vault_balances.insert(token_b, U256::from(22u64));
@@ -731,7 +725,6 @@ mod tests {
         assert_eq!(live.pair_sequence, U256::from(7u64));
         assert_eq!(live.pair_params.a, 42);
         assert_eq!(live.max_output, U256::from(77u64));
-        assert_eq!(live.decimals_a, 6, "decimals is static metadata");
         assert_eq!(
             live.vault_address, vault,
             "vault address is static metadata"
@@ -783,11 +776,9 @@ mod tests {
             token_b,
         );
         live.pair_listed = false;
-        live.decimals0 = 6;
         live.last_synced_block = 101;
         let mut fresh = live.clone();
         fresh.pair_listed = true;
-        fresh.decimals0 = 18;
         fresh.max_balance0 = U256::from(123u64);
         fresh.max_balance1 = U256::from(456u64);
         fresh
@@ -797,7 +788,6 @@ mod tests {
         assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert!(live.pair_listed);
         assert_eq!(live.max_balance0, U256::from(123u64));
-        assert_eq!(live.decimals0, 6, "decimals is static metadata");
         assert_eq!(live.last_synced_block, 101);
         assert_eq!(live.bal0(), U256::from(1_000u64));
         assert_eq!(live.bal1(), U256::from(2_000u64));
@@ -879,7 +869,6 @@ mod tests {
         live.curve_supported = false;
         live.bad_penalty_in_1m = U256::from(11u64);
         live.cap_balance = U256::from(100u64);
-        live.decimals0 = 6;
         live.venue = Address::with_last_byte(0x11);
         live.last_synced_block = 101;
 
@@ -888,15 +877,12 @@ mod tests {
         fresh.curve_supported = true;
         fresh.bad_penalty_in_1m = U256::from(22u64);
         fresh.cap_balance = U256::from(200u64);
-        fresh.decimals0 = 18;
-        fresh.venue = Address::with_last_byte(0x22);
 
         assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert_eq!(live.slippage_a, U256::from(5u64));
         assert!(!live.curve_supported);
         assert_eq!(live.bad_penalty_in_1m, U256::from(11u64));
         assert_eq!(live.cap_balance, U256::from(200u64));
-        assert_eq!(live.decimals0, 6, "decimals is static metadata");
         assert_eq!(live.venue, Address::with_last_byte(0x11));
         assert_eq!(live.metadata_snapshot_block, 100);
         assert_eq!(live.last_synced_block, 101);
@@ -918,7 +904,6 @@ mod tests {
         live.consumed_block = 100;
         live.vault_balance_base = U256::from(1_000u64);
         live.vault_balance_quote = U256::from(2_000u64);
-        live.decimals_base = 6;
         live.oracle = Address::with_last_byte(0x33);
         live.last_synced_block = 101;
 
@@ -932,8 +917,6 @@ mod tests {
         fresh.vault_balance_base = U256::from(111u64);
         fresh.vault_balance_quote = U256::from(222u64);
         fresh.vault_snapshot_block = 100;
-        fresh.decimals_base = 18;
-        fresh.oracle = Address::with_last_byte(0x44);
 
         assert!(live.merge_reconcile_snapshot(&fresh, 100));
         assert_eq!(live.quote_slot, Some(7));
@@ -946,7 +929,6 @@ mod tests {
         assert_eq!(live.vault_balance_base, U256::from(111u64));
         assert_eq!(live.vault_balance_quote, U256::from(222u64));
         assert_eq!(live.vault_snapshot_block, 100);
-        assert_eq!(live.decimals_base, 6, "decimals is static metadata");
         assert_eq!(live.oracle, Address::with_last_byte(0x33));
         assert_eq!(live.last_synced_block, 101);
 
@@ -979,7 +961,11 @@ mod tests {
         fresh.vault_balance1 = U256::from(22u64);
         fresh.vault_snapshot_block = 100;
 
-        assert!(live.merge_reconcile_snapshot(&fresh, 100));
+        assert!(live.merge_reconcile_vault(
+            fresh.vault_balance0,
+            fresh.vault_balance1,
+            100
+        ));
         assert_eq!(live.mid_scaled, U256::from(500u64));
         assert_eq!(live.vault_balance0, U256::from(11u64));
         assert_eq!(live.vault_balance1, U256::from(22u64));
@@ -992,7 +978,11 @@ mod tests {
         let mut ancient = live.clone();
         ancient.vault_snapshot_block = 99;
         ancient.paused = !live.paused;
-        assert!(!live.merge_reconcile_snapshot(&ancient, 99));
+        assert!(!live.merge_reconcile_vault(
+            ancient.vault_balance0,
+            ancient.vault_balance1,
+            99
+        ));
         assert_eq!(live.vault_balance0, U256::from(11u64));
     }
 
@@ -1001,17 +991,13 @@ mod tests {
         let base = address!("00000000000000000000000000000000000000a1");
         let mut live = BopAmmPropPool::new(BOPAMM_VENUE_ADDRESS, base, BOPAMM_USDC_ADDRESS);
         live.last_synced_block = 101;
-        live.decimals0 = 6;
         live.venue = Address::with_last_byte(0x77);
         assert!(!live.paused);
         let mut fresh = live.clone();
         fresh.paused = true;
-        fresh.decimals0 = 18;
-        fresh.venue = Address::with_last_byte(0x88);
 
         let _ = live.merge_reconcile_snapshot(&fresh, 100);
         assert!(!live.paused);
-        assert_eq!(live.decimals0, 6, "decimals is static metadata");
         assert_eq!(live.venue, Address::with_last_byte(0x77));
         assert_eq!(live.metadata_snapshot_block, 100);
         assert_eq!(live.last_synced_block, 101);
@@ -1065,5 +1051,39 @@ mod tests {
 
         assert!(!live.merge_reconcile_caps([U256::from(3u64), U256::from(4u64)], 99));
         assert_eq!(live.outflow_cap_token0, U256::from(1u64));
+    }
+
+    #[test]
+    fn reconcile_refuses_changed_static_identity() {
+        let token_a = address!("00000000000000000000000000000000000000a1");
+        let token_b = address!("00000000000000000000000000000000000000b2");
+        let vault = address!("00000000000000000000000000000000000000c3");
+        let mut live = FermiPropPool::default();
+        live.token_a = token_a;
+        live.token_b = token_b;
+        live.vault_address = vault;
+        live.oracle_address = Address::with_last_byte(0x11);
+        live.router_address = Address::with_last_byte(0x22);
+        live.pair_params.a = 5;
+        live.decimals_a = 6;
+        live.vault_balances.insert(token_a, U256::from(100u64));
+
+        let mut fresh = live.clone();
+        fresh.vault_address = Address::with_last_byte(0x99);
+        fresh.pair_params.a = 9;
+        fresh.vault_balances.insert(token_a, U256::from(999u64));
+
+        assert!(!live.merge_reconcile_snapshot(&fresh, 100));
+        assert_eq!(live.pair_params.a, 5);
+        assert_eq!(
+            live.vault_balances.get(&token_a).copied(),
+            Some(U256::from(100u64))
+        );
+
+        let mut changed_decimals = live.clone();
+        changed_decimals.decimals_a = 18;
+        changed_decimals.pair_params.a = 9;
+        assert!(!live.merge_reconcile_snapshot(&changed_decimals, 100));
+        assert_eq!(live.pair_params.a, 5);
     }
 }

@@ -813,6 +813,18 @@ impl FermiPropPool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
+        // Deployment identity is fixed for a constructed pool; reconcile must
+        // not apply params/balances fetched from a different oracle or vault.
+        if self.router_address != refreshed.router_address
+            || self.oracle_address != refreshed.oracle_address
+            || self.vault_address != refreshed.vault_address
+            || self.token_a != refreshed.token_a
+            || self.token_b != refreshed.token_b
+            || self.decimals_a != refreshed.decimals_a
+            || self.decimals_b != refreshed.decimals_b
+        {
+            return false;
+        }
         let mut changed = false;
 
         macro_rules! assign_if_changed {

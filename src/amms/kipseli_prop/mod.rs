@@ -718,11 +718,19 @@ impl KipseliPropPool {
         if snapshot_block < self.metadata_snapshot_block {
             return false;
         }
-        // quote_engine/tokens are the StateSpace key; static identity is not
-        // refreshed by reconcile.
-        if self.quote_engine != refreshed.quote_engine
+        // Static deployment identity is not refreshed by reconcile; a changed
+        // wrapper/engine/adjuster/vault must go through maintenance/restart.
+        if self.venue != refreshed.venue
+            || self.prop_amm != refreshed.prop_amm
+            || self.quote_wrapper != refreshed.quote_wrapper
+            || self.quote_engine != refreshed.quote_engine
+            || self.adjuster != refreshed.adjuster
+            || self.vault != refreshed.vault
+            || self.oracle != refreshed.oracle
             || self.token0 != refreshed.token0
             || self.token1 != refreshed.token1
+            || self.decimals0 != refreshed.decimals0
+            || self.decimals1 != refreshed.decimals1
         {
             return false;
         }

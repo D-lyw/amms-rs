@@ -351,6 +351,8 @@ impl JoltPropPool {
             || self.vault_address != refreshed.vault_address
             || self.token0 != refreshed.token0
             || self.token1 != refreshed.token1
+            || self.decimals0 != refreshed.decimals0
+            || self.decimals1 != refreshed.decimals1
         {
             return false;
         }

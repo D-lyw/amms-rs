@@ -232,21 +232,6 @@ impl TempestPropPool {
         changed
     }
 
-    /// Periodic reconcile owns only the cumulative vault balance. Titan lane,
-    /// event-owned paused/open_taker/lane_fill and deployment metadata are
-    /// intentionally not touched here.
-    pub fn merge_reconcile_snapshot(
-        &mut self,
-        refreshed: &TempestPropPool,
-        snapshot_block: u64,
-    ) -> bool {
-        self.rebase_vault(
-            snapshot_block,
-            refreshed.vault_balance0,
-            refreshed.vault_balance1,
-        )
-    }
-
     /// Narrow periodic-reconcile entry point: callers may fetch only the two
     /// `balanceOf(vault)` values at the pinned block.
     pub fn merge_reconcile_vault(
