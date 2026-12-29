@@ -49,6 +49,7 @@ Implements fully-replicated swap calculation logic for each supported protocol. 
 | **Kipseli PropAMM** | Ethereum mainnet, USDC pairs | Titan lane tier-integral quote + inventory path skew ([docs](docs/kipseli_prop/README.md)) |
 | **bopAMM PropAMM** | Ethereum mainnet, asset/USDC direct pairs | Multi-maker discrete ladder (storage FIFO + k-way merge, per-maker minLots); Titan stateOverride + MakerFill same-block deduction ([docs](docs/bopamm_prop/README.md)) |
 | **TaurusFi (Tokka) propAMM** | Ethereum mainnet, getPool base/quote pairs | 5-level integer ladder; Titan lane word (buy8/sell8 capacity bytes); vault balance via ERC20 Transfer; same-block consumed from Swapped ([docs](docs/taurusfi_prop/README.md)) |
+| **Metric propAMM** | Ethereum mainnet, bin-based around oracle reference | Anchored/PriceProvider quote models + bin SwapMath (exact-in/exact-out); Titan v2 oracle stateOverride + dedicated 30s provider/oracle reconcile ([docs](docs/metric_prop_internal.md)) |
 
 ---
 
@@ -99,7 +100,7 @@ All pool variants are wrapped in a single `AMM` enum via a declarative macro for
 | **Pending sync worker** | Drains the priority queue of resync/async-update tasks with canonical-head gating, exponential backoff, and in-flight dedup. |
 | **Drift probe** | Round-robin background task comparing local state snapshots against on-chain readings; enqueues corrections on mismatch. |
 | **Maintenance coverage** | Oldest-first periodic full resync to catch non-event-driven drift (governance changes, rate accrual). |
-| **Non-event sync services** | Periodic background tasks refreshing parameters that change without emitting events: Balancer rates/fees, Curve rates/price_scale, Fluid DEX limits/centerPrice, Slipstream dynamic fee config, Rocket Pool redemption state, Pendle `sy_exchange_rate`, Caliber propAMM ladders. |
+| **Non-event sync services** | Periodic background tasks refreshing parameters that change without emitting events: Balancer rates/fees, Curve rates/price_scale, Fluid DEX limits/centerPrice, Slipstream dynamic fee config, Rocket Pool redemption state, Pendle `sy_exchange_rate`, Caliber propAMM ladders, Metric propAMM oracle/provider state (default 30s, configurable). |
 | **Snapshot** | JSON serialization/deserialization of the entire state space for persistence across restarts. |
 | **Hooks** | `StateHook<T>` callbacks invoked on every state change with affected pool addresses. |
 

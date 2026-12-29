@@ -41,6 +41,7 @@ pub mod goliath_prop;
 pub mod liquidity_gate;
 pub mod metadex_basic;
 pub mod metadex_slipstream_v3;
+pub mod metric_prop;
 pub mod kipseli_prop;
 pub mod jolt_prop;
 pub mod stelaxis_prop;

@@ -20,6 +20,7 @@ use crate::amms::kipseli_prop::factory::KipseliPropFactory;
 use crate::amms::jolt_prop::factory::JoltPropFactory;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
+use crate::amms::metric_prop::factory::MetricPropFactory;
 use crate::amms::pancake_infinity::factory::PancakeInfinityFactory;
 use crate::amms::pancake_v2::PancakeV2Factory;
 use crate::amms::pancake_v3::PancakeV3Factory;
@@ -206,6 +207,12 @@ impl Variant {
                 )
                 .await
             }
+            Variant::MetricPropPool => {
+                crate::amms::metric_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
             Variant::KipseliPropPool => {
                 crate::amms::kipseli_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
@@ -334,6 +341,12 @@ impl Variant {
             }
             Variant::TempestPropPool => {
                 crate::amms::tempest_prop::batch::init_batch::<N, _>(
+                    amms, to_block, provider,
+                )
+                .await
+            }
+            Variant::MetricPropPool => {
+                crate::amms::metric_prop::batch::init_batch::<N, _>(
                     amms, to_block, provider,
                 )
                 .await
@@ -472,7 +485,8 @@ factory!(
     GoliathPropFactory,
     StelaxisPropFactory,
     TaurusFiPropFactory,
-    TempestPropFactory
+    TempestPropFactory,
+    MetricPropFactory
 );
 
 #[derive(Default)]

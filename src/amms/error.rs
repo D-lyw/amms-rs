@@ -5,7 +5,10 @@ use crate::amms::{
 };
 
 use super::{erc_4626::ERC4626VaultError, uniswap_v2::UniswapV2Error, uniswap_v3::UniswapV3Error};
-use alloy::{primitives::FixedBytes, transports::TransportErrorKind};
+use alloy::{
+    primitives::{Address, FixedBytes},
+    transports::TransportErrorKind,
+};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -71,6 +74,8 @@ pub enum AMMError {
     TokenOutDoesNotExist,
     #[error("SwapExactOut not supported for this AMM")]
     UnsupportedSwapExactOut,
+    #[error("Unsupported Provider {provider}: {reason}")]
+    UnsupportedProvider { provider: Address, reason: String },
 }
 
 #[derive(Error, Debug)]

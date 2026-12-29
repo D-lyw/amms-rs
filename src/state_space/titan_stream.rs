@@ -12,11 +12,15 @@
 //! - **price-levels 流 v2**(WS `pamm_price_levels_v2` / RPC `titan_getPammBooks`):
 //!   Titan 预报价梯子(`Simulated` = EVM 实测,`Interpolated` = 线性插值),每条消息为
 //!   完整快照、最新者胜;**不参与状态同步**,仅供交叉验证/机会发现。
+//! - **WS 代理**：设置 `HTTPS_PROXY`/`ALL_PROXY` 时 overrides/price-levels 连接走
+//!   HTTP CONNECT 或 SOCKS5（无认证），`NO_PROXY` 可排除 host；HTTP 快照/reqwest
+//!   由 reqwest 自身读取同一组 env。直连 Titan 推送可能滞后，生产建议按需配置。
 //!
 //! 消费方(如 `fermi_prop`)以 `Arc<TitanOverridesSnapshot>` 拿到最新状态,按 slot 版本
 //! 更新本地 lane/余额缓存并触发下游变化检测。
 
 use std::collections::HashMap;
+use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +30,230 @@ use async_stream::stream;
 use futures::{SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use thiserror::Error;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async,
+    tungstenite::{
+        client::IntoClientRequest, handshake::client::Response, protocol::Message, Error as WsError,
+    },
+    MaybeTlsStream, WebSocketStream,
+};
 use tracing::{debug, error, info, warn};
+
+type TitanWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn proxy_error(message: impl Into<String>) -> WsError {
+    WsError::Io(io::Error::new(io::ErrorKind::Other, message.into()))
+}
+
+fn no_proxy_matches_value(host: &str, raw: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    for entry in raw.split(',') {
+        let mut entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        if let Some((h, port)) = entry.rsplit_once(':') {
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                entry = h.to_string();
+            }
+        }
+        let entry = entry.trim_start_matches('.');
+        if host == entry || host.ends_with(&format!(".{entry}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn no_proxy_matches(host: &str) -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    no_proxy_matches_value(host, &raw)
+}
+
+fn proxy_for_url(target: &reqwest::Url) -> Option<reqwest::Url> {
+    let host = target.host_str()?;
+    if no_proxy_matches(host) {
+        return None;
+    }
+    let keys: &[&str] = if target.scheme() == "wss" {
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let raw = keys
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))?;
+    reqwest::Url::parse(raw.trim()).ok()
+}
+
+async fn connect_http_tunnel(
+    proxy: &reqwest::Url,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, WsError> {
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| proxy_error("HTTP proxy host missing"))?;
+    let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(WsError::Io)?;
+    let authority = format!("{host}:{port}");
+    let request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(WsError::Io)?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await.map_err(WsError::Io)?;
+        if n == 0 {
+            return Err(proxy_error("HTTP proxy closed during CONNECT"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buf[..pos]);
+            let status_line = headers.lines().next().unwrap_or_default();
+            let code = status_line.split_whitespace().nth(1).unwrap_or_default();
+            if code != "200" {
+                return Err(proxy_error(format!(
+                    "HTTP proxy CONNECT failed: {status_line}"
+                )));
+            }
+            return Ok(stream);
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(proxy_error("HTTP proxy CONNECT response too large"));
+        }
+    }
+}
+
+async fn connect_socks5_tunnel(
+    proxy: &reqwest::Url,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, WsError> {
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| proxy_error("SOCKS5 proxy host missing"))?;
+    let proxy_port = proxy.port_or_known_default().unwrap_or(1080);
+    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(WsError::Io)?;
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(WsError::Io)?;
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .await
+        .map_err(WsError::Io)?;
+    if greeting != [0x05, 0x00] {
+        return Err(proxy_error(
+            "SOCKS5 proxy requires authentication or is not SOCKS5",
+        ));
+    }
+    if host.len() > 255 {
+        return Err(proxy_error("SOCKS5 target host too long"));
+    }
+    let mut request = Vec::with_capacity(7 + host.len());
+    request.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await.map_err(WsError::Io)?;
+
+    let mut reply = [0u8; 4];
+    stream.read_exact(&mut reply).await.map_err(WsError::Io)?;
+    if reply[0] != 0x05 || reply[1] != 0x00 {
+        return Err(proxy_error(format!(
+            "SOCKS5 CONNECT failed: reply={:?}",
+            reply
+        )));
+    }
+    let address_len = match reply[3] {
+        0x01 => 4,
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await.map_err(WsError::Io)?;
+            len[0] as usize
+        }
+        0x04 => 16,
+        other => {
+            return Err(proxy_error(format!(
+                "SOCKS5 CONNECT unknown address type: {other}"
+            )))
+        }
+    };
+    let mut remain = vec![0u8; address_len + 2];
+    stream.read_exact(&mut remain).await.map_err(WsError::Io)?;
+    Ok(stream)
+}
+
+/// Titan WS 连接。存在 `HTTPS_PROXY`/`ALL_PROXY`（HTTP CONNECT 或 SOCKS5）时走代理，
+/// 否则保持原来的直连；`NO_PROXY` 可排除 host。代理认证暂不支持。
+async fn connect_ws_stream(ws_url: &str) -> Result<(TitanWsStream, Response), WsError> {
+    let target = match reqwest::Url::parse(ws_url) {
+        Ok(url) => url,
+        Err(_) => return connect_async(ws_url).await,
+    };
+    let Some(proxy) = proxy_for_url(&target) else {
+        return connect_async(ws_url).await;
+    };
+    if !proxy.username().is_empty() || proxy.password().is_some() {
+        warn!(
+            target: "state_space::titan_stream",
+            "Titan WS proxy credentials are not supported; falling back to direct connection"
+        );
+        return connect_async(ws_url).await;
+    }
+    let Some(host) = target.host_str() else {
+        return connect_async(ws_url).await;
+    };
+    let Some(port) = target.port_or_known_default() else {
+        return connect_async(ws_url).await;
+    };
+    let tunnel = match proxy.scheme() {
+        "http" => connect_http_tunnel(&proxy, host, port).await?,
+        "socks5" | "socks5h" => connect_socks5_tunnel(&proxy, host, port).await?,
+        scheme => {
+            warn!(
+                target: "state_space::titan_stream",
+                scheme,
+                "unsupported Titan WS proxy scheme; falling back to direct connection"
+            );
+            return connect_async(ws_url).await;
+        }
+    };
+    debug!(
+        target: "state_space::titan_stream",
+        proxy_scheme = proxy.scheme(),
+        proxy_host = proxy.host_str().unwrap_or_default(),
+        host,
+        port,
+        "using proxy for Titan WS"
+    );
+    let request = ws_url.into_client_request()?;
+    client_async_tls_with_config(request, tunnel, None, None).await
+}
 
 // ============================================================================
 // 常量
@@ -38,8 +264,7 @@ pub const BEACON_GENESIS_TS: u64 = 1_606_824_023;
 /// 主网 slot 时长(秒)。
 pub const SECS_PER_SLOT: u64 = 12;
 /// 默认 state overrides v2 WS 端点（区域 data 主机；`ap.`/`us.` 前缀可替换）。
-pub const DEFAULT_OVERRIDES_WS_URL: &str =
-    "wss://eu.data.titanbuilder.xyz/ws/pamm_quote_stream_v2";
+pub const DEFAULT_OVERRIDES_WS_URL: &str = "wss://eu.data.titanbuilder.xyz/ws/pamm_quote_stream_v2";
 /// 默认 state overrides v2 JSON-RPC 端点（区域 data 主机）。
 pub const DEFAULT_OVERRIDES_RPC_URL: &str = "https://eu.data.titanbuilder.xyz/data";
 /// 默认 price-levels v2 WS 端点（不参与状态同步，仅测试/交叉检查）。
@@ -186,12 +411,10 @@ impl TitanOverridesSnapshot {
                 snapshot.slot = snapshot.venues.iter().filter_map(|v| v.slot).max();
             }
             if snapshot.block_number.is_none() {
-                snapshot.block_number =
-                    snapshot.venues.iter().filter_map(|v| v.block_number).max();
+                snapshot.block_number = snapshot.venues.iter().filter_map(|v| v.block_number).max();
             }
             if snapshot.timestamp_ns.is_none() {
-                snapshot.timestamp_ns =
-                    snapshot.venues.iter().filter_map(|v| v.timestamp_ns).max();
+                snapshot.timestamp_ns = snapshot.venues.iter().filter_map(|v| v.timestamp_ns).max();
             }
             return Ok(snapshot);
         }
@@ -291,7 +514,9 @@ fn parse_pamm_overrides(payload: &Value) -> Option<TitanPammOverrides> {
     (!accounts.is_empty()).then_some(TitanPammOverrides { accounts })
 }
 
-fn parse_accounts(inner: &serde_json::Map<String, Value>) -> HashMap<Address, TitanAccountOverride> {
+fn parse_accounts(
+    inner: &serde_json::Map<String, Value>,
+) -> HashMap<Address, TitanAccountOverride> {
     let mut accounts = HashMap::new();
     for (key, spec) in inner {
         let Ok(account) = Address::from_str(key) else {
@@ -612,7 +837,7 @@ pub fn subscribe_overrides_stream(
                 Err(e) => warn!("titan overrides rpc snapshot failed: {}", e),
             }
 
-            let mut socket = match connect_async(&config.ws_url).await {
+            let mut socket = match connect_ws_stream(&config.ws_url).await {
                 Ok((socket, _)) => {
                     info!(ws_url = %config.ws_url, "Connected to Titan pAMM quote stream");
                     socket
@@ -1013,7 +1238,7 @@ pub fn subscribe_price_levels_stream(
                 Err(e) => warn!("titan price levels rpc snapshot failed: {}", e),
             }
 
-            let mut socket = match connect_async(&config.ws_url).await {
+            let mut socket = match connect_ws_stream(&config.ws_url).await {
                 Ok((socket, _)) => {
                     info!(ws_url = %config.ws_url, "Connected to Titan pAMM price levels stream");
                     socket
@@ -1391,10 +1616,7 @@ mod tests {
         assert_eq!(snapshot.venues.len(), 1);
         let venue = &snapshot.venues[0];
         assert_eq!(venue.maker.as_deref(), Some("Fermi"));
-        assert_eq!(
-            venue.quote_address,
-            Address::from_str(quote).unwrap()
-        );
+        assert_eq!(venue.quote_address, Address::from_str(quote).unwrap());
         assert_eq!(venue.priced_addresses.len(), 1);
         assert_eq!(venue.asset_pairs.len(), 1);
         assert_eq!(
@@ -1418,7 +1640,9 @@ mod tests {
         assert_eq!(eoa.nonce, Some(0x9361));
         assert_eq!(snapshot.slot, Some(15918450));
         assert_eq!(snapshot.block_number, Some(26677872));
-        assert!(snapshot.per_pamm.contains_key(&Address::from_str(quote).unwrap()));
+        assert!(snapshot
+            .per_pamm
+            .contains_key(&Address::from_str(quote).unwrap()));
     }
 
     #[test]
@@ -1504,5 +1728,25 @@ mod tests {
         assert_eq!(book.bids.len(), 1);
         assert_eq!(book.asks.len(), 1);
         assert!(book.bids[0].price.contains("2365.04"));
+    }
+
+    #[test]
+    fn no_proxy_matching_handles_domains_wildcards_and_ports() {
+        assert!(no_proxy_matches_value(
+            "eu.data.titanbuilder.xyz",
+            "eu.data.titanbuilder.xyz"
+        ));
+        assert!(no_proxy_matches_value("a.example.com", ".example.com"));
+        assert!(no_proxy_matches_value("a.example.com", "example.com"));
+        assert!(no_proxy_matches_value("anything", "*"));
+        assert!(no_proxy_matches_value(
+            "eu.data.titanbuilder.xyz",
+            "eu.data.titanbuilder.xyz:443"
+        ));
+        assert!(!no_proxy_matches_value("notexample.com", "example.com"));
+        assert!(!no_proxy_matches_value(
+            "eu.data.titanbuilder.xyz",
+            "ethereum-mainnet.core.chainstack.com"
+        ));
     }
 }

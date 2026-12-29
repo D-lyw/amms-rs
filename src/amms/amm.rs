@@ -15,6 +15,7 @@ use crate::amms::fluid_dex::FluidDexPool;
 use crate::amms::goliath_prop::GoliathPropPool;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
+use crate::amms::metric_prop::MetricPropPool;
 use crate::amms::kipseli_prop::KipseliPropPool;
 use crate::amms::jolt_prop::JoltPropPool;
 use crate::amms::pancake_infinity::PancakeInfinityPool;
@@ -361,4 +362,5 @@ amm!(
     StelaxisPropPool,
     TaurusFiPropPool,
     TempestPropPool,
+    MetricPropPool,
 );

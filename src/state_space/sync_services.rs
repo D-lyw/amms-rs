@@ -6,7 +6,7 @@ use alloy::providers::Provider;
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolValue};
 use futures::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -24,9 +24,19 @@ use crate::amms::binaryfi_prop::{BinaryFiPropPool, Snapshot};
 use crate::amms::curve_ng::{CurveNGFactory, ICurveNGStableSwap};
 use crate::amms::elfomo_prop::types::OrderbookSnapshot;
 use crate::amms::elfomo_prop::ElfomoFiPropPool;
+use crate::amms::error::AMMError;
 use crate::amms::fluid_dex::{
     DexReservesResolver, FluidDexPeriodicSnapshot, FluidDexPool, FluidDexT1, FluidLiquidity,
     ICenterPrice, PoolWithReserves, FLUID_DEX_RESOLVER,
+};
+use crate::amms::metric_prop::provider::{
+    fetch_anchored_source, fetch_source_paused, MetricPriceProvider, MetricPriceProviderModel,
+    MetricSourceModel,
+};
+use crate::amms::metric_prop::reconcile::{
+    advance_chain_freshness, fetch_mutable_price_provider, fetch_oracle_readings,
+    fetch_price_guards, merge_oracle_readings, merge_price_guards, merge_provider_config,
+    merge_source_paused, MetricFeedKey,
 };
 use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
@@ -1616,5 +1626,395 @@ pub async fn start_elfomo_prop_sync_task<N, P>(
         } else {
             interval
         };
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MetricReconcileStats {
+    pub pools: usize,
+    pub provider_refreshes: usize,
+    pub provider_changes: usize,
+    pub oracle_reading_changes: usize,
+    pub guard_changes: usize,
+    pub paused_changes: usize,
+    pub target_block_time_advances: usize,
+    pub errors: usize,
+}
+
+impl MetricReconcileStats {
+    pub fn changed(&self) -> bool {
+        self.provider_changes > 0
+            || self.oracle_reading_changes > 0
+            || self.guard_changes > 0
+            || self.paused_changes > 0
+            || self.target_block_time_advances > 0
+    }
+}
+
+struct MetricProviderJob {
+    pool_address: Address,
+    immutable_price_provider: Address,
+    provider: MetricPriceProvider,
+    provider_config_block: u64,
+    model_supported: bool,
+}
+
+struct MetricProviderFetch {
+    pool_address: Address,
+    stored_provider: Option<Address>,
+    provider: MetricPriceProvider,
+}
+
+/// 判断一个 Metric pool 是否需要检查/刷新 provider 侧状态。
+///
+/// - mutable 模式（immutablePriceProvider == 0）：provider 地址可能在 slot3
+///   变化，需要每轮读 slot3；旧模型是标准模板且地址未变时不再抓参数；
+/// - AnchoredPriceProvider：source pointer / `MUTABLE_PARAMS` 需要探测；
+/// - 其余 immutable 模式模板参数视为不可变，只在 provider 地址变化时刷新。
+async fn maybe_refresh_metric_provider<N, P>(
+    job: MetricProviderJob,
+    provider: P,
+    block_id: BlockId,
+) -> Result<Option<MetricProviderFetch>, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    let mutable = job.immutable_price_provider == Address::ZERO;
+    let active = if mutable {
+        fetch_mutable_price_provider(&provider, job.pool_address, block_id).await?
+    } else {
+        job.immutable_price_provider
+    };
+    let active_changed = active != job.provider.address;
+    let mut source_changed = false;
+
+    let need_full = match &job.provider.model {
+        MetricPriceProviderModel::PriceProviderV1(_)
+        | MetricPriceProviderModel::NoExpiryHalfSpread(_) => active_changed,
+        MetricPriceProviderModel::AnchoredPriceProvider(config) => {
+            if active_changed {
+                true
+            } else {
+                let latest_source =
+                    fetch_anchored_source(active, provider.clone(), block_id).await?;
+                source_changed = latest_source != config.source;
+                source_changed || config.mutable_params
+            }
+        }
+        MetricPriceProviderModel::Unsupported(_) => active_changed,
+    };
+
+    if !need_full {
+        return Ok(None);
+    }
+
+    let new_provider =
+        MetricPriceProvider::fetch(active, job.pool_address, provider, block_id).await?;
+    let accept = new_provider.model.is_supported()
+        || !job.model_supported
+        || active_changed
+        || source_changed;
+    if !accept {
+        warn!(
+            target: "state_space::metric_prop_sync",
+            pool = %job.pool_address,
+            provider = %active,
+            provider_config_block = job.provider_config_block,
+            "Metric provider refresh returned Unsupported for a still-supported model; keeping previous state"
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(MetricProviderFetch {
+        pool_address: job.pool_address,
+        stored_provider: mutable.then_some(active),
+        provider: new_provider,
+    }))
+}
+
+/// 读取 canonical 块时间戳；失败返回 None（不影响 provider/oracle 部分）。
+async fn fetch_metric_block_timestamp<N, P>(provider: &P, block: u64) -> Option<u64>
+where
+    N: Network,
+    P: Provider<N>,
+{
+    let header: Result<serde_json::Value, _> = provider
+        .raw_request(
+            "eth_getBlockByNumber".into(),
+            (alloy::eips::BlockNumberOrTag::Number(block), false),
+        )
+        .await;
+    header
+        .ok()?
+        .get("timestamp")?
+        .as_str()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+}
+
+/// 一次性执行 Metric 的 provider/oracle 对账：读取在锁外，合并只持短写锁。
+///
+/// 注意：这里**不更新** `last_synced_block`，也不修改 slot0/bins/binTotals/
+/// `venue_sequences`。池状态继续由事件 Resync 与通用 maintenance coverage 管理。
+pub async fn reconcile_metric_pools_once<N, P>(
+    state: &Arc<RwLock<StateSpace>>,
+    provider: &P,
+) -> Result<MetricReconcileStats, AMMError>
+where
+    N: Network,
+    P: Provider<N> + Clone,
+{
+    // 没有 Metric 池时不做任何 RPC（该任务在 builder 中默认启用，不能给
+    // 其他链/其他协议增加每 30s 一次的 head/block 请求）。
+    if !state
+        .read()
+        .await
+        .state
+        .values()
+        .any(|amm| matches!(amm.as_ref(), AMM::MetricPropPool(_)))
+    {
+        return Ok(MetricReconcileStats::default());
+    }
+
+    let block = provider
+        .get_block_number()
+        .await
+        .map_err(|e| AMMError::Msg(format!("metric reconcile: storage head query failed: {e}")))?;
+    let block_id = BlockId::Number(block.into());
+    let block_timestamp = fetch_metric_block_timestamp(provider, block).await;
+
+    let mut stats = MetricReconcileStats::default();
+
+    // --- Phase 1: 读锁收集 provider 刷新任务（不克隆整池） ---
+    let jobs: Vec<MetricProviderJob> = {
+        let guard = state.read().await;
+        guard
+            .state
+            .values()
+            .filter_map(|amm| {
+                let AMM::MetricPropPool(pool) = amm.as_ref() else {
+                    return None;
+                };
+                stats.pools += 1;
+                if block < pool.provider_config_block {
+                    return None;
+                }
+                let anchored = matches!(
+                    pool.provider.model,
+                    MetricPriceProviderModel::AnchoredPriceProvider(_)
+                );
+                // Anchored 需要探测 source pointer/mutable params；mutable 模式
+                // 还需要检查 slot3 是否被换 provider。
+                if !anchored && pool.immutables.immutable_price_provider != Address::ZERO {
+                    return None;
+                }
+                Some(MetricProviderJob {
+                    pool_address: pool.pool_address,
+                    immutable_price_provider: pool.immutables.immutable_price_provider,
+                    provider: pool.provider.clone(),
+                    provider_config_block: pool.provider_config_block,
+                    model_supported: pool.provider.model.is_supported(),
+                })
+            })
+            .collect()
+    };
+
+    // --- Phase 2: 锁外并发刷新 provider（最多 8 个并发，避免逐池串行 RPC） ---
+    let job_results: Vec<(Address, Result<Option<MetricProviderFetch>, AMMError>)> =
+        futures::stream::iter(jobs.into_iter().map(|job| {
+            let provider = provider.clone();
+            async move {
+                let pool_address = job.pool_address;
+                let result = maybe_refresh_metric_provider::<N, P>(job, provider, block_id).await;
+                (pool_address, result)
+            }
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    // --- Phase 3: 短写锁合并 provider；每池水位独立 ---
+    if !job_results.is_empty() {
+        let mut write_guard = state.write().await;
+        for (address, result) in job_results {
+            match result {
+                Ok(Some(fetch)) => {
+                    stats.provider_refreshes += 1;
+                    if let Some(AMM::MetricPropPool(pool)) =
+                        write_guard.get_mut_cow(&fetch.pool_address)
+                    {
+                        if merge_provider_config(pool, fetch.provider, fetch.stored_provider, block)
+                        {
+                            stats.provider_changes += 1;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    stats.errors += 1;
+                    warn!(
+                        target: "state_space::metric_prop_sync",
+                        pool = %address,
+                        error = %e,
+                        "Metric provider refresh failed"
+                    );
+                }
+            }
+        }
+    }
+
+    // --- Phase 4: 读锁收集当前 provider 的 oracle feeds / paused 目标 ---
+    let mut all_addresses: Vec<Address> = Vec::new();
+    let mut feed_keys: HashSet<MetricFeedKey> = HashSet::new();
+    let mut paused_targets: Vec<(Address, Address)> = Vec::new();
+    {
+        let guard = state.read().await;
+        for amm in guard.state.values() {
+            let AMM::MetricPropPool(pool) = amm.as_ref() else {
+                continue;
+            };
+            all_addresses.push(pool.pool_address);
+            for (oracle, feed_id) in pool.provider.model.oracle_inputs() {
+                feed_keys.insert(MetricFeedKey { oracle, feed_id });
+            }
+            // provider 配置/完整 fetch 已包含 paused 时，同一块不重复读。
+            if block > pool.provider_config_block {
+                if let MetricPriceProviderModel::AnchoredPriceProvider(config) =
+                    &pool.provider.model
+                {
+                    if config.source_model.paused_guard_supported() {
+                        if let MetricSourceModel::CompressedOracleMidSpread(source_model) =
+                            &config.source_model
+                        {
+                            paused_targets.push((pool.pool_address, source_model.address));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if all_addresses.is_empty() {
+        return Ok(stats);
+    }
+
+    // --- Phase 5: 锁外读取 oracle feed / priceGuard / source paused ---
+    let feed_vec: Vec<MetricFeedKey> = feed_keys.iter().copied().collect();
+    let guard_pairs: Vec<(Address, B256)> = feed_vec
+        .iter()
+        .map(|key| (key.oracle, key.feed_id))
+        .collect();
+    let readings = if feed_vec.is_empty() {
+        HashMap::new()
+    } else {
+        fetch_oracle_readings(provider, block_id, &feed_vec).await
+    };
+    let guards = if guard_pairs.is_empty() {
+        HashMap::new()
+    } else {
+        fetch_price_guards(provider, block_id, &guard_pairs).await
+    };
+    let paused_results: Vec<(Address, Address, Result<bool, AMMError>)> =
+        futures::stream::iter(paused_targets.into_iter().map(|(pool_address, source)| {
+            let provider = provider.clone();
+            async move {
+                let result =
+                    fetch_source_paused::<N, P>(source, pool_address, provider, block_id).await;
+                (pool_address, source, result)
+            }
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    // --- Phase 6: 短写锁合并（只写 provider 侧字段 + target_block_time） ---
+    let mut write_guard = state.write().await;
+    for address in all_addresses {
+        let Some(AMM::MetricPropPool(pool)) = write_guard.get_mut_cow(&address) else {
+            continue;
+        };
+        if let Some(timestamp) = block_timestamp {
+            if advance_chain_freshness(pool, block, timestamp) {
+                stats.target_block_time_advances += 1;
+            }
+        }
+        stats.oracle_reading_changes += merge_oracle_readings(pool, &readings);
+        stats.guard_changes += merge_price_guards(pool, &guards, block);
+    }
+    for (address, source, result) in paused_results {
+        match result {
+            Ok(paused) => {
+                if let Some(AMM::MetricPropPool(pool)) = write_guard.get_mut_cow(&address) {
+                    if merge_source_paused(pool, source, paused, block) {
+                        stats.paused_changes += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                stats.errors += 1;
+                warn!(
+                    target: "state_space::metric_prop_sync",
+                    pool = %address,
+                    error = %e,
+                    "Metric source paused refresh failed"
+                );
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Metric propAMM 专属周期对账任务。
+///
+/// 只处理事件与 Titan 都覆盖不到的定制状态：
+/// - oracle feed 读数（CompressedOracleV1 / PythOracle / ChainlinkOracle）；
+/// - oracle `priceGuard`；
+/// - provider 参数 / source pointer / per-pool paused；
+/// - canonical block timestamp → `target_block_time`（Titan 断流时仍能判断 stale）。
+///
+/// 池 slot0 / bins / binTotals / fees / pause 继续走池事件 Resync +
+/// 通用 maintenance coverage；本任务不更新 `last_synced_block`，也不动
+/// `venue_sequences`。默认间隔 30s，独立于全局 maintenance interval。
+pub async fn start_metric_prop_sync_task<N, P>(
+    state: Arc<RwLock<StateSpace>>,
+    provider: P,
+    interval: Duration,
+) where
+    N: Network,
+    P: Provider<N> + Clone + 'static,
+{
+    const MAX_RECONCILE_BACKOFF: Duration = Duration::from_secs(300);
+    let mut next_sleep = startup_delay_with_jitter(interval, "metric_prop");
+    loop {
+        sleep(next_sleep).await;
+        match reconcile_metric_pools_once::<N, P>(&state, &provider).await {
+            Ok(stats) => {
+                next_sleep = interval;
+                if stats.changed() || stats.errors > 0 {
+                    debug!(
+                        target: "state_space::metric_prop_sync",
+                        pools = stats.pools,
+                        provider_refreshes = stats.provider_refreshes,
+                        provider_changes = stats.provider_changes,
+                        oracle_reading_changes = stats.oracle_reading_changes,
+                        guard_changes = stats.guard_changes,
+                        paused_changes = stats.paused_changes,
+                        target_block_time_advances = stats.target_block_time_advances,
+                        errors = stats.errors,
+                        "Metric provider/oracle reconcile applied"
+                    );
+                }
+            }
+            Err(e) => {
+                next_sleep = next_sleep.saturating_mul(2).min(MAX_RECONCILE_BACKOFF);
+                warn!(
+                    target: "state_space::metric_prop_sync",
+                    error = %e,
+                    next_sleep_secs = next_sleep.as_secs(),
+                    "Metric provider/oracle reconcile failed; backing off"
+                );
+            }
+        }
     }
 }

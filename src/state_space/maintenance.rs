@@ -822,6 +822,13 @@ impl<N, P> StateSpaceManager<N, P> {
                         deferred_addresses.push((address, existing.last_synced_block()));
                         continue;
                     }
+                    if let (AMM::MetricPropPool(fresh), AMM::MetricPropPool(existing_pool)) =
+                        (&mut pool, existing.as_ref())
+                    {
+                        // RPC 窗口内 Titan/reconcile 可能已更新报价侧字段；保留
+                        // 这些实时状态，只用本次链上快照替换池 storage。
+                        fresh.merge_realtime(existing_pool);
+                    }
                 }
                 pool.set_last_synced_block(canonical);
                 guard.insert_amm(pool);
@@ -1196,6 +1203,11 @@ impl<N, P> StateSpaceManager<N, P> {
                         .last_synced_block()
                         .max(local_amm.last_synced_block());
                     local_amm.set_last_synced_block(keep);
+                    if let (AMM::MetricPropPool(fresh), AMM::MetricPropPool(existing_pool)) =
+                        (&mut local_amm, existing)
+                    {
+                        fresh.merge_realtime(existing_pool);
+                    }
                 }
                 guard.insert_amm(local_amm);
                 Ok(PendingExecutionOutcome::Applied)
@@ -1290,6 +1302,11 @@ impl<N, P> StateSpaceManager<N, P> {
                         return Ok(PendingExecutionOutcome::DeferredStale(
                             existing.last_synced_block(),
                         ));
+                    }
+                    if let (AMM::MetricPropPool(fresh), AMM::MetricPropPool(existing_pool)) =
+                        (&mut synced, existing)
+                    {
+                        fresh.merge_realtime(existing_pool);
                     }
                 }
                 guard.insert_amm(synced);

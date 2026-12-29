@@ -76,6 +76,13 @@ Titan WS snapshot (target block N, stateDiff)
 - 同 `storage_slots_at` 形态的 bulk-SLOAD eth_call 5 次：
   0.329 / 0.364 / 0.378 / 0.433 / 0.711 s；
 - 因此一个 block 一次 bulk 读取通常 < 消息间隔的 10% 左右。
+- 2026-12-29 复测：本机直连 Titan WS 出现低频/陈旧推送（约 0.5 msg/s，block
+  停在旧值），显式 HTTP 代理下同一流约 9–10 msg/s、block 紧跟链头。仓库 Titan
+  WS 客户端已支持 `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`（HTTP CONNECT / SOCKS5
+  无认证）。本机同一 7897 端口实测 HTTP CONNECT 推送约 162 条/19s、SOCKS5
+  约 12 条/19s，Titan 侧优先用 `HTTPS_PROXY=http://...`。若只代理 Titan，请把
+  Ethereum RPC host 加入 `NO_PROXY`，否则 Chainstack HTTP RPC 也会走代理、
+  `eth_call` 延迟上升。
 
 ### 2.3 当前接受的简化与残留风险
 

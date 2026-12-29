@@ -248,6 +248,13 @@ const DEFAULT_CALIBER_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// （价格种子）+ Router `ElfomoTrade`（金库增量），本任务只作低频纠错兜底：
 /// 45s 兼顾 RPC 限流与漂移窗口上界；显式 `with_elfomo_sync_interval` 优先。
 const DEFAULT_ELFOMO_RECONCILE_INTERVAL: Duration = Duration::from_secs(45);
+/// Metric propAMM 专属 provider/oracle 对账默认间隔（30s）。
+///
+/// 只刷新事件/Titan 覆盖不到的 provider 侧动态状态（oracle 读数、priceGuard、
+/// source pointer / paused、provider 参数），不负责池 slot0/bins。30s 是 Titan
+/// 断流时本地 staleness 兜底与 RPC 负载的折中；显式
+/// `with_metric_reconcile_interval` 可覆盖。
+const DEFAULT_METRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogSource {
@@ -2367,6 +2374,9 @@ pub struct StateSpaceBuilder<N, P> {
     /// Dedicated interval for ElfomoFi propAMM orderbook re-anchor
     /// (L1 updatePrices 事件断流时的最后兜底)。
     pub elfomo_sync_interval: Option<Duration>,
+    /// Dedicated interval for Metric propAMM provider/oracle reconciliation
+    /// (events/Titan 不覆盖的 provider 侧动态状态)。
+    pub metric_reconcile_interval: Option<Duration>,
     pub pending_sync_worker_interval: Duration,
     pub drift_probe_interval: Duration,
     pub maintenance_interval: Option<Duration>,
@@ -2410,6 +2420,7 @@ where
             caliber_reconcile_interval: None,
             binaryfi_sync_interval: None,
             elfomo_sync_interval: None,
+            metric_reconcile_interval: None,
             pending_sync_worker_interval: DEFAULT_PENDING_SYNC_WORKER_INTERVAL,
             drift_probe_interval: DEFAULT_DRIFT_PROBE_INTERVAL,
             maintenance_interval: None,
@@ -2563,6 +2574,18 @@ where
     pub fn with_elfomo_sync_interval(self, interval: Duration) -> StateSpaceBuilder<N, P> {
         StateSpaceBuilder {
             elfomo_sync_interval: Some(interval),
+            ..self
+        }
+    }
+
+    /// Set a dedicated interval for Metric propAMM provider/oracle reconciliation.
+    ///
+    /// 事件 Resync 与通用 maintenance coverage 仍负责池 slot0/bins；本任务只
+    /// 刷新 oracle 读数、priceGuard、source pointer / per-pool paused 与 provider
+    /// 参数。未显式设置时取 [`DEFAULT_METRIC_RECONCILE_INTERVAL`]（30s）。
+    pub fn with_metric_reconcile_interval(self, interval: Duration) -> StateSpaceBuilder<N, P> {
+        StateSpaceBuilder {
+            metric_reconcile_interval: Some(interval),
             ..self
         }
     }
@@ -3079,6 +3102,20 @@ where
             ));
         }
 
+        // Metric propAMM: 专属 provider/oracle 对账（默认 30s，可独立配置）。
+        // 池 slot0/bins 仍走事件 Resync + 通用 maintenance coverage；本任务只
+        // 刷新 oracle 读数、priceGuard、source pointer / paused 与 provider 参数。
+        if let Some(interval) = self
+            .metric_reconcile_interval
+            .or(Some(DEFAULT_METRIC_RECONCILE_INTERVAL))
+        {
+            tokio::spawn(sync_services::start_metric_prop_sync_task(
+                state_space.clone(),
+                self.provider.clone(),
+                interval,
+            ));
+        }
+
         Ok(StateSpaceManager {
             realtime_ws_endpoints: self.realtime_ws_endpoints,
             realtime_head,
@@ -3155,6 +3192,9 @@ impl StateSpace {
         if let AMM::GoliathPropPool(pool) = &mut amm {
             pool.attach_processed_head(self.realtime_head.clone());
         }
+        if let AMM::MetricPropPool(pool) = &mut amm {
+            pool.attach_processed_head(self.realtime_head.clone());
+        }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
         self.state.insert(amm.address(), Arc::new(amm));
         if is_curve_legacy {
@@ -3187,6 +3227,9 @@ impl StateSpace {
                 pool.attach_processed_head(head.clone());
             }
             if let AMM::GoliathPropPool(pool) = Arc::make_mut(amm) {
+                pool.attach_processed_head(head.clone());
+            }
+            if let AMM::MetricPropPool(pool) = Arc::make_mut(amm) {
                 pool.attach_processed_head(head.clone());
             }
         }
