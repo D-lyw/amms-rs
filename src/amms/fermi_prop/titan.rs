@@ -21,9 +21,7 @@ use alloy::primitives::Address;
 
 use crate::state_space::titan_stream::{TitanOverridesSnapshot, TitanVenue};
 
-use super::{
-    fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane, FermiPropPool,
-};
+use super::{fermi_oracle_meta_slot, fermi_oracle_price_slot, FermiLane, FermiPropPool};
 
 /// 单次快照应用到单池的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -75,8 +73,8 @@ pub fn apply_titan_snapshot(
         outcome.fermi_venue_updates += 1;
 
         // pair sequence：与 assetPairs 一一对应；同 slot 多次更新靠它单调推进。
-        let sequence = pair_index(venue, pool)
-            .and_then(|idx| venue.pair_sequences.get(idx).copied());
+        let sequence =
+            pair_index(venue, pool).and_then(|idx| venue.pair_sequences.get(idx).copied());
         if let Some(seq) = sequence {
             if seq <= pool.pair_sequence {
                 outcome.sequence_drops += 1;
@@ -106,9 +104,7 @@ pub fn apply_titan_snapshot(
                     lane
                 }),
             None => Some(FermiLane {
-                update_block: venue
-                    .block_number
-                    .unwrap_or(pool.lane.update_block),
+                update_block: venue.block_number.unwrap_or(pool.lane.update_block),
                 flag: 1,
                 fair_price_e8,
                 a: pool.pair_params.a as u64,
@@ -158,7 +154,9 @@ mod tests {
     }
 
     fn meta_word(a: u64, b: u16, update_block: u64) -> U256 {
-        (U256::from(b) << U256::from(192)) | (U256::from(a) << U256::from(64)) | U256::from(update_block)
+        (U256::from(b) << U256::from(192))
+            | (U256::from(a) << U256::from(64))
+            | U256::from(update_block)
     }
 
     fn snapshot_with_lane(
@@ -221,7 +219,8 @@ mod tests {
     fn newer_block_updates_same_slot() {
         let mut pool = pool_fixture();
         apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677872, 1));
-        let outcome = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 26677873, 2));
+        let outcome =
+            apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 26677873, 2));
         assert_eq!(outcome.lanes_applied, 1);
         assert_eq!(pool.lane.fair_price_e8, 242375000000);
         assert_eq!(pool.lane.update_block, 26677873);
@@ -231,7 +230,8 @@ mod tests {
     fn older_block_is_rejected_but_sequence_is_checked_first() {
         let mut pool = pool_fixture();
         apply_titan_snapshot(&mut pool, &snapshot_with_lane(242375000000, 26677874, 2));
-        let outcome = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677873, 3));
+        let outcome =
+            apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677873, 3));
         assert_eq!(outcome.lanes_applied, 0);
         assert_eq!(outcome.stale_rejected, 1);
         assert_eq!(pool.lane.fair_price_e8, 242375000000);
@@ -241,7 +241,8 @@ mod tests {
     fn same_slot_sequence_updates_are_applied_in_order() {
         let mut pool = pool_fixture();
         let first = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096470, 26677872, 1));
-        let second = apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096471, 26677872, 2));
+        let second =
+            apply_titan_snapshot(&mut pool, &snapshot_with_lane(242374096471, 26677872, 2));
         assert_eq!(first.lanes_applied, 1);
         assert_eq!(second.lanes_applied, 1);
         assert_eq!(pool.lane.fair_price_e8, 242374096471);

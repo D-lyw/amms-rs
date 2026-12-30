@@ -19,10 +19,10 @@ use crate::amms::{
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 
-use super::types::{FermiDeployment, IFermiEngine, IFermiEngine::TokenPair};
-use super::{fermi_virtual_address, FermiPropPool};
 #[cfg(test)]
 use super::fermi_lane_index;
+use super::types::{FermiDeployment, IFermiEngine, IFermiEngine::TokenPair};
+use super::{fermi_virtual_address, FermiPropPool};
 
 // ============================================================================
 // FermiPropFactory
@@ -266,11 +266,7 @@ mod tests {
         assert_eq!(pool.token_b, usdc);
         assert_eq!(
             pool.virtual_address,
-            fermi_virtual_address(
-                crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS,
-                weth,
-                usdc
-            )
+            fermi_virtual_address(crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS, weth, usdc)
         );
         assert_eq!(pool.lane_index, fermi_lane_index(weth, usdc));
         assert!(pool.active);

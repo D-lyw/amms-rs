@@ -124,7 +124,9 @@ pub fn decode_stelaxis_lane(slot0: U256, slot1: U256) -> Option<StelaxisLaneStat
     let anchor_word: U256 = payload & U256::from(u64::MAX);
     let anchor = anchor_word.to::<u64>();
     let block_word: U256 = payload >> 64usize;
-    let block_tag = block_word.to::<u64>();
+    // block_word is 152 bits after shifting payload; the top 88 bits must be
+    // zero. A malformed/high-bit lane must fail closed, not panic.
+    let block_tag = u64::try_from(block_word).ok()?;
 
     let mut sell_levels = [StelaxisLevel::default(); STELAXIS_LEVELS_PER_SIDE];
     let mut buy_levels = [StelaxisLevel::default(); STELAXIS_LEVELS_PER_SIDE];
@@ -294,5 +296,23 @@ mod tests {
         let (w0, w1) = encode_stelaxis_lane(&lane);
         assert_eq!(w0, slot0);
         assert_eq!(w1, slot1);
+    }
+
+    #[test]
+    fn decode_rejects_high_bits_in_block_word() {
+        let lane = StelaxisLaneState {
+            update_timestamp: 1,
+            anchor: 2,
+            block_tag: 3,
+            sell_levels: [Default::default(); STELAXIS_LEVELS_PER_SIDE],
+            buy_levels: [Default::default(); STELAXIS_LEVELS_PER_SIDE],
+        };
+        let (slot0, slot1) = encode_stelaxis_lane(&lane);
+        assert!(decode_stelaxis_lane(slot0, slot1).is_some());
+        let malformed = slot0 | (U256::from(1u8) << 128usize);
+        assert!(
+            decode_stelaxis_lane(malformed, slot1).is_none(),
+            "high bits in the 152-bit block word must be rejected, not truncated"
+        );
     }
 }

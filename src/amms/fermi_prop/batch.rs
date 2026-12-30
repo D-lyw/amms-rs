@@ -15,20 +15,16 @@ use alloy::{
 };
 use tracing::warn;
 
-use crate::amms::{
-    amm::AMM,
-    error::AMMError,
-    evm_storage::storage_slots_at_chunked,
-};
+use crate::amms::{amm::AMM, error::AMMError, evm_storage::storage_slots_at_chunked};
 
 use super::{
-    FermiCurveSegment, FermiLane, FermiPairParams, FermiPropPool,
     types::{
-        FermiBatchCurveSegment, FermiBatchPairParams, FermiBatchSnapshot, GetFermiPropStateBatchRequest,
         fermi_last_trade_slot, fermi_oracle_lane_base_slot, fermi_oracle_max_output_slot,
-        fermi_oracle_meta_slot, fermi_oracle_price_slot, fermi_virtual_address, IFermiEngine,
-        IFermiERC20,
+        fermi_oracle_meta_slot, fermi_oracle_price_slot, fermi_virtual_address,
+        FermiBatchCurveSegment, FermiBatchPairParams, FermiBatchSnapshot,
+        GetFermiPropStateBatchRequest, IFermiERC20, IFermiEngine,
     },
+    FermiCurveSegment, FermiLane, FermiPairParams, FermiPropPool,
 };
 
 struct RawPoolState {
@@ -124,13 +120,8 @@ where
         fermi_oracle_max_output_slot(pool.token_a),
         fermi_oracle_max_output_slot(pool.token_b),
     ];
-    let values = storage_slots_at_chunked::<N, P>(
-        provider,
-        pool.oracle_address,
-        &slots,
-        block,
-    )
-    .await?;
+    let values =
+        storage_slots_at_chunked::<N, P>(provider, pool.oracle_address, &slots, block).await?;
     if values.len() != 2 {
         return Err(AMMError::Msg(format!(
             "fermi: maxOutput returned {} values, expected 2",
@@ -245,7 +236,13 @@ where
     Ok((snapshot, raw))
 }
 
-fn apply(pool: &mut FermiPropPool, snapshot: &FermiBatchSnapshot, index: usize, raw: &RawPoolState, block: BlockId) {
+fn apply(
+    pool: &mut FermiPropPool,
+    snapshot: &FermiBatchSnapshot,
+    index: usize,
+    raw: &RawPoolState,
+    block: BlockId,
+) {
     pool.oracle_address = snapshot.oracle;
     pool.vault_address = snapshot.vault;
     pool.virtual_address = fermi_virtual_address(snapshot.oracle, pool.token_a, pool.token_b);
@@ -253,8 +250,10 @@ fn apply(pool: &mut FermiPropPool, snapshot: &FermiBatchSnapshot, index: usize, 
     pool.active = snapshot.active[index];
     pool.decimals_a = snapshot.decimals_a[index];
     pool.decimals_b = snapshot.decimals_b[index];
-    pool.vault_balances.insert(pool.token_a, snapshot.vault_balances_a[index]);
-    pool.vault_balances.insert(pool.token_b, snapshot.vault_balances_b[index]);
+    pool.vault_balances
+        .insert(pool.token_a, snapshot.vault_balances_a[index]);
+    pool.vault_balances
+        .insert(pool.token_b, snapshot.vault_balances_b[index]);
     if let BlockId::Number(BlockNumberOrTag::Number(n)) = block {
         pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(n);
         pool.vault_ledger.anchor(
@@ -310,7 +309,10 @@ where
                 continue;
             }
         };
-        if let Some(group) = groups.iter_mut().find(|(candidate, _)| *candidate == router) {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == router)
+        {
             group.1.push(amm);
         } else {
             groups.push((router, vec![amm]));
@@ -318,6 +320,7 @@ where
     }
 
     let mut initialized = Vec::with_capacity(groups.iter().map(|(_, group)| group.len()).sum());
+    let mut last_error: Option<AMMError> = None;
     for (router, group) in groups {
         let pairs = group
             .iter()
@@ -326,12 +329,57 @@ where
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let (snapshot, raw) = fetch::<N, P>(&provider, router, &pairs, block).await?;
-        for (index, amm) in group.into_iter().enumerate() {
-            if let AMM::FermiPropPool(mut pool) = amm {
-                apply(&mut pool, &snapshot, index, &raw[index], block);
-                initialized.push(AMM::FermiPropPool(pool));
+        match fetch::<N, P>(&provider, router, &pairs, block).await {
+            Ok((snapshot, raw)) => {
+                for (index, amm) in group.into_iter().enumerate() {
+                    if let AMM::FermiPropPool(mut pool) = amm {
+                        apply(&mut pool, &snapshot, index, &raw[index], block);
+                        initialized.push(AMM::FermiPropPool(pool));
+                    }
+                }
             }
+            Err(group_err) => {
+                warn!(
+                    target: "amms::fermi_prop",
+                    router = %router,
+                    error = %group_err,
+                    "fermi: grouped batch fetch failed; retrying pairs individually"
+                );
+                // One bad pair must not drop the other pairs behind the same
+                // router. Fall back to per-pair fetch/apply for this group.
+                for amm in group {
+                    let AMM::FermiPropPool(mut pool) = amm else {
+                        continue;
+                    };
+                    let pool_address = pool.virtual_address;
+                    let pair = (pool.token_a, pool.token_b);
+                    match fetch::<N, P>(&provider, router, &[pair], block).await {
+                        Ok((snapshot, raw)) if !raw.is_empty() => {
+                            apply(&mut pool, &snapshot, 0, &raw[0], block);
+                            initialized.push(AMM::FermiPropPool(pool));
+                        }
+                        Ok(_) => {
+                            last_error = Some(AMMError::Msg(format!(
+                                "fermi: single-pair fetch returned no raw state for {pool_address}"
+                            )));
+                        }
+                        Err(e) => {
+                            warn!(
+                                target: "amms::fermi_prop",
+                                pool = %pool_address,
+                                error = %e,
+                                "fermi: single-pair init failed; skipping pair"
+                            );
+                            last_error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if initialized.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
         }
     }
     Ok(initialized)

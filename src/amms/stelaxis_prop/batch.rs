@@ -15,6 +15,7 @@ use alloy::{
     sol_types::SolCall,
 };
 use std::collections::HashMap;
+use tracing::warn;
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -117,8 +118,14 @@ where
     pool.token0 = cfg.token0;
     pool.token1 = cfg.token1;
     pool.refresh_virtual_address();
-    pool.price_scale = cfg.priceScale.to::<u64>();
-    pool.size_unit = cfg.sizeUnit.to::<u64>();
+    pool.price_scale = u64::try_from(cfg.priceScale).map_err(|_| {
+        AMMError::Msg(format!(
+            "stelaxis: priceScale {} out of u64",
+            cfg.priceScale
+        ))
+    })?;
+    pool.size_unit = u64::try_from(cfg.sizeUnit)
+        .map_err(|_| AMMError::Msg(format!("stelaxis: sizeUnit {} out of u64", cfg.sizeUnit)))?;
     pool.decimals0 = cfg.decimals0;
 
     let token1 = IERC20::new(pool.token1, provider.clone());
@@ -128,6 +135,12 @@ where
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("stelaxis: token1 decimals failed: {e}")))?;
+    if pool.decimals0 > 30 || pool.decimals1 > 30 {
+        return Err(AMMError::Msg(format!(
+            "stelaxis: unsupported token decimals ({}, {})",
+            pool.decimals0, pool.decimals1
+        )));
+    }
 
     // 一次 bulk-SLOAD 读 lane 的 2 个 slot。
     let base = stelaxis_lane_slot(pool.oracle, pool.lane_index as u64);
@@ -199,6 +212,7 @@ where
             .await
             .map_err(|e| AMMError::Msg(format!("stelaxis: get_block_number failed: {e}")))?,
     };
+    let fixed_block = BlockId::from(block_num);
 
     let mut pools: Vec<StelaxisPropPool> = amms
         .into_iter()
@@ -215,14 +229,49 @@ where
     for (i, pool) in pools.iter().enumerate() {
         groups.entry(pool.venue).or_default().push(i);
     }
+    let mut failed = vec![false; pools.len()];
+    let mut last_error: Option<AMMError> = None;
     for (venue, indices) in &groups {
-        init_group::<N, P>(&mut pools, indices, *venue, block_number, &provider).await?;
+        if let Err(group_err) =
+            init_group::<N, P>(&mut pools, indices, *venue, fixed_block, &provider).await
+        {
+            warn!(
+                target: "amms::stelaxis_prop",
+                venue = %venue,
+                error = %group_err,
+                "stelaxis: venue batch failed; retrying pools individually"
+            );
+            for &i in indices {
+                let pool_address = pools[i].virtual_address;
+                if let Err(e) = init_one::<N, P>(&mut pools[i], fixed_block, &provider).await {
+                    warn!(
+                        target: "amms::stelaxis_prop",
+                        pool = %pool_address,
+                        error = %e,
+                        "stelaxis: single-pool fallback init failed; skipping pool"
+                    );
+                    failed[i] = true;
+                    last_error = Some(e);
+                }
+            }
+        }
     }
-    for pool in &mut pools {
+
+    let mut out = Vec::with_capacity(pools.len());
+    for (i, mut pool) in pools.into_iter().enumerate() {
+        if failed[i] {
+            continue;
+        }
         pool.set_last_synced_block(block_num);
         pool.metadata_snapshot_block = pool.metadata_snapshot_block.max(block_num);
+        out.push(AMM::StelaxisPropPool(pool));
     }
-    Ok(pools.into_iter().map(AMM::StelaxisPropPool).collect())
+    if out.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
+    }
+    Ok(out)
 }
 
 /// 多pool共享同一个 venue/oracle/registry 时的批处理初始化。
@@ -332,8 +381,15 @@ where
         pools[i].token0 = cfg.token0;
         pools[i].token1 = cfg.token1;
         pools[i].refresh_virtual_address();
-        pools[i].price_scale = cfg.priceScale.to::<u64>();
-        pools[i].size_unit = cfg.sizeUnit.to::<u64>();
+        pools[i].price_scale = u64::try_from(cfg.priceScale).map_err(|_| {
+            AMMError::Msg(format!(
+                "stelaxis: priceScale {} out of u64",
+                cfg.priceScale
+            ))
+        })?;
+        pools[i].size_unit = u64::try_from(cfg.sizeUnit).map_err(|_| {
+            AMMError::Msg(format!("stelaxis: sizeUnit {} out of u64", cfg.sizeUnit))
+        })?;
         pools[i].decimals0 = cfg.decimals0;
     }
 
@@ -382,6 +438,12 @@ where
         pools[i].decimals1 =
             <IERC20::decimalsCall as SolCall>::abi_decode_returns(&results[j].returnData)
                 .map_err(|e| AMMError::Msg(format!("stelaxis: decimals decode failed: {e}")))?;
+        if pools[i].decimals0 > 30 || pools[i].decimals1 > 30 {
+            return Err(AMMError::Msg(format!(
+                "stelaxis: unsupported token decimals ({}, {}) for {}",
+                pools[i].decimals0, pools[i].decimals1, pools[i].virtual_address
+            )));
+        }
         pools[i].paused = paused;
         let cap0 = <IStelaxisVenue::outflowCall as SolCall>::abi_decode_returns(
             &results[cap_start + 2 * j].returnData,

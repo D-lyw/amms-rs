@@ -38,7 +38,7 @@ runtime codehash 一致。完整索引见 [`../propamm_versions.md`](../propamm_
   `base+1 = fairPriceE8`，`base+2 = meta`（高64=b、中64=a、低64=update_block）。
 - **新鲜度**：链上要求 `lane.update_block == block.number`；本地 state_space 用
   `realtime_head=N`、Titan 给的是 pending 目标块 (通常 N+1)：判断
-  `lane.update_block > processed_head`，**不能**用 `last_synced_block` 当新鲜度。
+  `lane.update_block == processed_head + 1`，**不能**用 `last_synced_block` 当新鲜度。
 - lane 读取还有 `maxOutput = keccak(abi.encode(token, 10))` 的全局 mapping。
 - 事件：`PairActiveSet` 控制 active；`Router.Swapped` 更新同块 last-trade；
   ERC20 Transfer/WETH Deposit/Withdrawal 维护 vault 账本；旧 `updateState` 是
@@ -48,12 +48,12 @@ runtime codehash 一致。完整索引见 [`../propamm_versions.md`](../propamm_
   `engine_quote` 复刻。公式、边界、常数项以 `internal.md` §0.5、§7.1.1、§9.6 为准
   （§7 的“v1 100% 对齐”不可直接套到 v2）。
 - **同块 last-trade**：`last_trade_word`/`last_trade_rev_word` 的布局
-  `(x << 64) | block`，由 Swapped 事件更新；仅当 `last_trade_block == last_synced_block`
+  `(x << 64) | block`，由 Swapped 事件更新；仅当 `last_trade_block == quote_target_block()`
   时参与 quote。正/反向 x 语义不同（正向 quote notional，反向 amountIn quote）。
 
 ### 失效条件
 
-- `lane_is_fresh`（`update_block > processed_head`；无 processed_head 时用
+- `lane_is_fresh`（`update_block == processed_head + 1`；无 processed_head 时用
   `target_block == update_block`）
 - 价格 bounds (`lane_price_within_pair_bounds`)；active；vault/maxOutput 容量；
   以及 quote 数学边界（COR/IL 等）回 None/Err

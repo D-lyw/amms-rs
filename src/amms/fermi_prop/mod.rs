@@ -128,11 +128,11 @@ pub struct FermiPropPool {
     pub max_output_b: U256,
     /// Oracle 全局"最后成交"记录（sub_key=0，正向路径）。
     /// 布局 `(last_trade_x << 64) | last_trade_block`；当 `last_trade_block ==
-    /// last_synced_block`（同块成交）时，正向 `engine_quote` 把 `last_trade_x`
-    /// 加进 div1。
+    /// quote_target_block()`（同块成交）时，正向 `engine_quote` 把
+    /// `last_trade_x` 加进 div1。
     pub last_trade_word: U256,
     /// Oracle 全局"最后成交"记录（sub_key=1，反向路径）。
-    /// 布局同上；当 `last_trade_block == last_synced_block`（同块成交）时，
+    /// 布局同上；当 `last_trade_block == quote_target_block()`（同块成交）时，
     /// 反向 `engine_quote` 用 `a_norm = (A + last_trade_x)*1e18/D` 选档，
     /// 但 `a_eff` 保持原始 `amount_in`（只影响分档、不影响金额）。
     pub last_trade_rev_word: U256,
@@ -238,7 +238,7 @@ impl FermiPropPool {
     pub fn lane_is_fresh(&self) -> bool {
         if let Some(head) = &self.processed_head {
             let processed = head.load(Ordering::Relaxed);
-            processed != 0 && self.lane.update_block > processed
+            processed != 0 && self.lane.update_block == processed.saturating_add(1)
         } else {
             let target = self.target_block.load(Ordering::Relaxed);
             target != 0 && self.lane.update_block == target
@@ -318,7 +318,7 @@ impl FermiPropPool {
     /// 应用 engine 全局 last-trade 槽原始值（init / 对账 / 漂移测试共用入口）。
     ///
     /// 由调用方从 `eth_getStorageAt(engine, FERMI_ENGINE_LAST_TRADE_SLOT, block)`
-    /// 读取；本地 `engine_quote` 仅在 `last_trade_block == last_synced_block`
+    /// 读取；本地 `engine_quote` 仅在 `last_trade_block == quote_target_block()`
     /// 时使用其 `last_trade_x`（同块成交校正）。
     pub fn apply_last_trade_word(&mut self, word: U256) {
         self.last_trade_word = word;
@@ -409,7 +409,7 @@ impl FermiPropPool {
     ///   maxOutput 位于当前 Oracle 全局 slot 10 mapping：`keccak(abi.encode(token,10))`；
     /// - COR：c1 数量归一化低于/超出 c1 段范围（反向超过末段上界时改为封顶）；
     /// - 输出截断：`out = min(out, vault(tokenOut))`；
-    /// - 同块 last-trade：`last_trade_block == last_synced_block` 时生效；正向加到 div1，
+    /// - 同块 last-trade：`last_trade_block == quote_target_block()` 时生效；正向加到 div1，
     ///   反向只参与 a_norm 重新分档，不改变 A_eff。
     ///
     /// 本函数只覆盖 exact-in 正金额；exact-out 见 `engine_quote_signed` /
@@ -738,13 +738,13 @@ impl FermiPropPool {
         Some((amount_in, effective_out))
     }
 
-    /// 读取同块 last-trade 记录的 x；仅当记录块号等于当前模拟块时有效。
+    /// 读取同块 last-trade 记录的 x；仅当记录块号等于当前模拟目标块时有效。
     fn same_block_last_trade_x(&self, word: U256) -> Option<U256> {
         if word.is_zero() {
             return None;
         }
         let trade_block = (word & U256::from(u64::MAX)).to::<u64>();
-        if trade_block != self.last_synced_block {
+        if trade_block != self.quote_target_block()? {
             return None;
         }
         Some(word >> U256::from(64))
@@ -756,6 +756,9 @@ impl FermiPropPool {
 /// `|M| <= 5e17` 恒成立（`0 <= L2 <= S`），返回 i128；超出 c2 曲线 x 范围（±1e18）
 /// 由调用方经 `c2_delta` 判 None。
 fn imbalance_m(l1: U256, l2: U256, s: U256, b: u64, one_e18: U256) -> Option<i128> {
+    if s.is_zero() {
+        return None;
+    }
     // 失衡基准 = S * b / 10000（b = pair_params.b；WETH 系 5000 = S/2，WBTC 系 3333）。
     let half = s.checked_mul(U256::from(b))? / U256::from(10_000u64);
     let (abs_m, negative) = if l2 >= half {
@@ -944,11 +947,11 @@ impl AutomatedMarketMaker for FermiPropPool {
         // 单调不回退（trait 契约见 `amms::amm`）：事件按序到达时与赋值等价，
         // 乱序/更旧块号则不会被回卷。
         //
-        // ⚠️ 本池的 `last_synced_block` 语义是"当前块指针"：`engine_quote` 用
-        // `trade_block == self.last_synced_block` 判定同块成交校正（见本文件
-        // `last_trade_word` 处理），因此它只能由"确实推进到该块"的路径写入。
-        // 本池 `update()` 目前是 no-op（没有刷新到某块的语义），`sync()` 也从不
-        // 返回 `AsyncUpdate`，所以 maintenance 的 AsyncUpdate 写回不会作用到它。
+        // ⚠️ 本池 `last_synced_block` 是事件处理水位，不是报价目标块：
+        // `engine_quote` 用 `trade_block == quote_target_block()` 判定同块成交
+        // 校正（见本文件 `last_trade_word` 处理）。本池 `update()` 目前是
+        // no-op，`sync()` 也从不返回 `AsyncUpdate`，所以 maintenance 的
+        // AsyncUpdate 写回不会作用到它。
         // 若将来给本池接上 AsyncUpdate 周期刷新，必须让 `update()` 自己钉住实际
         // 读块，不能沿用 maintenance 的 canonical 兜底盖章。
         self.last_synced_block = self.last_synced_block.max(block_number);
@@ -957,6 +960,7 @@ impl AutomatedMarketMaker for FermiPropPool {
     fn sync_events(&self) -> Vec<B256> {
         vec![
             FERMI_PAIR_ACTIVE_SET_EVENT,
+            FERMI_PAIR_UNREGISTERED_EVENT,
             FERMI_SWAPPED_EVENT,
             ERC20_TRANSFER_EVENT,
         ]
@@ -965,18 +969,23 @@ impl AutomatedMarketMaker for FermiPropPool {
     fn sync(&mut self, log: &Log) -> Result<SyncAction, AMMError> {
         let topics = log.topics();
 
-        // L0: engine PairActiveSet → pair 启停
+        // L0: engine PairActiveSet / PairUnregistered → pair 启停
         if log.address() == self.oracle_address
             && topics.len() == 3
-            && topics[0] == FERMI_PAIR_ACTIVE_SET_EVENT
+            && (topics[0] == FERMI_PAIR_ACTIVE_SET_EVENT
+                || topics[0] == FERMI_PAIR_UNREGISTERED_EVENT)
         {
             let base = Address::from_word(topics[1]);
             let quote = Address::from_word(topics[2]);
             if (base == self.token_a && quote == self.token_b)
                 || (base == self.token_b && quote == self.token_a)
             {
-                let data = log.data().data.as_ref();
-                let active = data.len() >= 32 && U256::from_be_slice(&data[..32]) == U256::from(1);
+                let active = if topics[0] == FERMI_PAIR_UNREGISTERED_EVENT {
+                    false
+                } else {
+                    let data = log.data().data.as_ref();
+                    data.len() >= 32 && U256::from_be_slice(&data[..32]) == U256::from(1)
+                };
                 self.active = active;
                 tracing::debug!(
                     pair = %self.virtual_address,
@@ -2053,6 +2062,30 @@ mod tests {
         }
     }
 
+    fn pair_event_log(topic0: B256, base: Address, quote: Address, active: Option<bool>) -> Log {
+        let data = match active {
+            Some(active) => U256::from(u8::from(active)).to_be_bytes::<32>().to_vec(),
+            None => Vec::new(),
+        };
+        let topics = vec![topic0, address_topic(base), address_topic(quote)];
+        let log_data =
+            alloy::primitives::LogData::new(topics, alloy::primitives::Bytes::from(data))
+                .expect("test log data");
+        Log {
+            inner: alloy::primitives::Log {
+                address: FERMI_ORACLE_ADDRESS,
+                data: log_data,
+            },
+            block_hash: None,
+            block_number: Some(BLOCK),
+            block_timestamp: Some(0),
+            transaction_hash: None,
+            transaction_index: Some(0),
+            log_index: Some(0),
+            removed: false,
+        }
+    }
+
     #[test]
     fn sync_updates_last_trade_from_router_swapped() {
         let mut pool = weth_usdt_pool();
@@ -2386,5 +2419,71 @@ mod tests {
         assert!(pool
             .engine_quote_signed(usdt, weth, signed_amount(100_000_000_000_000))
             .is_none());
+    }
+
+    #[test]
+    fn imbalance_m_zero_vault_returns_none_without_panic() {
+        assert!(imbalance_m(
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            5000,
+            U256::from(1_000_000_000_000_000_000u128)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn lane_is_fresh_rejects_future_blocks_in_statespace() {
+        let mut pool = weth_usdt_pool();
+        let head = Arc::new(AtomicU64::new(BLOCK));
+        pool.attach_processed_head(head);
+        pool.lane.update_block = BLOCK + 1;
+        assert!(pool.lane_is_fresh());
+        pool.lane.update_block = BLOCK + 2;
+        assert!(
+            !pool.lane_is_fresh(),
+            "N+2 lane must not be accepted as N+1 quote"
+        );
+    }
+
+    #[test]
+    fn same_block_last_trade_uses_quote_target_not_event_watermark() {
+        let (weth, usdt) = {
+            let p = weth_usdt_pool();
+            (p.token_a, p.token_b)
+        };
+        let mut pool = weth_usdt_pool();
+        pool.attach_processed_head(Arc::new(AtomicU64::new(BLOCK)));
+        pool.lane.update_block = BLOCK + 1;
+        pool.last_synced_block = BLOCK; // Swapped at N has been processed.
+        pool.last_trade_word =
+            (U256::from(1_000_000_000_000u128) << U256::from(64)) | U256::from(BLOCK);
+        assert_eq!(
+            pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+                .unwrap(),
+            U256::from(14_977u128),
+            "trade at processed block N must not be treated as same-block for target N+1"
+        );
+
+        pool.last_trade_word =
+            (U256::from(1_000_000_000_000u128) << U256::from(64)) | U256::from(BLOCK + 1);
+        assert_eq!(
+            pool.engine_quote(weth, usdt, U256::from(10_000_000_000_000u128))
+                .unwrap(),
+            U256::from(14_969u128),
+            "trade at the quote target block must still apply same-block correction"
+        );
+    }
+
+    #[test]
+    fn pair_unregistered_deactivates_pool() {
+        let mut pool = weth_usdt_pool();
+        let (weth, usdt) = (pool.token_a, pool.token_b);
+        assert!(pool.sync_events().contains(&FERMI_PAIR_UNREGISTERED_EVENT));
+        assert!(pool.active);
+        let log = pair_event_log(FERMI_PAIR_UNREGISTERED_EVENT, weth, usdt, None);
+        assert!(matches!(pool.sync(&log).unwrap(), SyncAction::None));
+        assert!(!pool.active);
     }
 }

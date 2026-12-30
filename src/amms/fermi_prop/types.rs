@@ -17,11 +17,9 @@ use serde::{Deserialize, Serialize};
 pub const FERMI_CHAIN_ID: u64 = 1;
 /// Fermi Oracle / pricing engine：pair 管理、lane 存储、quote 核心。
 /// 当前生产部署（Ethereum 主网，约 2026-11-12 部署）。
-pub const FERMI_ORACLE_ADDRESS: Address =
-    address!("0x10e1A2b624e14ac59426199E520320313a98b0bE");
+pub const FERMI_ORACLE_ADDRESS: Address = address!("0x10e1A2b624e14ac59426199E520320313a98b0bE");
 /// Fermi Router / Titan v2 quote address：执行层与标准 quote/swap 入口。
-pub const FERMI_ROUTER_ADDRESS: Address =
-    address!("0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977");
+pub const FERMI_ROUTER_ADDRESS: Address = address!("0xF6d5b2FefeC7B420d9990b95790ADFD3D4c4F977");
 /// trader vault：全部 8 个 pair 共享的流动性金库（未变更）。
 pub const FERMI_VAULT_ADDRESS: Address = address!("0x585d44727129B9C69791B10238Ca605932938B4F");
 
@@ -31,8 +29,7 @@ pub const FERMI_VAULT_ADDRESS: Address = address!("0x585d44727129B9C69791B10238C
 // ---------------------------------------------------------------------------
 
 /// v1 engine（历史）。
-pub const FERMI_V1_ENGINE_ADDRESS: Address =
-    address!("0x90f73fEA1Ee2Dc514d4dbAc0bfF7ff04b933767f");
+pub const FERMI_V1_ENGINE_ADDRESS: Address = address!("0x90f73fEA1Ee2Dc514d4dbAc0bfF7ff04b933767f");
 /// v1 swapper（历史）。
 pub const FERMI_V1_SWAPPER_ADDRESS: Address =
     address!("0xb1076fE3AB5e28005C7c323Bac5AC06a680d452e");
@@ -475,7 +472,6 @@ impl FermiLane {
             b,
         })
     }
-
 }
 
 // ============================================================================
@@ -659,8 +655,14 @@ mod tests {
                 format!("0x{slot_hex}"),
                 "slot mismatch for pair"
             );
-            assert_eq!(B256::from(slot + U256::from(1)), fermi_oracle_price_slot(a, b));
-            assert_eq!(B256::from(slot + U256::from(2)), fermi_oracle_meta_slot(a, b));
+            assert_eq!(
+                B256::from(slot + U256::from(1)),
+                fermi_oracle_price_slot(a, b)
+            );
+            assert_eq!(
+                B256::from(slot + U256::from(2)),
+                fermi_oracle_meta_slot(a, b)
+            );
         }
     }
 

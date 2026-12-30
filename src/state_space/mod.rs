@@ -52,6 +52,7 @@ use filters::PoolFilter;
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 use maintenance::{PendingSyncAction, PendingSyncQueue, PendingSyncReason};
+pub use propamm_reconcile::PropAmmReconcileConfig;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -60,7 +61,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::{future::Future, marker::PhantomData, sync::Arc};
-pub use propamm_reconcile::PropAmmReconcileConfig;
 use titan_stream::TitanPammStreamConfig;
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -840,22 +840,19 @@ impl<N, P> StateSpaceManager<N, P> {
             None => None,
         };
         if chain_id == ETHEREUM_MAINNET_CHAIN_ID {
-            let reconcile_config = self
-                .propamm_reconcile_config
-                .clone()
-                .unwrap_or_else(|| {
-                    let mut config = PropAmmReconcileConfig::default();
-                    // Preserve the historical TitanPammStreamConfig knob as
-                    // Fermi's reconcile interval when no explicit PropAMM
-                    // policy was supplied.
-                    if let Some(titan) = &titan_config {
-                        config.set_interval(
-                            crate::amms::amm::Variant::FermiPropPool,
-                            titan.reconcile_interval,
-                        );
-                    }
-                    config
-                });
+            let reconcile_config = self.propamm_reconcile_config.clone().unwrap_or_else(|| {
+                let mut config = PropAmmReconcileConfig::default();
+                // Preserve the historical TitanPammStreamConfig knob as
+                // Fermi's reconcile interval when no explicit PropAMM
+                // policy was supplied.
+                if let Some(titan) = &titan_config {
+                    config.set_interval(
+                        crate::amms::amm::Variant::FermiPropPool,
+                        titan.reconcile_interval,
+                    );
+                }
+                config
+            });
             if has_titan_pamm || self.propamm_reconcile_config.is_some() {
                 let state = self.state.clone();
                 let hooks = self.hooks.clone();
@@ -3477,9 +3474,9 @@ impl StateSpace {
         {
             return None;
         }
-        let has_venue = self.state.values().any(|amm| {
-            matches!(amm.as_ref(), AMM::BopAmmPropPool(pool) if pool.venue == log_address)
-        });
+        let has_venue = self.state.values().any(
+            |amm| matches!(amm.as_ref(), AMM::BopAmmPropPool(pool) if pool.venue == log_address),
+        );
         if !has_venue {
             return None;
         }
@@ -3660,7 +3657,9 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::fermi_prop::{FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_SWAPPED_EVENT};
+        use crate::amms::fermi_prop::{
+            FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_PAIR_UNREGISTERED_EVENT, FERMI_SWAPPED_EVENT,
+        };
 
         let topic0 = *topics.first()?;
         if topic0 == FERMI_SWAPPED_EVENT {
@@ -3694,7 +3693,7 @@ impl StateSpace {
             return Some(targets);
         }
 
-        if topic0 == FERMI_PAIR_ACTIVE_SET_EVENT {
+        if topic0 == FERMI_PAIR_ACTIVE_SET_EVENT || topic0 == FERMI_PAIR_UNREGISTERED_EVENT {
             if topics.len() < 3 {
                 return None;
             }
@@ -4094,8 +4093,7 @@ impl StateSpace {
             let mut target_addresses: Vec<Address> = Vec::new();
             if direct_hit {
                 target_addresses.push(address);
-            } else if let Some(bopamm_targets) =
-                self.resolve_bopamm_targets(address, log.topics())
+            } else if let Some(bopamm_targets) = self.resolve_bopamm_targets(address, log.topics())
             {
                 target_addresses.extend(bopamm_targets);
             } else if let Some(goliath_targets) =
@@ -5883,8 +5881,7 @@ mod bopamm_event_routing_tests {
     use super::*;
     use crate::amms::bopamm_prop::{
         BopAmmBook, BopAmmLevel, BopAmmMaker, BopAmmPropPool, BOPAMM_MAKER_FILL_EVENT,
-        BOPAMM_PAUSED_EVENT, BOPAMM_UNPAUSED_EVENT, BOPAMM_USDC_ADDRESS,
-        BOPAMM_VENUE_ADDRESS,
+        BOPAMM_PAUSED_EVENT, BOPAMM_UNPAUSED_EVENT, BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS,
     };
     use alloy::primitives::{address, Bytes, LogData, U256};
     use alloy::rpc::types::eth::Log;
@@ -5907,8 +5904,14 @@ mod bopamm_event_routing_tests {
 
     impl BopAmmMaker {
         fn lot_size_like(&mut self) {
-            self.asks[0] = BopAmmLevel { offset_ticks: 0, lots: 100 };
-            self.bids[0] = BopAmmLevel { offset_ticks: 0, lots: 100 };
+            self.asks[0] = BopAmmLevel {
+                offset_ticks: 0,
+                lots: 100,
+            };
+            self.bids[0] = BopAmmLevel {
+                offset_ticks: 0,
+                lots: 100,
+            };
         }
     }
 
@@ -5983,22 +5986,37 @@ mod bopamm_event_routing_tests {
             block_number: Some(BLOCK),
             ..Default::default()
         };
-        assert!(state.resolve_bopamm_targets(BOPAMM_VENUE_ADDRESS, pause.topics()).unwrap().len() == 2);
+        assert!(
+            state
+                .resolve_bopamm_targets(BOPAMM_VENUE_ADDRESS, pause.topics())
+                .unwrap()
+                .len()
+                == 2
+        );
         state.sync(&[pause]).unwrap();
-        let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else { panic!() };
-        let AMM::BopAmmPropPool(p2) = state.get(&a2).unwrap() else { panic!() };
+        let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else {
+            panic!()
+        };
+        let AMM::BopAmmPropPool(p2) = state.get(&a2).unwrap() else {
+            panic!()
+        };
         assert!(p1.paused && p2.paused);
 
         let unpause = Log {
             inner: alloy::primitives::Log {
                 address: BOPAMM_VENUE_ADDRESS,
-                data: LogData::new_unchecked(vec![BOPAMM_UNPAUSED_EVENT], Bytes::from(vec![0u8; 32])),
+                data: LogData::new_unchecked(
+                    vec![BOPAMM_UNPAUSED_EVENT],
+                    Bytes::from(vec![0u8; 32]),
+                ),
             },
             block_number: Some(BLOCK),
             ..Default::default()
         };
         state.sync(&[unpause]).unwrap();
-        let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else { panic!() };
+        let AMM::BopAmmPropPool(p1) = state.get(&a1).unwrap() else {
+            panic!()
+        };
         assert!(!p1.paused);
     }
 }
@@ -6008,8 +6026,8 @@ mod taurusfi_event_routing_tests {
     use super::*;
     use crate::amms::amm::AMM;
     use crate::amms::taurusfi_prop::{
-        TaurusFiPropPool, TAURUSFI_SWAPPED_EVENT, TAURUSFI_TRANSFER_EVENT,
-        TAURUSFI_VAULT_ADDRESS, TAURUSFI_VENUE_ADDRESS,
+        TaurusFiPropPool, TAURUSFI_SWAPPED_EVENT, TAURUSFI_TRANSFER_EVENT, TAURUSFI_VAULT_ADDRESS,
+        TAURUSFI_VENUE_ADDRESS,
     };
     use alloy::primitives::{address, Bytes, LogData, U256};
     use alloy::rpc::types::eth::Log;

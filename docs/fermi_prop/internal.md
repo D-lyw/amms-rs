@@ -198,7 +198,8 @@ Titan v2 的 `stateDiff` 实测每 pair 写 `base+1`（价格）与 `base+2`（m
   `StateSpace` 在 `insert_amm`、初始 head 建立后以及快照恢复时把它绑定到
   `realtime_head` 的同一个原子变量；
 - `lane_is_fresh()`：绑定到 `StateSpace` 时要求
-  `lane.update_block > processed_head`（因此 N 的旧 lane 过期，正常 N+1 可用）；
+  `lane.update_block == processed_head + 1`（因此 N 的旧 lane、N+2 的未来 lane
+  都拒绝，仅 N+1 可用）；
   单测/StateSpace 外可显式 `observe_target_block(T)`，按 `lane.update_block == T` 判断；
 - `PB` 价格带：要求 `e - e*f/10000 <= lane.fair_price_e8 <= e + e*f/10000`，
   越界时 quote/exact-out 返回 `None`、price 返回 PB 错误、liquidity 为 false；
@@ -845,7 +846,8 @@ engine 每 pair 存储"最后成交"记录（存储槽 7 的嵌套 mapping）：
 `sub_key = 0` 正向路径、`sub_key = 1` 反向路径（实测槽位见 `types.rs`）。
 
 - **生效条件（anvil 存储注入实证 @25827361）**：仅当 `last_trade_block == block.number`
-  （同块成交）时校正生效；相差 ≥1 块即忽略。本地用 `last_synced_block == 成交块` 判定，一致。
+  （同块成交）时校正生效；相差 ≥1 块即忽略。本地用
+  `last_trade_block == quote_target_block()` 判定，与链上目标块一致。
 - **正向（sub_key=0）**：`div1 = A*lane/scale + X`，再 `a_norm = div1*1e18/D`。
 - **反向（sub_key=1）**：`a_norm = (A + X')*1e18/D` 重新选档，但 `a_eff` 保持原始 `A`
   （校正只影响分档、不影响金额；trace 实证 @25828239 WETH/USDT，X'=13221602161）。
@@ -978,7 +980,8 @@ docs/fermi_prop/internal.md        # 本文档
   值布局 `(last_trade_x << 64) | last_trade_block`（low 32 位 = 成交区块号）。推导依据：
   anvil fork + 存储注入 + `debug_traceCall` 观察 KECCAK256 输入与 SLOAD 槽位逐一吻合；
 - **同块判定（anvil 存储注入实证 @25827361）**：仅当 `last_trade_block == block.number`
-  时校正生效，相差 ≥1 块即忽略；本地用 `last_synced_block == 成交块` 判定，与链上一致；
+  时校正生效，相差 ≥1 块即忽略；本地用 `last_trade_block == quote_target_block()`
+  判定，与链上目标块一致；
 - **正向（sub_key=0）**：`div1 = A*lane/scale + X`，再 `a_norm = div1*1e18/D`；
 - **反向（sub_key=1）**：`a_norm = (A + X')*1e18/D` 仅用于**重新选档**，`a_eff` 保持原始
   A（校正不影响金额；trace 实证 @25828239 WETH/USDT，X'=13221602161）；

@@ -173,14 +173,8 @@ pub async fn run_propamm_reconcile_task<N, P>(
             let block = reconcile_snapshot_block(chain_head, processed_head);
 
             let retry_filter = retry_failed.get(&variant).cloned();
-            let mut report = reconcile_variant(
-                variant,
-                block,
-                &state,
-                &provider,
-                retry_filter.as_ref(),
-            )
-            .await;
+            let mut report =
+                reconcile_variant(variant, block, &state, &provider, retry_filter.as_ref()).await;
             report.affected.sort();
             report.affected.dedup();
             report.failed.sort();
@@ -265,9 +259,8 @@ async fn collect_variant_clones(
         .state
         .iter()
         .filter_map(|(address, amm)| {
-            (amm.variant() == variant
-                && only.is_none_or(|addresses| addresses.contains(address)))
-            .then(|| amm.as_ref().clone())
+            (amm.variant() == variant && only.is_none_or(|addresses| addresses.contains(address)))
+                .then(|| amm.as_ref().clone())
         })
         .collect()
 }
@@ -290,10 +283,8 @@ where
         let AMM::FermiPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::fermi_prop::fetch_reconcile_snapshot::<N, P>(
-            &live, block_id, provider,
-        )
-        .await
+        match crate::amms::fermi_prop::fetch_reconcile_snapshot::<N, P>(&live, block_id, provider)
+            .await
         {
             Ok(snap) => {
                 let mut fresh = live.clone();
@@ -482,10 +473,8 @@ where
         let AMM::JoltPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::jolt_prop::batch::fetch_snapshot_at::<N, P>(
-            &live, block_id, provider,
-        )
-        .await
+        match crate::amms::jolt_prop::batch::fetch_snapshot_at::<N, P>(&live, block_id, provider)
+            .await
         {
             Ok(Some(snap)) => {
                 let mut fresh = live.clone();
@@ -1276,11 +1265,7 @@ mod tests {
         fresh.vault_balance1 = U256::from(22u64);
         fresh.vault_snapshot_block = 100;
 
-        assert!(live.merge_reconcile_vault(
-            fresh.vault_balance0,
-            fresh.vault_balance1,
-            100
-        ));
+        assert!(live.merge_reconcile_vault(fresh.vault_balance0, fresh.vault_balance1, 100));
         assert_eq!(live.mid_scaled, U256::from(500u64));
         assert_eq!(live.vault_balance0, U256::from(11u64));
         assert_eq!(live.vault_balance1, U256::from(22u64));
@@ -1293,11 +1278,7 @@ mod tests {
         let mut ancient = live.clone();
         ancient.vault_snapshot_block = 99;
         ancient.paused = !live.paused;
-        assert!(!live.merge_reconcile_vault(
-            ancient.vault_balance0,
-            ancient.vault_balance1,
-            99
-        ));
+        assert!(!live.merge_reconcile_vault(ancient.vault_balance0, ancient.vault_balance1, 99));
         assert_eq!(live.vault_balance0, U256::from(11u64));
     }
 
