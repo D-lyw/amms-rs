@@ -24,9 +24,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 use crate::amms::amm::AMM;
-use crate::amms::bopamm_prop::titan::{
-    apply_titan_snapshot_with_parent_words as apply_bopamm_titan_snapshot_with_parent_words,
-};
+use crate::amms::bopamm_prop::titan::apply_titan_snapshot_with_parent_words as apply_bopamm_titan_snapshot_with_parent_words;
 use crate::amms::bopamm_prop::{bopamm_lane_base, bopamm_slot_plus, BOPAMM_VENUE_ADDRESS};
 use crate::amms::fermi_prop::titan::apply_titan_snapshot;
 use crate::amms::goliath_prop::titan::apply_titan_snapshot as apply_goliath_titan_snapshot;
@@ -249,6 +247,10 @@ async fn apply_snapshot_to_state_with_parents(
     let mut taurusfi_sequence_drops = 0usize;
     let mut taurusfi_stale_rejected = 0usize;
     let mut taurusfi_malformed_rejected = 0usize;
+    let mut metric_readings = 0usize;
+    let mut metric_sequence_drops = 0usize;
+    let mut metric_missing_readings = 0usize;
+    let mut metric_venues = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
@@ -272,6 +274,10 @@ async fn apply_snapshot_to_state_with_parents(
                 }
                 AMM::MetricPropPool(pool) => {
                     let outcome = apply_metric_titan_snapshot(pool, snapshot);
+                    metric_readings += outcome.readings_applied;
+                    metric_sequence_drops += outcome.sequence_drops;
+                    metric_missing_readings += outcome.missing_readings;
+                    metric_venues += outcome.venue_updates;
                     affected.extend(outcome.affected_pools);
                 }
                 AMM::StelaxisPropPool(pool) => {
@@ -367,6 +373,10 @@ async fn apply_snapshot_to_state_with_parents(
             taurusfi_sequence_drops,
             taurusfi_stale_rejected,
             taurusfi_malformed_rejected,
+            metric_readings,
+            metric_sequence_drops,
+            metric_missing_readings,
+            metric_venues,
             affected = affected.len(),
             "titan overrides applied to propamm pools"
         );

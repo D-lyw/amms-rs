@@ -8,7 +8,10 @@
 //!
 //! 调度与锁在 `state_space::sync_services::start_metric_prop_sync_task`。
 //! **本模块不读取/写回 slot0、bins、binTotals、fees、pause**，也不修改
-//! `last_synced_block` 与 Titan 的 `venue_sequences`。
+//! `last_synced_block`、Titan 的 `venue_sequences`，以及作为报价目标的
+//! `last_block_number` / `target_block_time`。后者只由真正重读池状态的
+//! Resync/maintenance 或 Titan 快照推进；chain reconcile 只刷新 provider/
+//! oracle 字段，不能替池 storage 自证新鲜。
 
 use std::collections::{HashMap, HashSet};
 
@@ -331,25 +334,6 @@ pub fn advance_target_block_time(pool: &mut MetricPropPool, block_timestamp: u64
     } else {
         false
     }
-}
-
-/// 链上 reconcile 同时记录 canonical 块号与时间：
-/// - `target_block_time` 单调推进；
-/// - `last_block_number` 单调推进，供 `quote_is_fresh` 的 processed_head 守卫使用。
-///
-/// 注意：链上 reconcile 读的是 canonical head 的池末状态，`last_block_number`
-/// 记录的是该 head；它与 Titan next-block 目标块共用同一 freshness 校验。
-pub fn advance_chain_freshness(
-    pool: &mut MetricPropPool,
-    block_number: u64,
-    block_timestamp: u64,
-) -> bool {
-    let mut changed = advance_target_block_time(pool, block_timestamp);
-    if block_number > pool.last_block_number.unwrap_or(0) {
-        pool.last_block_number = Some(block_number);
-        changed = true;
-    }
-    changed
 }
 
 #[cfg(test)]

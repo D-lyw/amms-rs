@@ -47,7 +47,8 @@ ETHFI/USDC 两个池 + 打印 Titan stateDiff 解出的 feed 值）；
 用同一份 stateOverride 调 `MetricOmmSwapQuoter.quoteLiveExactInSingle` 对拍。
 `examples/metric_prop_reconcile_probe.rs` 是链上 provider/oracle 对账探针：
 不取 Titan 快照，init 后直接调 `reconcile_metric_pools_once`，验证 oracle 读数 /
-priceGuard / target_block_time 能从 canonical 链上状态补齐。
+priceGuard / provider 参数能从 canonical 链上状态补齐（该路径不推进报价目标
+freshness）。
 
 ---
 
@@ -93,7 +94,7 @@ swapper / router
 - `MetricOmmPoolFactory.PoolCreated(address indexed poolAddress, address indexed token0,
   address indexed token1, …)` — 三个 indexed 字段可直接从 topics 取；
   canonical topic0 = `0x4b36a0ddce54edb36597ee7d496df06c53fe875aba9d7257534a38d5177899aa`。
-- 发现：`factory::MetricPropFactory::discover` 按 100k 块分片 `get_logs`
+- 发现：`factory::MetricPropFactory::discover` 按 10k 块分片 `get_logs`
   （只按 factory 地址筛，topic0 本地比较）→ 用 topics 构造 `MetricPropPool` 骨架；
   `init_batch` 再读完整状态。
 
@@ -306,8 +307,8 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
   `refTime==0 || refTime>now || now-refTime > MAX_TIME_DELTA` → 不可报价。
 - Titan 3 秒未刷新就把该 maker 从流中丢掉；没有流覆盖时要能退回答疑/不支持。
 - `paused`（slot0.pauseLevel != 0）单独判（swap 被拒）。
-- 上述逻辑在 M1 只做记录（`target_block_time` / `oracle_readings`），尚未实现
-  本地 quote 的 freshness 校验。
+- 本地 quote 已在 `quote.rs` 实现上述 freshness/staleness 校验；链上
+  reconcile 只刷新 provider/oracle 字段，不替池 storage 推进报价目标水位。
 
 ### 5.5 快照应用语义（已实现）
 
@@ -325,8 +326,8 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
 
 `state_space::titan_consumer` 现已同时处理 `AMM::FermiPropPool` 与
 `AMM::MetricPropPool`（`pool_requires_titan_stream` 加了 Metric；apply 分支
-调用 `apply_metric_titan_snapshot`）。Fermi 的 `reconcile_lanes`（读链上 lane
-校准）尚未给 Metric 加对应逻辑（后面对账阶段做）。
+调用 `apply_metric_titan_snapshot` 并聚合 outcome 计数）。Metric 的链上
+provider/oracle 对账已由独立 30s 任务实现（见 §6.1）。
 
 ---
 
@@ -379,10 +380,10 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
 `StateSpaceBuilder::with_metric_reconcile_interval` 独立配置，默认 30s）。
 
 - **职责边界**：只刷新 provider 侧动态状态——oracle feed 读数、`priceGuard`、
-  Anchored source pointer / per-pool `paused`、provider 参数、canonical block
-  timestamp → `target_block_time`。不刷新 slot0/bins/binTotals/fees/pause，也不
-  修改 `last_synced_block` / `venue_sequences`；池状态仍由事件 Resync +
-  通用 maintenance coverage 负责。
+  Anchored source pointer / per-pool `paused`、provider 参数。不刷新
+  slot0/bins/binTotals/fees/pause，也不修改 `last_synced_block` /
+  `venue_sequences` / `last_block_number` / `target_block_time`；池状态与报价
+  目标仍由事件 Resync + 通用 maintenance coverage / Titan 快照负责。
 - **读取**：按 oracle 地址分组用 bulk-SLOAD 读取 feed 槽（Compressed 一个 word
   可含 4 个 feed）；`priceGuard` 按 feed 去重；provider 参数只在 source 变化或
   `MUTABLE_PARAMS` 为 true 时整份重抓；paused 只对初始化探测到
@@ -392,8 +393,6 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
     （旧的链上 RPC 读数不会覆盖更新的 Titan 读数）；
   - `provider_config_block` / `oracle_guard_block` 是独立字段水位，防止旧块快照
     回卷新的事件 Resync 结果；
-  - `target_block_time` 用 canonical block timestamp 取 max，Titan 断流时
-    staleness 检查仍会随时间推进而拒绝过期报价；
   - provider 刷新若把「原 supported 模型」变成 Unsupported 且 provider 地址 / source
     都未变，则保留旧模型并告警（避免一次 RPC 抖动把池子打成不可路由）。
 - **局限**：链上 oracle feed 本身过期时（例如 source 的 `maxTimeDelta=0` 而链上
@@ -405,14 +404,17 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
 - **外层 freshness gate**：`StateSpace::insert_amm` / `attach_fermi_processed_head`
   把全局 `realtime_head` 绑定到 Metric 的 `processed_head`。`quote_for_pool` 在
   进入 provider 报价前检查 `quote_is_fresh()`：
-  - `last_block_number >= processed_head`（快照/对账目标块不能被已处理链头超过）；
+  - `last_block_number >= processed_head`（Titan/整池重读的目标块不能被已处理链头超过；
+    chain reconcile 不推进该字段）；
   - 墙钟 `now <= target_block_time + 12s`，防止 head 停滞但链下快照已是几小时前；
   - `processed_head` 为 `Some(0)` 或缺失 `last_block_number`/`target_block_time` 时拒绝。
   独立回放/诊断（未绑定 processed_head）不做外层 gate，可用
   `quote_is_fresh_at(now_secs)` 显式检查。
-- **链上 reconcile 的 freshness 字段**：`advance_chain_freshness` 同时推进
-  `target_block_time` 与 `last_block_number`（canonical head），保证 Titan 断流时
-  对账写回的报价状态不会因旧 `last_block_number` 被 head gate 永久拒绝。
+- **链上 reconcile 不推进报价目标块**：它只读 provider/oracle 字段，不重读
+  slot0/bins，因此不能把 `last_block_number` / `target_block_time` 推到 canonical
+  head；否则漏掉池事件时会让旧 bin 状态“自证新鲜”。报价目标块只由 Titan 快照
+  或真正整池重读的 Resync/maintenance 推进；缺少这两者时 freshness gate
+  fail-closed。
 - **Resync 合并**：`MetricPropPool::merge_realtime(existing)` 在通用 Resync、
   maintenance coverage batch 与 AsyncUpdate 写回路径调用，保留 RPC 窗口内
   Titan/reconcile 已写入的较新报价状态：

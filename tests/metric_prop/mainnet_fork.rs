@@ -344,13 +344,18 @@ async fn chain_reconcile_populates_provider_state_without_titan() -> Result<()> 
     let pool_addresses = [WETH_USDC, ETHFI_USDC, CBBTC_USDC, USDC_USDT];
     let state = Arc::new(RwLock::new(StateSpace::default()));
     let mut pools = Vec::new();
-    let mut before_last_synced = Vec::new();
+    let mut before_freshness = Vec::new();
     for address in pool_addresses {
         let pool = MetricPropPool::new(address)
             .init(block_id, provider.clone())
             .await?;
         assert!(pool.oracle_readings.is_empty());
-        before_last_synced.push((address, pool.last_synced_block));
+        before_freshness.push((
+            address,
+            pool.last_synced_block,
+            pool.last_block_number,
+            pool.target_block_time,
+        ));
         pools.push(pool);
     }
     {
@@ -367,13 +372,8 @@ async fn chain_reconcile_populates_provider_state_without_titan() -> Result<()> 
         stats.oracle_reading_changes > 0,
         "chain reconcile did not fetch any oracle reading"
     );
-    assert!(
-        stats.target_block_time_advances > 0,
-        "chain reconcile did not advance target_block_time"
-    );
-
     let guard = state.read().await;
-    for (address, last_synced) in before_last_synced {
+    for (address, last_synced, last_block_number, target_block_time) in before_freshness {
         let Some(AMM::MetricPropPool(pool)) = guard.get(&address) else {
             panic!("pool {address} missing")
         };
@@ -385,10 +385,17 @@ async fn chain_reconcile_populates_provider_state_without_titan() -> Result<()> 
             !pool.oracle_guards.is_empty(),
             "{address}: chain reconcile fetched no priceGuard"
         );
-        assert!(pool.target_block_time > 0, "{address}: no target time");
         assert_eq!(
             pool.last_synced_block, last_synced,
             "{address}: reconcile must not move last_synced_block"
+        );
+        assert_eq!(
+            pool.last_block_number, last_block_number,
+            "{address}: chain reconcile only refreshes provider/oracle fields; it must not promote pool-storage freshness"
+        );
+        assert_eq!(
+            pool.target_block_time, target_block_time,
+            "{address}: chain reconcile must not advance the quote target time without rereading slot0/bins"
         );
         assert!(
             pool.venue_sequences.is_empty(),

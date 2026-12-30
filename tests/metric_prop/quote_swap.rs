@@ -16,6 +16,7 @@ use amms::amms::{
         provider::{MetricPriceProvider, MetricPriceProviderModel, MetricPriceProviderV1Config},
         quote::quote_for_pool,
         reconcile::advance_target_block_time,
+        swap::swap_exact_out_mut,
         types::{
             MetricBinState, MetricBinTotals, MetricOracleReading, MAX_POS_BIN,
             METRIC_COMPRESSED_ORACLE,
@@ -287,4 +288,61 @@ fn processed_head_and_wall_clock_gate_stale_snapshots() {
     standalone.target_block_time = 1_000;
     standalone.last_block_number = Some(1);
     assert!(standalone.quote_is_fresh_at(999_999));
+}
+
+#[test]
+fn calculate_price_uses_whole_token_reference_without_decimal_scaling() {
+    let mut pool = synthetic_pool();
+    pool.decimals0 = 18;
+    pool.decimals1 = 6;
+    let p = pool.calculate_price(TOKEN0, TOKEN1).unwrap();
+    assert!(
+        (p - 2000.0).abs() < 1e-6,
+        "WETH/USDC-like reference must be ~2000, got {p}"
+    );
+    let inv = pool.calculate_price(TOKEN1, TOKEN0).unwrap();
+    assert!((inv - 0.0005).abs() < 1e-10, "inverse price got {inv}");
+}
+
+#[test]
+fn quote_handles_oversized_margin_and_confidence_without_panicking() {
+    let mut pool = synthetic_pool();
+    if let MetricPriceProviderModel::PriceProviderV1(c) = &mut pool.provider.model {
+        c.margin_step = 1_000_000_000_000_000_001;
+    }
+    let msg = quote_for_pool(&pool).unwrap_err().to_string();
+    assert!(msg.contains("marginStep"), "unexpected error: {msg}");
+
+    if let MetricPriceProviderModel::PriceProviderV1(c) = &mut pool.provider.model {
+        c.margin_step = i128::MIN;
+    }
+    let msg = quote_for_pool(&pool).unwrap_err().to_string();
+    assert!(msg.contains("marginStep"), "unexpected error: {msg}");
+
+    if let MetricPriceProviderModel::PriceProviderV1(c) = &mut pool.provider.model {
+        c.margin_step = 0;
+        c.confidence_param = U256::MAX;
+    }
+    pool.oracle_readings.get_mut(&feed()).unwrap().spread0 = 1;
+    let msg = quote_for_pool(&pool).unwrap_err().to_string();
+    assert!(
+        msg.contains("overflow"),
+        "confidence overflow must fail closed, got: {msg}"
+    );
+}
+
+#[test]
+fn exact_out_clamps_before_scaled_u128_limit() {
+    let mut pool = synthetic_pool();
+    pool.immutables.token1_scale_multiplier = U256::from(1_000_000_000_000u64);
+    let requested = U256::from(1_000_000_000_000_000_000_000_000_000_000u128); // 1e30 raw token1
+    let mut copy = pool.clone();
+    let res = swap_exact_out_mut(&mut copy, TOKEN0, TOKEN1, requested)
+        .expect("oversized exact-out must clamp to available output, not error");
+    assert!(res.amount_in_effective > U256::ZERO);
+    assert!(res.amount_out > U256::ZERO);
+    assert!(
+        res.amount_out < requested,
+        "partial fill must return actual output, not requested"
+    );
 }

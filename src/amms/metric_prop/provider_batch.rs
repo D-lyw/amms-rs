@@ -26,10 +26,10 @@ use crate::amms::error::AMMError;
 use super::{
     multicall::{aggregate3_batch, BatchCall},
     provider::{
-        i256_to_i128, MetricAnchoredPriceProviderConfig, MetricCompressedOracleMidSpreadSource,
-        MetricNoExpiryHalfSpreadConfig, MetricPriceProvider, MetricPriceProviderModel,
-        MetricPriceProviderV1Config, MetricSourceModel, MetricUnsupportedProvider,
-        METRIC_PROVIDER_VERSION_NOEXPIRY, METRIC_PROVIDER_VERSION_V1_0,
+        i256_to_i128, margin_step_within_bounds, MetricAnchoredPriceProviderConfig,
+        MetricCompressedOracleMidSpreadSource, MetricNoExpiryHalfSpreadConfig, MetricPriceProvider,
+        MetricPriceProviderModel, MetricPriceProviderV1Config, MetricSourceModel,
+        MetricUnsupportedProvider, METRIC_PROVIDER_VERSION_NOEXPIRY, METRIC_PROVIDER_VERSION_V1_0,
     },
     types::{
         IMetricAnchoredPriceProvider, IMetricPriceProvider, IMetricPriceProviderV1,
@@ -144,11 +144,15 @@ enum ParamKind {
 }
 
 fn plain_config(fields: &ProviderFields) -> Result<MetricPriceProviderV1Config, &'static str> {
+    let margin_step = fields.margin_step.ok_or("marginStep")?;
+    if !margin_step_within_bounds(margin_step) {
+        return Err("marginStep out of range");
+    }
     Ok(MetricPriceProviderV1Config {
         offchain_oracle: fields.offchain_oracle.ok_or("offchainOracle")?,
         offchain_feed_id: fields.offchain_feed_id.ok_or("offchainFeedId")?,
         max_time_delta: fields.max_time_delta.ok_or("MAX_TIME_DELTA")?,
-        margin_step: fields.margin_step.ok_or("marginStep")?,
+        margin_step,
         confidence_param: fields.confidence_param.ok_or("confidenceParam")?,
     })
 }
@@ -166,6 +170,10 @@ fn noexpiry_config(
 fn anchored_config(
     fields: &ProviderFields,
 ) -> Result<MetricAnchoredPriceProviderConfig, &'static str> {
+    let margin_step = fields.margin_step.ok_or("marginStep")?;
+    if !margin_step_within_bounds(margin_step) {
+        return Err("marginStep out of range");
+    }
     Ok(MetricAnchoredPriceProviderConfig {
         offchain_oracle: fields.offchain_oracle.ok_or("offchainOracle")?,
         base_feed_id: fields.base_feed_id.ok_or("baseFeedId")?,
@@ -181,7 +189,7 @@ fn anchored_config(
         quote_max_staleness: fields.quote_max_staleness.ok_or("quoteMaxStaleness")?,
         base_spread_mult: fields.base_spread_mult.ok_or("baseSpreadMult")?,
         quote_spread_mult: fields.quote_spread_mult.ok_or("quoteSpreadMult")?,
-        margin_step: fields.margin_step.ok_or("marginStep")?,
+        margin_step,
     })
 }
 

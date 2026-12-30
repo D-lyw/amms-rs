@@ -34,9 +34,8 @@ use crate::amms::metric_prop::provider::{
     MetricSourceModel,
 };
 use crate::amms::metric_prop::reconcile::{
-    advance_chain_freshness, fetch_mutable_price_provider, fetch_oracle_readings,
-    fetch_price_guards, merge_oracle_readings, merge_price_guards, merge_provider_config,
-    merge_source_paused, MetricFeedKey,
+    fetch_mutable_price_provider, fetch_oracle_readings, fetch_price_guards, merge_oracle_readings,
+    merge_price_guards, merge_provider_config, merge_source_paused, MetricFeedKey,
 };
 use crate::amms::pendle::PendlePool;
 use crate::amms::rocketpool::RocketPoolConverter;
@@ -1637,7 +1636,6 @@ pub struct MetricReconcileStats {
     pub oracle_reading_changes: usize,
     pub guard_changes: usize,
     pub paused_changes: usize,
-    pub target_block_time_advances: usize,
     pub errors: usize,
 }
 
@@ -1647,7 +1645,6 @@ impl MetricReconcileStats {
             || self.oracle_reading_changes > 0
             || self.guard_changes > 0
             || self.paused_changes > 0
-            || self.target_block_time_advances > 0
     }
 }
 
@@ -1733,25 +1730,6 @@ where
     }))
 }
 
-/// 读取 canonical 块时间戳；失败返回 None（不影响 provider/oracle 部分）。
-async fn fetch_metric_block_timestamp<N, P>(provider: &P, block: u64) -> Option<u64>
-where
-    N: Network,
-    P: Provider<N>,
-{
-    let header: Result<serde_json::Value, _> = provider
-        .raw_request(
-            "eth_getBlockByNumber".into(),
-            (alloy::eips::BlockNumberOrTag::Number(block), false),
-        )
-        .await;
-    header
-        .ok()?
-        .get("timestamp")?
-        .as_str()
-        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-}
-
 /// 一次性执行 Metric 的 provider/oracle 对账：读取在锁外，合并只持短写锁。
 ///
 /// 注意：这里**不更新** `last_synced_block`，也不修改 slot0/bins/binTotals/
@@ -1781,7 +1759,6 @@ where
         .await
         .map_err(|e| AMMError::Msg(format!("metric reconcile: storage head query failed: {e}")))?;
     let block_id = BlockId::Number(block.into());
-    let block_timestamp = fetch_metric_block_timestamp(provider, block).await;
 
     let mut stats = MetricReconcileStats::default();
 
@@ -1927,17 +1904,12 @@ where
         .collect()
         .await;
 
-    // --- Phase 6: 短写锁合并（只写 provider 侧字段 + target_block_time） ---
+    // --- Phase 6: 短写锁合并（只写 provider 侧字段；不推进报价目标水位） ---
     let mut write_guard = state.write().await;
     for address in all_addresses {
         let Some(AMM::MetricPropPool(pool)) = write_guard.get_mut_cow(&address) else {
             continue;
         };
-        if let Some(timestamp) = block_timestamp {
-            if advance_chain_freshness(pool, block, timestamp) {
-                stats.target_block_time_advances += 1;
-            }
-        }
         stats.oracle_reading_changes += merge_oracle_readings(pool, &readings);
         stats.guard_changes += merge_price_guards(pool, &guards, block);
     }
@@ -2000,7 +1972,6 @@ pub async fn start_metric_prop_sync_task<N, P>(
                         oracle_reading_changes = stats.oracle_reading_changes,
                         guard_changes = stats.guard_changes,
                         paused_changes = stats.paused_changes,
-                        target_block_time_advances = stats.target_block_time_advances,
                         errors = stats.errors,
                         "Metric provider/oracle reconcile applied"
                     );

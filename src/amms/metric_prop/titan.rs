@@ -196,12 +196,17 @@ pub fn apply_titan_snapshot(
         }
         // 优先用这个 venue 自己的 slot；缺失时退回 snapshot 的聚合 slot。
         let slot = venue.slot.or(snapshot.slot);
-        pool.last_slot = slot;
-        pool.last_block_number = venue.block_number.or(snapshot.block_number);
         if let Some(s) = slot {
-            pool.target_block_time = slot_to_block_time(s);
+            pool.last_slot = Some(pool.last_slot.map_or(s, |current| current.max(s)));
+            pool.target_block_time = pool.target_block_time.max(slot_to_block_time(s));
         }
-        outcome.slot = slot;
+        if let Some(block) = venue.block_number.or(snapshot.block_number) {
+            pool.last_block_number = Some(
+                pool.last_block_number
+                    .map_or(block, |current| current.max(block)),
+            );
+        }
+        outcome.slot = pool.last_slot;
         outcome.block_number = pool.last_block_number;
 
         if changed {
@@ -407,6 +412,46 @@ mod tests {
         assert_eq!(out.readings_applied, 1);
         assert!(out.affected_pools.is_empty());
         assert_eq!(pool.pair_sequence, U256::from(2u64));
+    }
+
+    #[test]
+    fn later_venue_cannot_roll_back_titan_slot_or_block() {
+        let mut pool = fixture_pool();
+        let feed = pool.provider.model.feed_ids()[0];
+        let cslot = metric_compressed_oracle_slot(feed);
+        let word = "0x02025c64c0c000000000ffff00000000ffff00000000ffff0001a2a123e95800";
+        let other_quote = Address::repeat_byte(0xA1);
+        let venue = |quote: Address, sequence: u64, slot: u64, block: u64| {
+            json!({
+                "maker": "Metric",
+                "quoteAddress": quote.to_string(),
+                "pricedAddresses": [pool.pool_address.to_string()],
+                "assetPairs": [{"token_1": WETH.to_string(), "token_2": USDC.to_string()}],
+                "pairSequences": [sequence.to_string()],
+                "slot": slot,
+                "blockNumber": block,
+                "stateOverride": {
+                    METRIC_COMPRESSED_ORACLE.to_string(): {
+                        "stateDiff": { cslot.to_string(): word }
+                    }
+                }
+            })
+        };
+        let value = json!({
+            "venues": [
+                venue(METRIC_COMPRESSED_ORACLE, 1, 15_931_317, 26_690_692),
+                venue(other_quote, 1, 15_931_316, 26_690_691)
+            ]
+        });
+        let snapshot = TitanOverridesSnapshot::parse(&value).unwrap();
+        let out = apply_titan_snapshot(&mut pool, &snapshot);
+
+        assert_eq!(pool.venue_sequences.len(), 2);
+        assert_eq!(pool.last_slot, Some(15_931_317));
+        assert_eq!(pool.last_block_number, Some(26_690_692));
+        assert_eq!(pool.target_block_time, 1_606_824_023 + 12 * 15_931_317);
+        assert_eq!(out.slot, Some(15_931_317));
+        assert_eq!(out.block_number, Some(26_690_692));
     }
 
     #[test]

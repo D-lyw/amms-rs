@@ -654,6 +654,9 @@ pub struct MetricSwapResult {
 ///
 /// 成功时**就地更新**池的 slot0 游标 / bin balances / binTotals（与合约 `swap` 一致）。
 /// 失败时返回 Err 并保持 pool 不变（在临时 clone 上执行、成功后才写回）。
+///
+/// 与 Metric 合约一致：exact-in 在书深不足时允许**部分成交**，返回的
+/// `amount_in_effective` 可能小于请求的 `amount_in`，不是错误。
 pub fn swap_exact_in_mut(
     pool: &mut MetricPropPool,
     token_in: Address,
@@ -1033,6 +1036,9 @@ fn swap_exact_in_core(
 /// 成功时就地更新 pool（slot0 / bin balances / binTotals），与合约 `swap`
 /// 的 `amountSpecified < 0` 路径一致。返回 `amount_in_effective` = 需要付的
 /// token_in（外部单位，向上取整）。
+///
+/// 与 Metric 合约一致：请求输出超过可用量时合约会 clamp 并**部分成交**；
+/// 返回的 `amount_out` 可能小于请求值，调用方需要检查。
 pub fn swap_exact_out_mut(
     pool: &mut MetricPropPool,
     token_in: Address,
@@ -1060,12 +1066,18 @@ pub fn swap_exact_out_mut(
     } else {
         pool.immutables.token0_scale_multiplier
     };
-    let amount_out_scaled = amount_out
-        .checked_mul(scale_out)
-        .ok_or_else(|| err("amountOut scaling overflow"))?;
-    if amount_out_scaled > U256::from(u128::MAX) {
-        return Err(err("amountScaled exceeds u128::MAX"));
-    }
+    // 合约先按可用输出量 clamp 再做 scaling；必须先 clamp 再检查 u128 上界。
+    // 否则一个远大于池深、但 raw 值合法（<= int128）的 exact-out 请求会在本地
+    // 因 `amount_out * scale_out` 溢出而 Err，链上 quoter 却能成功返回部分成交。
+    let available_out_scaled = if zero_for_one {
+        U256::from(pool.bin_totals.scaled_token1)
+    } else {
+        U256::from(pool.bin_totals.scaled_token0)
+    };
+    let amount_out_scaled = match amount_out.checked_mul(scale_out) {
+        Some(v) if v <= available_out_scaled => v,
+        _ => available_out_scaled,
+    };
 
     let reference = U256::from(quote.reference);
     let bid = U256::from(quote.bid);

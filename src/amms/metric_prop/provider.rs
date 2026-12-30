@@ -28,6 +28,14 @@ use crate::amms::metric_prop::types::{
 /// 当前支持的标准 provider 版本。
 pub const METRIC_PROVIDER_VERSION_V1_0: &str = "1.1.0";
 
+/// `marginStep` / `spread` 的 100% 基准（1e18）。
+pub const METRIC_BPS_BASE: u128 = 1_000_000_000_000_000_000;
+
+/// `marginStep` 取自 provider 的链上 int256；超出 ±100% 时报价塑形会下溢/溢出。
+pub fn margin_step_within_bounds(margin_step: i128) -> bool {
+    margin_step.unsigned_abs() <= METRIC_BPS_BASE
+}
+
 /// 一个 Metric 池实际使用的 Price Provider 及其分类。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricPriceProvider {

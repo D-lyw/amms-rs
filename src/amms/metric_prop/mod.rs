@@ -22,7 +22,8 @@
 //! - provider/oracle 周期对账：`state_space::sync_services::start_metric_prop_sync_task`
 //!   （默认 30s，独立于通用 maintenance）；链上读取与合并见 `reconcile.rs`。
 //!
-//! 尚待补：独立 `tests/metric_prop*` 与未建模的 provider 类型（见 docs §8/§9）。
+//! 独立回归测试在 `tests/metric_prop*`；尚待 native 建模的 provider 类型见
+//! `docs/metric_prop_internal.md` §6.4 / §8。
 
 mod arith;
 pub mod batch;
@@ -388,16 +389,16 @@ impl AutomatedMarketMaker for MetricPropPool {
         }
         let quote = quote::quote_for_pool(self)?;
         let price = quote.reference as f64 / (1u128 << 64) as f64;
-        let (p, dec_base, dec_quote) =
-            if base_token == self.token0() && quote_token == self.token1() {
-                (price, self.decimals0, self.decimals1)
-            } else if base_token == self.token1() && quote_token == self.token0() {
-                (1.0 / price, self.decimals1, self.decimals0)
-            } else {
-                return Err(AMMError::TokenNotFound(base_token));
-            };
-        let scale = 10f64.powi(dec_base as i32 - dec_quote as i32);
-        Ok(p * scale)
+        // Provider reference is already "whole token1 per whole token0"
+        // (docs/metric_prop_internal.md §4); do NOT apply token-decimal scaling
+        // here. WETH/USDC must report ~3000, not ~3e15.
+        if base_token == self.token0() && quote_token == self.token1() {
+            Ok(price)
+        } else if base_token == self.token1() && quote_token == self.token0() {
+            Ok(1.0 / price)
+        } else {
+            Err(AMMError::TokenNotFound(base_token))
+        }
     }
 
     fn has_sufficient_liquidity(&self) -> bool {

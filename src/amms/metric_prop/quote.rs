@@ -21,7 +21,7 @@ use super::arith::{mul_div_ceil, mul_div_floor, ONE_X64};
 use super::provider::{
     MetricAnchoredPriceProviderConfig, MetricCompressedOracleMidSpreadSource,
     MetricNoExpiryHalfSpreadConfig, MetricPriceProviderModel, MetricPriceProviderV1Config,
-    MetricSourceModel,
+    MetricSourceModel, METRIC_BPS_BASE,
 };
 use super::types::{MetricOracleReading, MetricPriceGuard};
 use super::MetricPropPool;
@@ -36,7 +36,7 @@ pub struct MetricQuote {
 
 const Q64: U256 = ONE_X64;
 const ORACLE_DECIMALS: u64 = 100_000_000;
-const BPS_BASE: u128 = 1_000_000_000_000_000_000;
+const BPS_BASE: u128 = METRIC_BPS_BASE;
 const CONFIDENCE_BASE: u128 = 10_000_000_000;
 const STALL_SPREAD: u16 = u16::MAX;
 const SATURATED_SPREAD: u16 = u16::MAX - 1;
@@ -120,6 +120,9 @@ pub fn price_provider_v1_quote(
         .ok_or_else(|| err("confidence overflow"))?;
 
     let cb = U256::from(CONFIDENCE_BASE);
+    let cb_plus_n = cb
+        .checked_add(n)
+        .ok_or_else(|| err("confidence base + spread overflow"))?;
     let bid_num = if n >= cb {
         U256::ZERO
     } else {
@@ -127,15 +130,25 @@ pub fn price_provider_v1_quote(
             .ok_or_else(|| err("bid num overflow"))?
     };
     let ask_num = mid
-        .checked_mul(cb + n)
+        .checked_mul(cb_plus_n)
         .ok_or_else(|| err("ask num overflow"))?;
 
     let bps = U256::from(BPS_BASE);
     let abs_step = U256::from(c.margin_step.unsigned_abs());
     let (step_bid, step_ask) = if c.margin_step >= 0 {
-        (bps - abs_step, bps + abs_step)
+        (
+            bps.checked_sub(abs_step)
+                .ok_or_else(|| err("marginStep exceeds 100%"))?,
+            bps.checked_add(abs_step)
+                .ok_or_else(|| err("marginStep exceeds 100%"))?,
+        )
     } else {
-        (bps + abs_step, bps - abs_step)
+        (
+            bps.checked_add(abs_step)
+                .ok_or_else(|| err("marginStep exceeds 100%"))?,
+            bps.checked_sub(abs_step)
+                .ok_or_else(|| err("marginStep exceeds 100%"))?,
+        )
     };
 
     let shaped_denom = U256::from(ORACLE_DECIMALS)
@@ -164,7 +177,7 @@ pub fn price_provider_v1_quote(
 
     // E8 量化 cover（PriceProvider 的 step 6）。
     let cover_factor = std::cmp::max(
-        (cb + n)
+        cb_plus_n
             .checked_mul(step_ask)
             .ok_or_else(|| err("cover factor overflow"))?,
         cb.checked_mul(bps)
@@ -418,6 +431,9 @@ pub fn no_expiry_half_spread_quote(
     if n >= cb {
         return Err(err("confidence >= 100%"));
     }
+    let cb_plus_n = cb
+        .checked_add(n)
+        .ok_or_else(|| err("confidence base + spread overflow"))?;
 
     let denom = U256::from(ORACLE_DECIMALS)
         .checked_mul(cb)
@@ -431,7 +447,7 @@ pub fn no_expiry_half_spread_quote(
     .ok_or_else(|| err("bid mulDiv overflow"))?;
     let ask = mul_div_ceil(
         mid + U256::from(1u64),
-        Q64.checked_mul(cb + n)
+        Q64.checked_mul(cb_plus_n)
             .ok_or_else(|| err("ask factor overflow"))?,
         denom,
     )

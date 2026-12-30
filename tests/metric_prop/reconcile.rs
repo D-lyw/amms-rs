@@ -12,8 +12,8 @@ use amms::amms::metric_prop::{
         MetricSourceModel,
     },
     reconcile::{
-        advance_chain_freshness, advance_target_block_time, merge_oracle_readings,
-        merge_price_guards, merge_provider_config, merge_source_paused, MetricFeedKey,
+        advance_target_block_time, merge_oracle_readings, merge_price_guards,
+        merge_provider_config, merge_source_paused, MetricFeedKey,
     },
     types::{MetricOracleReading, MetricPriceGuard, METRIC_COMPRESSED_ORACLE, METRIC_PYTH_ORACLE},
     MetricPropPool,
@@ -331,18 +331,4 @@ fn merge_realtime_does_not_roll_back_with_older_existing() {
     assert_eq!(fresh.last_slot, Some(25));
     assert_eq!(fresh.pair_sequence, U256::from(5u64));
     assert_eq!(fresh.last_synced_block, 150);
-}
-
-#[test]
-fn chain_freshness_advances_block_and_time_monotonically() {
-    let mut pool = MetricPropPool::new(address!("0x2639728C2d03f382ef864CE8Af77A70A41956C6c"));
-    assert!(advance_chain_freshness(&mut pool, 100, 1_000));
-    assert_eq!(pool.last_block_number, Some(100));
-    assert_eq!(pool.target_block_time, 1_000);
-    assert!(!advance_chain_freshness(&mut pool, 99, 999));
-    assert_eq!(pool.last_block_number, Some(100));
-    assert_eq!(pool.target_block_time, 1_000);
-    assert!(advance_chain_freshness(&mut pool, 101, 1_012));
-    assert_eq!(pool.last_block_number, Some(101));
-    assert_eq!(pool.target_block_time, 1_012);
 }
