@@ -76,12 +76,12 @@ struct WalkScratch {
     fill_base: Vec<U256>,
 }
 
-fn pow10(decimals: u8) -> U256 {
+fn pow10(decimals: u8) -> Option<U256> {
     let mut d = U256::from(1u64);
     for _ in 0..decimals {
-        d *= U256::from(10u64);
+        d = d.checked_mul(U256::from(10u64))?;
     }
-    d
+    Some(d)
 }
 
 fn level(maker: &BopAmmMaker, is_buy: bool, index: usize) -> BopAmmLevel {
@@ -106,7 +106,7 @@ fn walk_once(
     if spec.lot_size.is_zero() || spec.tick_size == 0 {
         return None;
     }
-    let d = pow10(spec.decimals);
+    let d = pow10(spec.decimals)?;
     let lot = spec.lot_size;
     let tick = U256::from(spec.tick_size);
 
@@ -553,5 +553,13 @@ mod tests {
         .unwrap();
         assert_eq!(usdc, U256::from(100_000_000u64));
         assert_eq!(out, U256::from(1_000_000u64));
+    }
+
+    #[test]
+    fn pow10_rejects_wrapping_decimals() {
+        assert_eq!(pow10(0), Some(U256::from(1u8)));
+        assert_eq!(pow10(6), Some(U256::from(1_000_000u64)));
+        assert!(pow10(77).is_some());
+        assert!(pow10(78).is_none());
     }
 }

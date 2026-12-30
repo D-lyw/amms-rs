@@ -339,6 +339,16 @@ impl FermiPropPool {
             None => out,
         }
     }
+
+    /// `10^(8 + decimals_a - decimals_b)` used by the v2 quote scale.
+    /// Fail closed on reversed/oversized decimals instead of silently treating
+    /// the exponent as 8 or wrapping `u128::pow`.
+    fn engine_scale(&self) -> Option<U256> {
+        let diff = self.decimals_a.checked_sub(self.decimals_b)?;
+        let exponent = 8u32.checked_add(u32::from(diff))?;
+        let scale = 10u128.checked_pow(exponent)?;
+        Some(U256::from(scale))
+    }
 }
 
 impl Default for FermiPropPool {
@@ -447,8 +457,7 @@ impl FermiPropPool {
         }
         let lane = U256::from(self.lane.fair_price_e8);
         let forward = token_in == self.token_a;
-        let dec_diff = self.decimals_a.saturating_sub(self.decimals_b) as u32;
-        let scale = U256::from(10u128.pow(8 + dec_diff));
+        let scale = self.engine_scale()?;
         let one_e18 = U256::from(1_000_000_000_000_000_000u128);
         let one_e22 = U256::from(10_000_000_000_000_000_000_000u128);
 
@@ -631,8 +640,7 @@ impl FermiPropPool {
         }
         let lane = U256::from(self.lane.fair_price_e8);
         let forward = token_in == self.token_a;
-        let dec_diff = self.decimals_a.saturating_sub(self.decimals_b) as u32;
-        let scale = U256::from(10u128.pow(8 + dec_diff));
+        let scale = self.engine_scale()?;
         let one_e18 = U256::from(1_000_000_000_000_000_000u128);
         let one_e22 = U256::from(10_000_000_000_000_000_000_000u128);
 
@@ -1020,8 +1028,9 @@ impl AutomatedMarketMaker for FermiPropPool {
                     let amount_in = U256::from_be_slice(&data[..32]);
                     let block_word = U256::from(block);
                     if token_in == self.token_a && token_out == self.token_b {
-                        let dec_diff = self.decimals_a.saturating_sub(self.decimals_b) as u32;
-                        let scale = U256::from(10u128.pow(8 + dec_diff));
+                        let Some(scale) = self.engine_scale() else {
+                            return Ok(SyncAction::Resync);
+                        };
                         let lane = U256::from(self.lane.fair_price_e8);
                         if let Some(notional) = amount_in.checked_mul(lane) {
                             let x = notional / scale;
@@ -2485,5 +2494,17 @@ mod tests {
         let log = pair_event_log(FERMI_PAIR_UNREGISTERED_EVENT, weth, usdt, None);
         assert!(matches!(pool.sync(&log).unwrap(), SyncAction::None));
         assert!(!pool.active);
+    }
+
+    #[test]
+    fn engine_scale_rejects_reversed_or_oversized_decimals() {
+        let mut pool = weth_usdt_pool();
+        assert!(pool.engine_scale().is_some());
+        pool.decimals_a = 6;
+        pool.decimals_b = 18;
+        assert!(pool.engine_scale().is_none());
+        pool.decimals_a = 50;
+        pool.decimals_b = 0;
+        assert!(pool.engine_scale().is_none());
     }
 }

@@ -1032,6 +1032,17 @@ impl<N, P> StateSpaceManager<N, P> {
                 _ => return Ok(PendingExecutionOutcome::MissingPool),
             }
         };
+        // Do not read chain state ahead of the local event/realtime head.
+        // Otherwise a canonical target while logs lag would make apply_snapshot
+        // clear a still-valid processed_head+1 Titan quote.
+        let target_block = {
+            let realtime = state.read().await.realtime_head.load(Ordering::Relaxed);
+            if realtime == 0 {
+                target_block
+            } else {
+                target_block.min(realtime)
+            }
+        };
         let snapshot = match crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
             &probe,
             BlockId::from(target_block),

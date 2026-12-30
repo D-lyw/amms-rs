@@ -294,6 +294,7 @@ where
     let results = init_pools_batch::<N, P>(metric_pools, block, &provider).await?;
 
     let mut initialized: Vec<Option<MetricPropPool>> = (0..results.len()).map(|_| None).collect();
+    let mut last_error: Option<AMMError> = None;
     for (i, result) in results.into_iter().enumerate() {
         match result {
             Ok(pool) => initialized[i] = Some(pool),
@@ -305,7 +306,19 @@ where
                     "metric: unsupported provider; skipping pool in batch"
                 );
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                warn!(
+                    pool = %addresses[i],
+                    error = %e,
+                    "metric: init failed for one pool; continuing with other pools"
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+    if initialized.iter().all(Option::is_none) {
+        if let Some(e) = last_error {
+            return Err(e);
         }
     }
 

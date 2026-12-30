@@ -33,6 +33,9 @@ use super::hooks::HookRegistry;
 use super::StateSpace;
 
 /// Ethereum PropAMM variants managed by this task.
+///
+/// Metric is intentionally excluded: it has its own 30s provider/oracle
+/// reconcile task (`start_metric_prop_sync_task`) with a separate field set.
 pub const ETHEREUM_PROPAMM_VARIANTS: [Variant; 8] = [
     Variant::FermiPropPool,
     Variant::StelaxisPropPool,

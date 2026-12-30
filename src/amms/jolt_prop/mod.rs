@@ -467,7 +467,11 @@ impl AutomatedMarketMaker for JoltPropPool {
         let from = Address::from_word(topics[1]);
         let to = Address::from_word(topics[2]);
         let amount = U256::from_be_slice(&data[..32]);
-        let block = log.block_number.unwrap_or(self.last_synced_block);
+        let Some(block) = log.block_number else {
+            return Err(AMMError::Msg(
+                "jolt: Transfer log missing block_number".into(),
+            ));
+        };
         if self.balance_ledger.record_transfer(
             block,
             token_is_token0,
@@ -542,12 +546,14 @@ impl AutomatedMarketMaker for JoltPropPool {
             .last_synced_block
             .max(self.balance_ledger.anchor_block())
             .saturating_add(1);
+        let amount_in_i = i128::try_from(amount_in)
+            .map_err(|_| AMMError::Msg("jolt: simulate amount_in exceeds i128".into()))?;
+        let out_i = i128::try_from(out)
+            .map_err(|_| AMMError::Msg("jolt: simulate amount_out exceeds i128".into()))?;
         if zero_for_one {
-            self.balance_ledger
-                .record(sim_block, amount_in.to::<i128>(), -(out.to::<i128>()));
+            self.balance_ledger.record(sim_block, amount_in_i, -out_i);
         } else {
-            self.balance_ledger
-                .record(sim_block, -(out.to::<i128>()), amount_in.to::<i128>());
+            self.balance_ledger.record(sim_block, -out_i, amount_in_i);
         }
         Ok(out)
     }

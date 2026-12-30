@@ -452,8 +452,8 @@ provider/oracle 对账已由独立 30s 任务实现（见 §6.1）。
   `MetricPriceProviderModel::Unsupported`，返回
   `AMMError::UnsupportedProvider { provider, reason }`。
 - `MetricPropFactory` / `batch::init_batch` 遇到该错误会 `warn!` 并跳过该池；
-  其他初始化错误仍正常向上抛出。批量初始化返回的每个 Metric 池都保证是
-  native supported provider。
+  其他单池初始化错误也按池隔离、`warn!` 后跳过（全批都失败时返回最后错误）。
+  批量初始化返回的每个 Metric 池都保证是 native supported provider。
 - `quote_for_pool` 的 Unsupported arm 直接返回错误；`is_routable()` 要求已初始化、
   未 pause、provider model supported、且至少有一条 oracle 读数。
 - Titan consumer 不再有 Metric fallback worker；主循环只做正常 snapshot 应用。
@@ -581,7 +581,10 @@ examples/metric_prop_reconcile_probe.rs 链上 provider/oracle 对账探针
    P2 1.2.0 → P3 TWAP/spot → P4 XAUt wrapper）。
 3. **语义/边界**：`calculate_price` 目前仅用 quote 的 `reference`（未含
    `curPosInBin` deviation/spread）；`has_sufficient_liquidity` 不检查 bin 库存。
-   这两项需按消费者语义决定是否调整。
+   这两项需按消费者语义决定是否调整。Metric 合约的 exact-in/exact-out 均允许
+   partial fill（本地与 `MetricOmmSwapQuoter` 对拍一致）；`simulate_swap_exact_out`
+   只返回实际输入量、无法暴露实际输出量，需要检查输出的调用方应使用
+   `swap_exact_out_mut` 返回的 `MetricSwapResult.amount_out`。
 4. **live 验证缺口**：ChainlinkOracle 解码、6 个未在链上日志确认的池事件 topic、
    provider 参数可变性假设（标准模板参数视为不可变）仍需样本验证。
 5. **性能**：init_batch 已改为专用 Meta/Bins 批量合约 + Multicall3 批量

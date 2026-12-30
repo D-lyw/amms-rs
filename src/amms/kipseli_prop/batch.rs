@@ -352,6 +352,7 @@ where
             .await
             .map_err(|e| AMMError::Msg(format!("kipseli: get_block_number failed: {e}")))?,
     };
+    let fixed_block = BlockId::from(block_num);
     let mut out = Vec::with_capacity(amms.len());
     let mut last_error = None;
     for amm in amms {
@@ -359,7 +360,7 @@ where
             continue;
         };
         let pool_address = pool.virtual_address;
-        match init_one::<N, P>(&mut pool, block_number, &provider).await {
+        match init_one::<N, P>(&mut pool, fixed_block, &provider).await {
             Ok(()) => {
                 // The balanceOf reads inside init_one are block-end at block_num;
                 // transfers at or before this block must not be replayed.

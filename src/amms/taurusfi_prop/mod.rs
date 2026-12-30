@@ -605,7 +605,7 @@ impl TaurusFiPropPool {
         &self,
         base_token: Address,
         quote_token: Address,
-        _now_secs: u64,
+        now_secs: u64,
     ) -> Result<f64, AMMError> {
         if !self.is_token(base_token) || !self.is_token(quote_token) {
             return Err(AMMError::TokenNotFound(base_token));
@@ -613,7 +613,7 @@ impl TaurusFiPropPool {
         if base_token == quote_token {
             return Ok(1.0);
         }
-        if !self.lane_is_fresh() {
+        if !self.lane_is_fresh_at(now_secs) {
             return Err(AMMError::Msg("taurusfi: stale lane".to_string()));
         }
         if self.mid == 0 || self.price_scale.is_zero() {
@@ -1426,6 +1426,22 @@ mod tests {
         p.step = 0;
         p.default_step = 0;
         assert!(p.lane_is_fresh_at(ts));
+    }
+
+    #[test]
+    fn calculate_price_at_uses_injected_now() {
+        let mut p = boundary_pool();
+        let slot = 15_955_325u64;
+        let ts = taurusfi_block_time(slot);
+        p.quote_slot = Some(slot);
+        p.quote_block = Some(7);
+        p.word_header_ts = ts;
+        p.observe_target_block(7);
+        assert!(p.calculate_price_at(WETH, USDC, ts).is_ok());
+        assert!(
+            p.calculate_price_at(WETH, USDC, ts + 13).is_err(),
+            "calculate_price_at must not ignore its now_secs argument"
+        );
     }
 
     #[test]

@@ -243,38 +243,9 @@ impl TempestPropPool {
         if snapshot_block == 0 || snapshot_block < self.vault_snapshot_block {
             return false;
         }
-        if !self.vault_ledger.is_anchored() {
-            if self.vault_snapshot_block == 0 {
-                let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
-                if matches!(
-                    apply,
-                    VaultLedgerApply::SkippedStale | VaultLedgerApply::SkippedNoBlock
-                ) {
-                    self.vault_snapshot_block = self.vault_snapshot_block.max(snapshot_block);
-                    return false;
-                }
-                let (bal0, bal1) = self.vault_ledger.current();
-                let mut changed = false;
-                if self.vault_balance0 != bal0 {
-                    self.vault_balance0 = bal0;
-                    changed = true;
-                }
-                if self.vault_balance1 != bal1 {
-                    self.vault_balance1 = bal1;
-                    changed = true;
-                }
-                self.vault_snapshot_block = self.vault_ledger.anchor_block();
-                return changed;
-            }
-            let anchor_block = self.vault_snapshot_block.max(snapshot_block);
-            self.vault_ledger.anchor_current(
-                anchor_block,
-                self.vault_balance0,
-                self.vault_balance1,
-            );
-            self.vault_snapshot_block = anchor_block;
-            return false;
-        }
+        // Even if the ledger has not been anchored yet, an absolute balanceOf
+        // snapshot is authoritative. Do not stamp drifted local balances as a
+        // newer anchor (the old unanchored branch discarded this snapshot).
         let apply = self.vault_ledger.rebase(snapshot_block, snap0, snap1);
         if matches!(
             apply,
@@ -349,7 +320,7 @@ impl TempestPropPool {
         };
         if let Some(head) = &self.processed_head {
             let processed = head.load(Ordering::Relaxed);
-            if processed == 0 || lane_block <= processed {
+            if processed == 0 || lane_block != processed.saturating_add(1) {
                 return false;
             }
         } else {
@@ -1392,6 +1363,33 @@ mod tests {
             head.store(26_698_504, Ordering::Relaxed);
         }
         assert!(!p.lane_is_fresh_at(t));
+    }
+
+    #[test]
+    fn statespace_rejects_future_lane_block() {
+        let mut p = fixture();
+        let future_slot = 15_939_199;
+        let now = tempest_block_time(future_slot);
+        p.lane_slot = Some(future_slot);
+        p.lane_update_ts = now;
+        p.lane_block = Some(26_698_505); // processed_head+2
+        assert!(
+            !p.lane_is_fresh_at(now),
+            "N+2 lane must not be accepted as N+1 quote"
+        );
+    }
+
+    #[test]
+    fn unanchored_vault_snapshot_is_authoritative() {
+        let mut p = fixture();
+        p.vault_ledger = VaultDeltaLedger::new();
+        p.vault_snapshot_block = 100;
+        p.vault_balance0 = U256::from(1_000u64);
+        p.vault_balance1 = U256::from(2_000u64);
+        assert!(p.merge_reconcile_vault(U256::from(7u64), U256::from(9u64), 100));
+        assert_eq!(p.vault_balance0, U256::from(7u64));
+        assert_eq!(p.vault_balance1, U256::from(9u64));
+        assert_eq!(p.vault_ledger.anchor_block(), 100);
     }
 
     #[test]

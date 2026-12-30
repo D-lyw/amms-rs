@@ -451,7 +451,10 @@ impl AutomatedMarketMaker for BopAmmPropPool {
         if topics.len() < 4 || data.len() < 64 {
             return Ok(SyncAction::None);
         }
-        let maker_id = U256::from_be_bytes(topics[1].0).to::<u64>() as u8;
+        let maker_id = match u8::try_from(U256::from_be_bytes(topics[1].0)) {
+            Ok(id) => id,
+            Err(_) => return Ok(SyncAction::Resync),
+        };
         let token_in = Address::from_word(topics[2]);
         let token_out = Address::from_word(topics[3]);
         let amount_in = U256::from_be_slice(&data[..32]);
@@ -469,17 +472,26 @@ impl AutomatedMarketMaker for BopAmmPropPool {
         };
 
         let Some(block) = log.block_number else {
-            return Ok(SyncAction::None);
+            return Err(AMMError::Msg(
+                "bopamm: MakerFill log missing block_number".into(),
+            ));
         };
         if self.lane_block != Some(block) {
             return Ok(SyncAction::None);
         }
         let Some(mut book) = self.book.take() else {
-            return Ok(SyncAction::None);
+            return Ok(SyncAction::Resync);
         };
         let Some(maker_index) = book.makers.iter().position(|m| m.maker_id == maker_id) else {
             self.book = Some(book);
-            return Ok(SyncAction::None);
+            tracing::warn!(
+                target: "amms::bopamm_prop",
+                pool = %self.virtual_address,
+                maker_id,
+                block,
+                "bopamm: MakerFill references unknown maker; requesting resync"
+            );
+            return Ok(SyncAction::Resync);
         };
         if !math::apply_maker_fill(&mut book, side, maker_index, consumed_base, self.lot_size) {
             // State drift: do not silently keep a book that no longer explains

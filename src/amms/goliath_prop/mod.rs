@@ -53,12 +53,11 @@ pub use types::{
     goliath_slot_deadline, goliath_virtual_address, infer_goliath_base_quote,
     sorted_goliath_tokens, GoliathEngineConfig, GoliathReconcileSnapshot, GoliathSlot0,
     GoliathSnapshot, IGoliathAmm, IGoliathErc20, IGoliathPriceEngine, GOLIATH_AMM_ADDRESS,
-    GOLIATH_BEACON_GENESIS_TS,
-    GOLIATH_CHAIN_ID, GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT,
-    GOLIATH_ENGINE_WETH_USDT, GOLIATH_QUOTE_TOKENS, GOLIATH_SECS_PER_SLOT, GOLIATH_SWAPPED_EVENT,
-    GOLIATH_UPDATER_ADDRESS, GOLIATH_USDC, GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH,
-    GOLIATH_VAULT_WBTC_USDC, GOLIATH_VAULT_WBTC_USDT, GOLIATH_VAULT_WETH_USDT, GOLIATH_WBTC,
-    GOLIATH_WETH,
+    GOLIATH_BEACON_GENESIS_TS, GOLIATH_CHAIN_ID, GOLIATH_ENGINE_USDC_WETH,
+    GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT, GOLIATH_ENGINE_WETH_USDT,
+    GOLIATH_QUOTE_TOKENS, GOLIATH_SECS_PER_SLOT, GOLIATH_SWAPPED_EVENT, GOLIATH_UPDATER_ADDRESS,
+    GOLIATH_USDC, GOLIATH_USDT, GOLIATH_VAULT_USDC_WETH, GOLIATH_VAULT_WBTC_USDC,
+    GOLIATH_VAULT_WBTC_USDT, GOLIATH_VAULT_WETH_USDT, GOLIATH_WBTC, GOLIATH_WETH,
 };
 
 /// 1e18 定点单位。
@@ -377,12 +376,14 @@ impl GoliathPropPool {
         let cfg = self.engine_config_checked(snap.price_engine_address)?;
         let mut changed = false;
         let vault_changed = snap.vault_address != self.vault_address;
+        let engine_changed = snap.price_engine_address != self.price_engine_address;
+        let identity_changed = vault_changed || engine_changed;
         if vault_changed {
             self.vault_address = snap.vault_address;
             self.balance_ledger = GoliathVaultLedger::new();
             changed = true;
         }
-        if snap.price_engine_address != self.price_engine_address
+        if engine_changed
             || self.cap != cfg.cap
             || self.price_min != cfg.price_min
             || self.price_max != cfg.price_max
@@ -391,6 +392,15 @@ impl GoliathPropPool {
             self.cap = cfg.cap;
             self.price_min = cfg.price_min;
             self.price_max = cfg.price_max;
+            changed = true;
+        }
+        if identity_changed {
+            // Vault or price engine changed: the old Titan quote fields belong
+            // to the previous identity and must not be paired with the new
+            // engine's cap/guard. Wait for the next Titan snapshot.
+            self.quote_slot = None;
+            self.quote_block = None;
+            self.pair_sequence = U256::ZERO;
             changed = true;
         }
         if !self.pair_listed {
@@ -676,7 +686,11 @@ impl AutomatedMarketMaker for GoliathPropPool {
         };
         let amount_in = U256::from_be_slice(&data[..32]);
         let amount_out = U256::from_be_slice(&data[32..64]);
-        let block = log.block_number.unwrap_or(self.last_synced_block);
+        let Some(block) = log.block_number else {
+            return Err(AMMError::Msg(
+                "goliath: Swapped log missing block_number".into(),
+            ));
+        };
         self.apply_swapped(block, base_to_quote, amount_in, amount_out);
         Ok(SyncAction::None)
     }
@@ -1066,6 +1080,28 @@ mod tests {
         );
         assert_eq!(p.bal_base(), U256::from(111u64));
         assert_eq!(p.bal_quote(), U256::from(222u64));
+    }
+
+    #[test]
+    fn reconcile_identity_change_clears_old_titan_quote() {
+        let mut p = next_block_quote_pool();
+        assert!(p.quote_is_fresh());
+        let snap = GoliathReconcileSnapshot {
+            block: 26_693_492,
+            vault_address: Address::with_last_byte(0x99),
+            price_engine_address: p.price_engine_address,
+            bal_base: U256::from(111u64),
+            bal_quote: U256::from(222u64),
+        };
+        assert!(p.apply_reconcile_snapshot(&snap).unwrap());
+        assert_eq!(p.vault_address, snap.vault_address);
+        assert_eq!(p.quote_slot, None);
+        assert_eq!(p.quote_block, None);
+        assert_eq!(p.pair_sequence, U256::ZERO);
+        assert!(
+            !p.quote_is_fresh(),
+            "old Titan quote must not survive a vault/engine identity change"
+        );
     }
 
     #[test]

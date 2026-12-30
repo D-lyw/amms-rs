@@ -11,6 +11,7 @@ use alloy::{
     primitives::{Address, U256},
     providers::Provider,
 };
+use tracing::warn;
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -160,15 +161,35 @@ where
             .await
             .map_err(|e| AMMError::Msg(format!("tempest: get_block_number failed: {e}")))?,
     };
+    let fixed_block = BlockId::from(block_num);
     let mut out = Vec::with_capacity(amms.len());
+    let mut last_error: Option<AMMError> = None;
     for amm in amms {
         let AMM::TempestPropPool(mut pool) = amm else {
             continue;
         };
-        init_one::<N, P>(&mut pool, block_number, &provider).await?;
-        pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
-        pool.set_last_synced_block(block_num);
-        out.push(AMM::TempestPropPool(pool));
+        let pool_address = pool.virtual_address;
+        match init_one::<N, P>(&mut pool, fixed_block, &provider).await {
+            Ok(()) => {
+                pool.vault_snapshot_block = pool.vault_snapshot_block.max(block_num);
+                pool.set_last_synced_block(block_num);
+                out.push(AMM::TempestPropPool(pool));
+            }
+            Err(e) => {
+                warn!(
+                    target: "amms::tempest_prop",
+                    pool = %pool_address,
+                    error = %e,
+                    "tempest: init_one failed; skipping pool in batch"
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
     }
     Ok(out)
 }

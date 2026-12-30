@@ -17,6 +17,7 @@ use alloy::{
     primitives::{Address, U256},
     providers::Provider,
 };
+use tracing::warn;
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -29,8 +30,13 @@ use super::types::{
 };
 use super::TaurusFiPropPool;
 
-fn read_weights(words: &[U256; 16], offset: usize) -> [u64; TAURUSFI_LEVELS] {
-    std::array::from_fn(|i| words[offset + i].to::<u64>())
+fn read_weights(words: &[U256; 16], offset: usize) -> Option<[u64; TAURUSFI_LEVELS]> {
+    let mut out = [0u64; TAURUSFI_LEVELS];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let index = offset.checked_add(i)?;
+        *slot = u64::try_from(*words.get(index)?).ok()?;
+    }
+    Some(out)
 }
 
 fn sum_weights(w: &[u64; TAURUSFI_LEVELS]) -> u64 {
@@ -76,8 +82,10 @@ where
         .call()
         .await
         .map_err(|e| AMMError::Msg(format!("taurusfi: getLiquidity failed: {e}")))?;
-    let sell_weights = read_weights(&liquidity, 0);
-    let buy_weights = read_weights(&liquidity, 8);
+    let sell_weights = read_weights(&liquidity, 0)
+        .ok_or_else(|| AMMError::Msg("taurusfi: sell weights out of u64".to_string()))?;
+    let buy_weights = read_weights(&liquidity, 8)
+        .ok_or_else(|| AMMError::Msg("taurusfi: buy weights out of u64".to_string()))?;
     let sum_sell = sum_weights(&sell_weights);
     let sum_buy = sum_weights(&buy_weights);
     let params = oracle
@@ -118,11 +126,7 @@ where
         } else {
             cached_sell
         },
-        buy_weight_sum: if cached_buy == 0 {
-            sum_buy
-        } else {
-            cached_buy
-        },
+        buy_weight_sum: if cached_buy == 0 { sum_buy } else { cached_buy },
         params,
         default_step,
         vault_balance_base,
@@ -209,8 +213,10 @@ where
         .await
         .map_err(|e| AMMError::Msg(format!("taurusfi: getLiquidity failed: {e}")))?;
     // 16 words = 两组各 8：v3 反事实确认第 0 组是 sell base，第 1 组是 buy base。
-    pool.sell_weights = read_weights(&liquidity, 0);
-    pool.buy_weights = read_weights(&liquidity, 8);
+    pool.sell_weights = read_weights(&liquidity, 0)
+        .ok_or_else(|| AMMError::Msg("taurusfi: sell weights out of u64".to_string()))?;
+    pool.buy_weights = read_weights(&liquidity, 8)
+        .ok_or_else(|| AMMError::Msg("taurusfi: buy weights out of u64".to_string()))?;
     let sum_sell_from_weights = sum_weights(&pool.sell_weights);
     let sum_buy_from_weights = sum_weights(&pool.buy_weights);
 
@@ -306,9 +312,45 @@ where
         return Ok(Vec::new());
     }
 
-    for pool in &mut pools {
-        init_one::<N, P>(pool, fixed_block, &provider).await?;
-        pool.set_last_synced_block(block_num);
+    let mut out = Vec::with_capacity(pools.len());
+    let mut last_error: Option<AMMError> = None;
+    for mut pool in pools {
+        let pool_address = pool.virtual_address;
+        match init_one::<N, P>(&mut pool, fixed_block, &provider).await {
+            Ok(()) => {
+                pool.set_last_synced_block(block_num);
+                out.push(AMM::TaurusFiPropPool(pool));
+            }
+            Err(e) => {
+                warn!(
+                    target: "amms::taurusfi_prop",
+                    pool = %pool_address,
+                    error = %e,
+                    "taurusfi: init_one failed; skipping pool in batch"
+                );
+                last_error = Some(e);
+            }
+        }
     }
-    Ok(pools.into_iter().map(AMM::TaurusFiPropPool).collect())
+    if out.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_weight_fails_closed() {
+        let mut words = [U256::ZERO; 16];
+        words[0] = U256::from(u64::MAX) + U256::from(1u8);
+        assert!(read_weights(&words, 0).is_none());
+        words[0] = U256::from(7u64);
+        assert_eq!(read_weights(&words, 0).unwrap()[0], 7);
+        assert!(read_weights(&words, 12).is_none());
+    }
 }

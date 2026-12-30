@@ -120,7 +120,7 @@ impl DiscoverySync for TaurusFiPropFactory {
                 .block(to_block)
                 .await
                 .map_err(|e| AMMError::Msg(format!("taurusfi: getPairs failed: {e}")))?;
-            let pairs = decode_address_pairs(&raw);
+            let pairs = decode_address_pairs(&raw)?;
             let mut amms = Vec::new();
             for (a, b) in pairs {
                 // getPool 会规范化 base/quote 方向；不存在会 revert → 跳过。
@@ -150,27 +150,44 @@ impl DiscoverySync for TaurusFiPropFactory {
 }
 
 /// ABI decode `(address,address)[]`（getPairs 的返回）。
-fn decode_address_pairs(raw: &[u8]) -> Vec<(Address, Address)> {
+fn decode_address_pairs(raw: &[u8]) -> Result<Vec<(Address, Address)>, AMMError> {
     if raw.len() < 64 {
-        return Vec::new();
+        return Err(AMMError::Msg(
+            "taurusfi: getPairs returned short payload".to_string(),
+        ));
     }
     let word = |i: usize| U256::from_be_slice(&raw[i * 32..(i + 1) * 32]);
-    let offset = word(0).to::<usize>();
-    if offset + 32 > raw.len() {
-        return Vec::new();
+    let offset = usize::try_from(word(0))
+        .map_err(|_| AMMError::Msg("taurusfi: getPairs offset out of usize".to_string()))?;
+    let data_start = offset
+        .checked_add(32)
+        .ok_or_else(|| AMMError::Msg("taurusfi: getPairs offset overflow".to_string()))?;
+    if data_start > raw.len() {
+        return Err(AMMError::Msg(
+            "taurusfi: getPairs offset exceeds payload".to_string(),
+        ));
     }
-    let count = U256::from_be_slice(&raw[offset..offset + 32]).to::<usize>();
+    let count = usize::try_from(U256::from_be_slice(&raw[offset..data_start]))
+        .map_err(|_| AMMError::Msg("taurusfi: getPairs count out of usize".to_string()))?;
+    let max_count = raw.len().saturating_sub(data_start) / 64;
+    if count > max_count {
+        return Err(AMMError::Msg(format!(
+            "taurusfi: getPairs count {count} exceeds payload capacity {max_count}"
+        )));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let base = offset + 32 + i * 64;
-        if base + 64 > raw.len() {
-            break;
-        }
+        let base =
+            data_start
+                .checked_add(i.checked_mul(64).ok_or_else(|| {
+                    AMMError::Msg("taurusfi: getPairs index overflow".to_string())
+                })?)
+                .ok_or_else(|| AMMError::Msg("taurusfi: getPairs base overflow".to_string()))?;
         let a = Address::from_slice(&raw[base + 12..base + 32]);
         let b = Address::from_slice(&raw[base + 32 + 12..base + 32 + 32]);
         out.push((a, b));
     }
-    out
+    Ok(out)
 }
 
 impl AutomatedMarketMakerFactory for TaurusFiPropFactory {
@@ -200,5 +217,27 @@ impl AutomatedMarketMakerFactory for TaurusFiPropFactory {
 
     fn pool_variant(&self) -> Self::PoolVariant {
         TaurusFiPropPool::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(v: U256) -> [u8; 32] {
+        v.to_be_bytes::<32>()
+    }
+
+    #[test]
+    fn get_pairs_decode_rejects_unbounded_lengths() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&word(U256::from(32u64)));
+        raw.extend_from_slice(&word(U256::MAX));
+        assert!(decode_address_pairs(&raw).is_err());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&word(U256::MAX));
+        raw.extend_from_slice(&[0u8; 32]);
+        assert!(decode_address_pairs(&raw).is_err());
     }
 }

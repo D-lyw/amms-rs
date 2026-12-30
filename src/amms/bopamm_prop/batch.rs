@@ -5,6 +5,7 @@
 //! and the pool waits for the next Titan v2 stateOverride snapshot.
 
 use alloy::{eips::BlockId, network::Network, primitives::U256, providers::Provider};
+use tracing::warn;
 
 use crate::amms::{
     amm::{AutomatedMarketMaker, AMM},
@@ -239,12 +240,29 @@ where
     };
     let block = BlockId::from(block_num);
     let mut out = Vec::with_capacity(amms.len());
+    let mut last_error: Option<AMMError> = None;
     for amm in amms {
         let AMM::BopAmmPropPool(pool) = amm else {
             continue;
         };
-        let pool = init_one::<N, P>(pool, block, &provider).await?;
-        out.push(AMM::BopAmmPropPool(pool));
+        let pool_address = pool.virtual_address;
+        match init_one::<N, P>(pool, block, &provider).await {
+            Ok(pool) => out.push(AMM::BopAmmPropPool(pool)),
+            Err(e) => {
+                warn!(
+                    target: "amms::bopamm_prop",
+                    pool = %pool_address,
+                    error = %e,
+                    "bopamm: init_one failed; skipping pool in batch"
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
     }
     Ok(out)
 }
