@@ -16,16 +16,13 @@
 
 use alloy::eips::BlockId;
 use alloy::network::Network;
-use alloy::network::TransactionBuilder;
-use alloy::primitives::{Address, Bytes, B256, I256, U256};
+use alloy::primitives::{Address, B256, I256, U256};
 use alloy::providers::Provider;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
 
 use crate::amms::error::AMMError;
 use crate::amms::metric_prop::types::{
-    IMetricAnchoredPriceProvider, IMetricPriceProvider, IMetricPriceProviderV1, IMetricSourceProbe,
-    MetricOracleFamily,
+    IMetricAnchoredPriceProvider, IMetricSourceProbe, MetricOracleFamily,
 };
 
 /// 当前支持的标准 provider 版本。
@@ -170,6 +167,10 @@ impl MetricPriceProviderModel {
     pub fn unsupported_reason(&self) -> Option<&str> {
         match self {
             Self::Unsupported(u) => Some(&u.reason),
+            Self::AnchoredPriceProvider(c) => match &c.source_model {
+                MetricSourceModel::Unsupported(u) => Some(&u.reason),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -215,12 +216,7 @@ impl MetricPriceProviderModel {
 impl MetricSourceModel {
     /// 读取一个 anchored `source` 的模型与参数。
     ///
-    /// 已核实的三种发现方式（5 个 source 合约）：
-    /// 1. `makerOracle()` + `feedId()`  → f41a / 481a / 7263
-    /// 2. `oracle()` + `feedId()`        → 928e
-    /// 3. `poolConfig(pool)` 的 word0 = oracle、word8 = feedId → ad75（每池不同 feed）
-    ///
-    /// 所有 5 个 source 的 getQuote 数学相同（CompressedOracle 的 mid±spread）。
+    /// 单池调用复用与 [`MetricPriceProvider::fetch_batch`] 相同的批量探测实现。
     pub async fn fetch<N, P>(
         source: Address,
         pool_address: Address,
@@ -231,182 +227,17 @@ impl MetricSourceModel {
         N: Network,
         P: Provider<N> + Clone,
     {
-        if source == Address::ZERO {
-            return Ok(Self::None);
-        }
-
-        let probe = IMetricSourceProbe::new(source, provider.clone());
-
-        // 1. makerOracle() → feedId()
-        if let Ok(oracle) = probe.makerOracle().block(block).call().await {
-            if oracle != Address::ZERO {
-                let feed_id = probe.feedId().block(block).call().await?;
-                let max_time_delta = probe
-                    .maxTimeDelta()
-                    .block(block)
-                    .call()
-                    .await
-                    .unwrap_or(U256::ZERO);
-                let future_tolerance = probe
-                    .futureTolerance()
-                    .block(block)
-                    .call()
-                    .await
-                    .unwrap_or(U256::ZERO);
-                let paused_call = probe
-                    .isTradingPaused(pool_address)
-                    .block(block)
-                    .call()
-                    .await;
-                let (paused, paused_guard_supported) = match paused_call {
-                    Ok(v) => (v, true),
-                    Err(_) => (false, false),
-                };
-                debug!(
-                    target: "amms::metric_prop::provider",
-                    source = %source, %oracle, %feed_id, kind = "source.maker_oracle",
-                    "classified Metric anchored source"
-                );
-                return Ok(Self::CompressedOracleMidSpread(
-                    MetricCompressedOracleMidSpreadSource {
-                        address: source,
-                        oracle,
-                        feed_id,
-                        max_time_delta,
-                        future_tolerance,
-                        paused,
-                        paused_guard_supported,
-                    },
-                ));
-            }
-        }
-
-        // 2. oracle() → feedId()（928e 这类）
-        if let Ok(oracle) = probe.oracle().block(block).call().await {
-            if oracle != Address::ZERO {
-                let feed_id = probe.feedId().block(block).call().await?;
-                let max_time_delta = probe
-                    .MAX_TIME_DELTA()
-                    .block(block)
-                    .call()
-                    .await
-                    .unwrap_or(U256::ZERO);
-                let future_tolerance = probe
-                    .futureTolerance()
-                    .block(block)
-                    .call()
-                    .await
-                    .unwrap_or(U256::ZERO);
-                let paused_call = probe
-                    .isTradingPaused(pool_address)
-                    .block(block)
-                    .call()
-                    .await;
-                let (paused, paused_guard_supported) = match paused_call {
-                    Ok(v) => (v, true),
-                    Err(_) => (false, false),
-                };
-                debug!(
-                    target: "amms::metric_prop::provider",
-                    source = %source, %oracle, %feed_id, kind = "source.oracle",
-                    "classified Metric anchored source"
-                );
-                return Ok(Self::CompressedOracleMidSpread(
-                    MetricCompressedOracleMidSpreadSource {
-                        address: source,
-                        oracle,
-                        feed_id,
-                        max_time_delta,
-                        future_tolerance,
-                        paused,
-                        paused_guard_supported,
-                    },
-                ));
-            }
-        }
-
-        // 3. ad75 这类：每池配置来自 poolConfig(pool)（word0=oracle，word8=feedId）。
-        if let Some((oracle, feed_id)) =
-            read_source_pool_config_feed::<N, P>(source, pool_address, provider.clone(), block)
-                .await
-        {
-            let max_time_delta = probe
-                .maxTimeDelta()
-                .block(block)
-                .call()
-                .await
-                .unwrap_or(U256::ZERO);
-            let future_tolerance = probe
-                .futureTolerance()
-                .block(block)
-                .call()
-                .await
-                .unwrap_or(U256::ZERO);
-            let paused_call = probe
-                .isTradingPaused(pool_address)
-                .block(block)
-                .call()
-                .await;
-            let (paused, paused_guard_supported) = match paused_call {
-                Ok(v) => (v, true),
-                Err(_) => (false, false),
-            };
-            debug!(
-                target: "amms::metric_prop::provider",
-                source = %source, %oracle, %feed_id, kind = "source.pool_config",
-                "classified Metric anchored source"
-            );
-            return Ok(Self::CompressedOracleMidSpread(
-                MetricCompressedOracleMidSpreadSource {
-                    address: source,
-                    oracle,
-                    feed_id,
-                    max_time_delta,
-                    future_tolerance,
-                    paused,
-                    paused_guard_supported,
-                },
-            ));
-        }
-
-        Ok(Self::Unsupported(MetricUnsupportedProvider {
-            reason: "unrecognized Metric anchored source (no makerOracle/oracle/poolConfig feed)"
-                .into(),
-        }))
+        let mut results = super::provider_batch::fetch_sources_batch::<N, P>(
+            &[super::provider_batch::MetricSourceRequest {
+                source,
+                pool_address,
+            }],
+            &provider,
+            block,
+        )
+        .await?;
+        results.pop().unwrap_or(Ok(Self::None))
     }
-}
-
-/// `poolConfig(address)` 的 selector（`keccak256("poolConfig(address)")[:4]`）。
-const METRIC_SOURCE_POOL_CONFIG_SELECTOR: [u8; 4] = [0x6e, 0xdc, 0x4d, 0x66];
-
-async fn read_source_pool_config_feed<N, P>(
-    source: Address,
-    pool_address: Address,
-    provider: P,
-    block: BlockId,
-) -> Option<(Address, B256)>
-where
-    N: Network,
-    P: Provider<N> + Clone,
-{
-    let mut data = Vec::with_capacity(36);
-    data.extend_from_slice(&METRIC_SOURCE_POOL_CONFIG_SELECTOR);
-    data.extend_from_slice(&[0u8; 12]);
-    data.extend_from_slice(pool_address.as_slice());
-
-    let tx = N::TransactionRequest::default()
-        .with_to(source)
-        .with_input(Bytes::from(data));
-    let out: Bytes = provider.call(tx).block(block).await.ok()?;
-    if out.len() < 9 * 32 {
-        return None;
-    }
-    let oracle = Address::from_slice(&out[12..32]);
-    let feed = B256::from_slice(&out[8 * 32..9 * 32]);
-    if oracle == Address::ZERO || feed == B256::ZERO {
-        return None;
-    }
-    Some((oracle, feed))
 }
 
 /// 读取 AnchoredPriceProvider 当前的 `source()`。
@@ -454,8 +285,7 @@ where
 impl MetricPriceProvider {
     /// 从链上读取一个 pool 的 provider：`version()` → 分类 → 参数。
     ///
-    /// 只接受 `version() == "1.1.0"` 的标准 `PriceProvider` / `AnchoredPriceProvider`；
-    /// 其余一律 `Unsupported`（这是用户确认的第一版边界）。
+    /// 兼容单池调用；内部复用批量探测，减少 RPC 轮次。
     pub async fn fetch<N, P>(
         address: Address,
         pool_address: Address,
@@ -466,175 +296,34 @@ impl MetricPriceProvider {
         N: Network,
         P: Provider<N> + Clone,
     {
-        if address == Address::ZERO {
-            return Ok(Self {
+        let mut results = Self::fetch_batch::<N, P>(
+            &[super::provider_batch::MetricProviderRequest {
                 address,
-                version: None,
-                model: MetricPriceProviderModel::Unsupported(MetricUnsupportedProvider {
-                    reason: "zero price provider address".into(),
-                }),
-            });
-        }
+                pool_address,
+            }],
+            &provider,
+            block,
+        )
+        .await?;
+        results.pop().unwrap_or(Err(AMMError::Msg(
+            "metric: provider fetch returned no result".into(),
+        )))
+    }
 
-        let version = IMetricPriceProvider::new(address, provider.clone())
-            .version()
-            .block(block)
-            .call()
-            .await
-            .ok();
-
-        let Some(version_str) = version.clone() else {
-            return Ok(Self {
-                address,
-                version,
-                model: MetricPriceProviderModel::Unsupported(MetricUnsupportedProvider {
-                    reason: "provider.version() reverted (unrecognized custom provider)".into(),
-                }),
-            });
-        };
-
-        if version_str != METRIC_PROVIDER_VERSION_V1_0 {
-            if version_str == METRIC_PROVIDER_VERSION_NOEXPIRY {
-                let c = IMetricPriceProviderV1::new(address, provider.clone());
-                let offchain_oracle = c.offchainOracle().block(block).call().await?;
-                let offchain_feed_id = c.offchainFeedId().block(block).call().await?;
-                let confidence_param = c.confidenceParam().block(block).call().await?;
-                return Ok(Self {
-                    address,
-                    version,
-                    model: MetricPriceProviderModel::NoExpiryHalfSpread(
-                        MetricNoExpiryHalfSpreadConfig {
-                            offchain_oracle,
-                            offchain_feed_id,
-                            confidence_param,
-                        },
-                    ),
-                });
-            }
-            return Ok(Self {
-                address,
-                version,
-                model: MetricPriceProviderModel::Unsupported(MetricUnsupportedProvider {
-                    reason: format!(
-                        "provider version {version_str:?} is not supported (only 1.1.0)"
-                    ),
-                }),
-            });
-        }
-
-        // 1.1.0 里有两类标准模板：先看 PriceProvider 的 `offchainFeedId()` 是否可调。
-        let is_plain = IMetricPriceProviderV1::new(address, provider.clone())
-            .offchainFeedId()
-            .block(block)
-            .call()
-            .await
-            .is_ok();
-
-        if is_plain {
-            let c = IMetricPriceProviderV1::new(address, provider.clone());
-            let offchain_oracle = c.offchainOracle().block(block).call().await?;
-            let offchain_feed_id = c.offchainFeedId().block(block).call().await?;
-            let max_time_delta = c.MAX_TIME_DELTA().block(block).call().await?;
-            let margin_step_i = c.marginStep().block(block).call().await?;
-            let margin_step = i128::try_from(margin_step_i).map_err(|_| {
-                AMMError::Msg(format!("metric: marginStep out of i128: {margin_step_i}"))
-            })?;
-            let confidence_param = c.confidenceParam().block(block).call().await?;
-
-            debug!(
-                target: "amms::metric_prop::provider",
-                provider = %address,
-                version = METRIC_PROVIDER_VERSION_V1_0,
-                kind = "price_provider_v1",
-                "classified Metric price provider"
-            );
-
-            return Ok(Self {
-                address,
-                version,
-                model: MetricPriceProviderModel::PriceProviderV1(MetricPriceProviderV1Config {
-                    offchain_oracle,
-                    offchain_feed_id,
-                    max_time_delta,
-                    margin_step,
-                    confidence_param,
-                }),
-            });
-        }
-
-        // 再看 AnchoredPriceProvider 的 `baseFeedId()` 是否可调。
-        let is_anchored = IMetricAnchoredPriceProvider::new(address, provider.clone())
-            .baseFeedId()
-            .block(block)
-            .call()
-            .await
-            .is_ok();
-
-        if is_anchored {
-            let c = IMetricAnchoredPriceProvider::new(address, provider.clone());
-            let offchain_oracle = c.offchainOracle().block(block).call().await?;
-            let base_feed_id = c.baseFeedId().block(block).call().await?;
-            let quote_feed_id = c.quoteFeedId().block(block).call().await?;
-            let min_margin = c.minMargin().block(block).call().await?;
-            let max_ref_staleness = c.MAX_REF_STALENESS().block(block).call().await?;
-            let max_spread_mult = c.maxSpreadMult().block(block).call().await?;
-            let mutable_params = c.MUTABLE_PARAMS().block(block).call().await?;
-            let source = c.source().block(block).call().await?;
-            let source_model =
-                MetricSourceModel::fetch::<N, P>(source, pool_address, provider.clone(), block)
-                    .await?;
-            let confidence_param = c.confidenceParam().block(block).call().await?;
-            let base_max_staleness = c.baseMaxStaleness().block(block).call().await?;
-            let quote_max_staleness = c.quoteMaxStaleness().block(block).call().await?;
-            let base_spread_mult = c.baseSpreadMult().block(block).call().await?;
-            let quote_spread_mult = c.quoteSpreadMult().block(block).call().await?;
-            let margin_step_i = c.marginStep().block(block).call().await?;
-            let margin_step = i128::try_from(margin_step_i).map_err(|_| {
-                AMMError::Msg(format!("metric: marginStep out of i128: {margin_step_i}"))
-            })?;
-
-            debug!(
-                target: "amms::metric_prop::provider",
-                provider = %address,
-                version = METRIC_PROVIDER_VERSION_V1_0,
-                kind = "anchored_price_provider",
-                has_source = source != Address::ZERO,
-                "classified Metric price provider"
-            );
-
-            return Ok(Self {
-                address,
-                version,
-                model: MetricPriceProviderModel::AnchoredPriceProvider(
-                    MetricAnchoredPriceProviderConfig {
-                        offchain_oracle,
-                        base_feed_id,
-                        quote_feed_id,
-                        min_margin,
-                        max_ref_staleness,
-                        max_spread_mult,
-                        mutable_params,
-                        source,
-                        source_model,
-                        confidence_param,
-                        base_max_staleness,
-                        quote_max_staleness,
-                        base_spread_mult,
-                        quote_spread_mult,
-                        margin_step,
-                    },
-                ),
-            });
-        }
-
-        Ok(Self {
-            address,
-            version,
-            model: MetricPriceProviderModel::Unsupported(MetricUnsupportedProvider {
-                reason: "1.1.0 provider does not match PriceProvider or AnchoredPriceProvider"
-                    .into(),
-            }),
-        })
+    /// 批量读取/分类多个 pool 的 provider。
+    ///
+    /// 返回顺序与 `requests` 一致；provider 不受支持是一个
+    /// `Ok(Unsupported)` 条目，读取/解码失败是对应条目的 `Err`。
+    pub(crate) async fn fetch_batch<N, P>(
+        requests: &[super::provider_batch::MetricProviderRequest],
+        provider: &P,
+        block: BlockId,
+    ) -> Result<Vec<Result<Self, AMMError>>, AMMError>
+    where
+        N: Network,
+        P: Provider<N> + Clone,
+    {
+        super::provider_batch::fetch_metric_providers_batch::<N, P>(requests, provider, block).await
     }
 }
 

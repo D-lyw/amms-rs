@@ -56,6 +56,9 @@ const TARGET_CONTRACTS: &[&str] = &[
     "GetMetadexBasicPoolDataBatchRequest",
     "GetMetadexSlipstreamV3PoolDataBatchRequest",
     "GetMetadexSlipstreamV3PoolTickDataBatchRequest",
+    // Metric
+    "GetMetricPropPoolMetaBatchRequest",
+    "GetMetricPropPoolBinsBatchRequest",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

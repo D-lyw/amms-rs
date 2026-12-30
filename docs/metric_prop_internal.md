@@ -334,17 +334,27 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
 
 `MetricPropPool::new(pool_address).init(block, provider)` / `batch::init_batch`：
 
-1. `IMetricOmmPool(pool_address).getImmutables()` → `MetricPoolImmutables`
-   （token0/token1/scale multipliers/initial shares/minLiquidity/immutablePriceProvider/
-   lowestBin/highestBin/extensions/orders）；
-2. 构造槽列表：slot 0,1,2,3 + `metric_bin_state_slot(idx)` for
-   `lowest..=highest`；`storage_slots_at_chunked`（bulk-SLOAD runtime，
-   `evm_storage`）一次 eth_call 读回；解码为 `MetricSlot0` / `MetricBinTotals` /
-   `MetricBinState` 并填 `bin_states`；
-3. `IERC20(token).decimals()` 读 decimals0/1；
-4. 决定 active provider：`immutables.immutable_price_provider != 0` 用 immutable，
-   否则用 slot3 的 `stored_price_provider`；`MetricPriceProvider::fetch` 分类 + 参数；
-5. `last_synced_block` 单调记录（仅当 BlockId 是具体 Number 时）。
+1. **池 Meta 批量合约**（`GetMetricPropPoolMetaBatchRequest`，与 UniswapV3 等
+   `*BatchRequest` 相同的 `deploy_builder().call_raw()` 模式）：一次 eth_call
+   最多 20 个池，批量读 `getImmutables()` + slot 0/1/2/3；单池失败由合约
+   `try/catch` 返回 `success=false`。解码为 `MetricPoolImmutables` /
+   `MetricSlot0` / `MetricBinTotals`；
+2. 决定 active provider（immutable 或 slot3），进入
+   `provider_batch.rs`：用 Multicall3 `aggregate3(allowFailure=true)` 按
+   `version()` → 模板形状探测/公共参数 → Plain/Anchored 剩余参数 →
+   Anchored source 探测批量分类；chunk 之间并发（上限 4）。单池
+   `MetricPriceProvider::fetch` 也复用同一实现；
+3. **只对 supported provider 的池**调用 `GetMetricPropPoolBinsBatchRequest`：
+   一次 eth_call 读多个池的 `extsload(binSlots)` + token0/1 `decimals()`；
+   每 chunk ≤512 个 bin 槽、≤32 个条目，chunk 之间并发（上限 3）。单池
+   bin 数过大时自动拆成多个条目；`try/catch` 同样按池隔离失败；
+4. `priceGuard(feedId)` 用 Multicall3 批量读取；
+5. `init_batch` 对 `BlockId` tag 先解析并钉死到具体块；`last_synced_block` /
+   `provider_config_block` / `oracle_guard_block` 仅在具体块号时单调记录。
+
+> batch request 合约用构造器 `return` 数据，Ethereum 把返回值当作 deployed
+> code 检查 EIP-170 24KB 上限，因此 Meta 为 20 池/chunk、Bins 为
+> 512 槽/chunk；这两个数字不是 RPC 调用数，而是单次合约返回体大小限制。
 
 实测（`examples/metric_prop_init_probe.rs`，2026-12-23）：
 
@@ -357,8 +367,8 @@ venue），不能套通用公式。**这需要在做 provider 本地 quote 前�
   `PriceProviderV1`，oracle=CompressedOracleV1, feed=0x772f…，maxTimeDelta=8，
   marginStep=3e14，confidence=10000；Titan feed 解出 price=33322178, spread0=1378。
 
-**注意**：两条路都以 `getImmutables()` 的 `lowestBin`/`highestBin` 作为范围；
-如果将来出现 >4096 bin 的池，`init_one` 会拒绝（防止一次读爆）；这是防呆不是协议限制。
+**注意**：以 `getImmutables()` 的 `lowestBin`/`highestBin` 作为范围；如果将来
+出现 >4096 bin 的池，初始化会拒绝（防止一次读爆）；这是防呆不是协议限制。
 
 ### 6.1 周期对账（Metric 专属，不混入通用 maintenance）
 
@@ -508,7 +518,9 @@ src/amms/metric_prop/
   quote.rs      provider 本地 quote（standard / anchored+source / no-expiry）
   swap.rs       SwapMath + FeeMath + exact-in/exact-out
   reconcile.rs  周期对账：链上 oracle/guard/provider 读取 + 单调合并
-  batch.rs      init_one / init_batch（getImmutables + bulk-SLOAD + decimals + provider）
+  batch.rs      init_one / init_batch（专用 Meta/Bins batch 合约 + provider + guard）
+  provider_batch.rs  Multicall3 批量 provider/source 分类
+  multicall.rs  通用 Multicall3 aggregate3 分块 + 并发调用
   titan.rs      oracle stateDiff 解码 + apply_titan_snapshot + 单测
   factory.rs    MetricPropFactory（PoolCreated log 发现）
 examples/metric_prop_init_probe.rs   链上 init + Titan decode 探针
@@ -570,9 +582,11 @@ examples/metric_prop_reconcile_probe.rs 链上 provider/oracle 对账探针
    这两项需按消费者语义决定是否调整。
 4. **live 验证缺口**：ChainlinkOracle 解码、6 个未在链上日志确认的池事件 topic、
    provider 参数可变性假设（标准模板参数视为不可变）仍需样本验证。
-5. **性能**：init_batch 逐池串行读全部 bins/provider getters；事件 Resync 每次
-   整池重读；多池规模下需评估批量/并发与 RPC 压力。工厂发现已改为 10k 区块
-   分片串行 `eth_getLogs`（兼容 10k 范围限制的 RPC），全量 init 仍是逐池串行。
+5. **性能**：init_batch 已改为专用 Meta/Bins 批量合约 + Multicall3 批量
+   provider/source 探测，chunk 间有限并发；2026-12-30 全工厂实测 318 个池
+   （209 个 supported provider）批量初始化约 32.5s（RPC/网络相关）。事件
+   Resync 仍会整池重读（单池）；工厂发现仍是 10k 区块分片串行
+   `eth_getLogs`（兼容 10k 范围限制的 RPC）。
 
 ---
 
@@ -588,8 +602,10 @@ examples/metric_prop_reconcile_probe.rs 链上 provider/oracle 对账探针
   通过 native 模型（或能力探测复用现有模型）接入。
 - `MetricPriceProvider::fetch` 对 `"1.1.0"` 的探测靠 getter 是否 revert
   （`offchainFeedId` / `baseFeedId`）——若未来该版本有别的模板，会落到 Unsupported。
-- `batch::init_one` 一次性读全部 bins（上限 4096）+ 每 provider 10+ 个 getter
-  调用，当前是逐池串行（init_batch 循环）。生产前要批量化/并发优化。
+- `batch::init_one` 单池仍会读全部 bins（上限 4096）；`init_batch` 已批量且
+  provider/source 探测通过 Multicall3 合并，但 provider 模板/参数是异构
+  try-getter，未固化成单一专用合约；新增 provider 类型时需同步更新
+  `provider_batch.rs` 的探测阶段。
 - `sync_events` 已列 10 个池事件；`sync` 对池事件返回 `SyncAction::Resync`（整池 `init_batch` 重读），无增量记账。通用 maintenance coverage 可周期重读池状态/provider 参数；已补 Metric 专属 provider/oracle 周期对账（默认 30s，见 §6.1）。注意链上 oracle feed 本身可能落后于 Titan 快照（尤其 source 的 `maxTimeDelta=0`），对账会如实保留 freshness gate 并拒绝过期 quote，不会凭空生成新鲜读数。
 - `has_sufficient_liquidity` = `is_routable()` 且本地 quote 可算出。`is_routable()` 要求
   已初始化、未 pause、provider model supported、且至少有一条 oracle 读数；

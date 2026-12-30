@@ -27,7 +27,9 @@
 mod arith;
 pub mod batch;
 pub mod factory;
+mod multicall;
 pub mod provider;
+mod provider_batch;
 pub mod quote;
 pub mod reconcile;
 pub mod swap;

@@ -5,7 +5,7 @@
 //! `ETHEREUM_RPC_URL=https://... cargo test --test metric_prop -- --nocapture`
 //! Tests skip when no RPC env is configured.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
@@ -481,6 +481,87 @@ async fn metric_init_batch_only_returns_supported_pools() -> Result<()> {
     assert!(
         saw_supported,
         "init_batch did not return the supported WETH/USDC pool"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn metric_batch_init_matches_single_init() -> Result<()> {
+    let Some(rpc) = rpc_url() else {
+        eprintln!("skip metric batch parity test: set ETHEREUM_RPC_URL");
+        return Ok(());
+    };
+    let provider = ProviderBuilder::new().connect_http(rpc.parse()?);
+    let snapshot = fetch_metric_snapshot().await?;
+    let block = snapshot
+        .block_number
+        .ok_or_else(|| eyre!("Titan Metric snapshot has no block number"))?;
+    wait_for_block(&provider, block).await?;
+    let block_id = BlockId::Number(block.into());
+
+    let addresses = [
+        WETH_USDC,
+        ETHFI_USDC,
+        CBBTC_USDC,
+        USDC_USDT,
+        PREVIOUSLY_UNSUPPORTED_WETH_USDC,
+    ];
+    let batch_input: Vec<AMM> = addresses
+        .iter()
+        .map(|address| AMM::MetricPropPool(MetricPropPool::new(*address)))
+        .collect();
+    let batch = amms::amms::metric_prop::batch::init_batch::<Ethereum, _>(
+        batch_input,
+        block_id,
+        provider.clone(),
+    )
+    .await?;
+    let batch_map: HashMap<Address, MetricPropPool> = batch
+        .into_iter()
+        .map(|amm| {
+            let AMM::MetricPropPool(pool) = amm else {
+                panic!("init_batch returned a non-Metric pool")
+            };
+            (pool.pool_address, pool)
+        })
+        .collect();
+
+    let mut supported = 0usize;
+    let mut unsupported = 0usize;
+    for address in addresses {
+        match MetricPropPool::new(address)
+            .init(block_id, provider.clone())
+            .await
+        {
+            Ok(single) => {
+                supported += 1;
+                let batch_pool = batch_map
+                    .get(&address)
+                    .ok_or_else(|| eyre!("batch init omitted supported pool {address}"))?;
+                let single_json = serde_json::to_value(&single)?;
+                let batch_json = serde_json::to_value(batch_pool)?;
+                assert_eq!(
+                    batch_json, single_json,
+                    "{address}: batch init differs from single init"
+                );
+            }
+            Err(AMMError::UnsupportedProvider { .. }) => {
+                unsupported += 1;
+                assert!(
+                    !batch_map.contains_key(&address),
+                    "{address}: unsupported pool must be skipped by batch init"
+                );
+            }
+            Err(e) => return Err(eyre!("single init failed for {address}: {e}")),
+        }
+    }
+    assert!(
+        supported >= 4,
+        "expected at least the four representative pools"
+    );
+    eprintln!(
+        "metric batch init parity: pools={} supported={supported} unsupported={unsupported}",
+        addresses.len()
     );
     Ok(())
 }

@@ -11,7 +11,12 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use alloy::{eips::BlockId, primitives::U256, providers::ProviderBuilder};
+use alloy::{
+    eips::BlockId,
+    network::Ethereum,
+    primitives::U256,
+    providers::{Provider, ProviderBuilder},
+};
 use amms::amms::{
     amm::{AutomatedMarketMaker, AMM},
     error::AMMError,
@@ -28,6 +33,52 @@ use futures::StreamExt;
 use crate::mainnet_fork::{
     fetch_metric_snapshot, quoter_exact_in, quoter_exact_out, rpc_url, wait_for_block,
 };
+
+#[tokio::test]
+#[ignore = "manual full-factory Metric batch init smoke; set METRIC_BATCH_SMOKE=1"]
+async fn factory_batch_init_smoke() -> Result<()> {
+    if std::env::var("METRIC_BATCH_SMOKE").ok().as_deref() != Some("1") {
+        eprintln!("skip metric factory batch init smoke: set METRIC_BATCH_SMOKE=1");
+        return Ok(());
+    }
+    let Some(rpc) = rpc_url() else {
+        eprintln!("skip metric factory batch init smoke: set METRIC_FORK_RPC_URL/ETHEREUM_RPC_URL");
+        return Ok(());
+    };
+    let provider = ProviderBuilder::new().connect_http(rpc.parse()?);
+    let block = provider.get_block_number().await?;
+    let block_id = BlockId::from(block);
+
+    let discovered = MetricPropFactory::default()
+        .discover(block_id, provider.clone())
+        .await?;
+    let total = discovered.len();
+    let started = Instant::now();
+    let synced = amms::amms::metric_prop::batch::init_batch::<Ethereum, _>(
+        discovered,
+        block_id,
+        provider.clone(),
+    )
+    .await?;
+    let elapsed = started.elapsed();
+
+    for amm in &synced {
+        let AMM::MetricPropPool(pool) = amm else {
+            panic!("init_batch returned a non-Metric pool")
+        };
+        assert!(
+            pool.provider.model.is_supported(),
+            "{}: batch init returned unsupported provider",
+            pool.pool_address
+        );
+        assert_eq!(pool.last_synced_block, block);
+    }
+    eprintln!(
+        "metric factory batch init: discovered={total} supported={} elapsed={elapsed:?}",
+        synced.len()
+    );
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "manual full supported-pool matrix; run with --ignored and METRIC_FULL_MATRIX=1"]
