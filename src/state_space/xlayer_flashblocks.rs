@@ -1151,7 +1151,24 @@ impl<N, P> StateSpaceManager<N, P> {
                             continue;
                         }
                         Message::Pong(_) => continue,
-                        Message::Close(_) => break,
+                        Message::Close(frame) => {
+                            // 服务端主动关闭（例如 flashblocks 订阅被限流时返回
+                            // 1013 "subscriber limit reached"）必须留下 WARN，
+                            // 否则这里只静默重连，外侧又只有 amms=warn 日志级别，
+                            // 运行期会表现为“只有 maintenance 告警、没有检测日志”，
+                            // 无法判断实时流其实一直没有连上。
+                            match frame {
+                                Some(frame) => warn!(
+                                    code = ?frame.code,
+                                    reason = ?frame.reason,
+                                    "Xlayer flashblocks ws closed by server; reconnecting"
+                                ),
+                                None => warn!(
+                                    "Xlayer flashblocks ws closed by server without a close frame; reconnecting"
+                                ),
+                            }
+                            break;
+                        }
                         Message::Frame(_) => continue,
                     };
 
