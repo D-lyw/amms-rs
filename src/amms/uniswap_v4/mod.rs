@@ -367,6 +367,11 @@ impl AutomatedMarketMaker for UniswapV4Pool {
         );
 
         let zero_for_one = base_token == self.token_a.address;
+        // QuoteSideProportional（PadHook）在 oneForZero exact-out 时对用户净输出做
+        // gross-up，core 必须产出“净输出 + fee”；其他 hook 模型保持原目标不变。
+        let pool_amount_out = self
+            .hook_fee
+            .core_output_for_exact_out(zero_for_one, amount_out);
 
         // Set sqrt_price_limit_x_96 to the max or min sqrt price in the pool depending on zero_for_one
         let sqrt_price_limit_x_96 = if zero_for_one {
@@ -379,7 +384,7 @@ impl AutomatedMarketMaker for UniswapV4Pool {
         let mut current_state = CurrentState {
             sqrt_price_x_96: self.sqrt_price, // Active price on the pool
             amount_calculated: I256::ZERO,    // Amount of token_in that has been calculated
-            amount_specified_remaining: I256::ZERO - I256::from_raw(amount_out), // Negative for exact-out
+            amount_specified_remaining: I256::ZERO - I256::from_raw(pool_amount_out), // Negative for exact-out
             tick: self.tick,           // Current i24 tick of the pool
             liquidity: self.liquidity, // Current available liquidity in the tick range
         };
@@ -528,8 +533,10 @@ impl AutomatedMarketMaker for UniswapV4Pool {
         }
 
         let gross_in = current_state.amount_calculated.into_raw();
-        // 白名单 hook 收费建模：exact-output 时 PonsV2/ISP 类 hook 在用户
-        // 支付侧追加比例费用（v4-core：hook delta 落在“非指定侧”= 输入侧）。
+        // 白名单 hook 收费建模：
+        // - AfterSwapProportional（PonsV2/ISP）：在用户支付侧追加比例费用；
+        // - QuoteSideProportional（PadHook）：zeroForOne 的输入侧按链上 gross-up
+        //   加费，oneForZero 的费已在上面 pre-core 的 gross-up 输出中体现。
         let amount_in = self.hook_fee.apply_exact_out(zero_for_one, gross_in);
         Ok(amount_in)
     }
@@ -798,6 +805,11 @@ impl UniswapV4Pool {
         );
 
         let zero_for_one = base_token == self.token_a.address;
+        // QuoteSideProportional（PadHook）在 zeroForOne exact-in 时由 beforeSwap
+        // 从 quote 输入中扣费，core 只看到净输入；其他 hook 模型保持原输入不变。
+        let core_amount_in = self
+            .hook_fee
+            .core_input_for_exact_in(zero_for_one, amount_in);
         let sqrt_price_limit_x_96 = if zero_for_one {
             MIN_SQRT_RATIO + U256_1
         } else {
@@ -806,7 +818,7 @@ impl UniswapV4Pool {
         let fee_pips = self.effective_fee_pips(zero_for_one);
 
         let mut current_state = CurrentState {
-            amount_specified_remaining: I256::from_raw(amount_in),
+            amount_specified_remaining: I256::from_raw(core_amount_in),
             amount_calculated: I256::ZERO,
             sqrt_price_x_96: self.sqrt_price,
             tick: self.tick,
@@ -1016,9 +1028,10 @@ impl UniswapV4Pool {
         }
 
         let gross_out = (-current_state.amount_calculated).into_raw();
-        // 白名单 hook 收费建模：exact-input 时 PonsV2/ISP 类 hook 从用户
-        // 毛输出中按费率扣除（v4-core：hook delta 落在“非指定侧”= 输出侧）；
-        // 池子核心状态仍按无 hook 的 core swap 演化，此处只修正用户净得。
+        // 白名单 hook 收费建模：
+        // - AfterSwapProportional（PonsV2/ISP）：从用户毛输出中扣除；
+        // - QuoteSideProportional（PadHook）：zeroForOne 的费用已在上面进入 core
+        //   前从输入扣除、输出不再扣；oneForZero 在输出侧扣除 quote 费。
         let amount_out = self.hook_fee.apply_exact_in(zero_for_one, gross_out);
         Ok((current_state, amount_out))
     }
@@ -2912,6 +2925,107 @@ mod test {
     }
 
     #[test]
+    fn test_quote_side_hook_fee_exact_in_and_state() {
+        let amount_in = U256::from(5_000_000_000_000u128);
+        let fee = V4HookFee::QuoteSideProportional { fee_ppm: 20_000 };
+        let ppm = U256::from(1_000_000u64);
+        let fee_ppm = U256::from(20_000u64);
+
+        // zeroForOne：quote(currency0) 是输入；core 只看净输入，输出不二次扣费。
+        let plain = test_v4_pool_with_position();
+        let mut hooked = test_v4_pool_with_position();
+        hooked.hook_fee = fee.clone();
+        let input_fee = amount_in * fee_ppm / ppm;
+        let net_in = amount_in - input_fee;
+        let expected = plain
+            .simulate_swap(plain.token_a.address, plain.token_b.address, net_in)
+            .unwrap();
+        let actual = hooked
+            .simulate_swap(hooked.token_a.address, hooked.token_b.address, amount_in)
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        // 池子状态也必须按净输入推进，不能按用户原始输入推进。
+        let mut plain_state = test_v4_pool_with_position();
+        let mut hooked_state = test_v4_pool_with_position();
+        hooked_state.hook_fee = fee.clone();
+        plain_state
+            .simulate_swap_mut(
+                plain_state.token_a.address,
+                plain_state.token_b.address,
+                net_in,
+            )
+            .unwrap();
+        hooked_state
+            .simulate_swap_mut(
+                hooked_state.token_a.address,
+                hooked_state.token_b.address,
+                amount_in,
+            )
+            .unwrap();
+        assert_eq!(hooked_state.tick, plain_state.tick);
+        assert_eq!(hooked_state.sqrt_price, plain_state.sqrt_price);
+        assert_eq!(hooked_state.liquidity, plain_state.liquidity);
+
+        // oneForZero：quote(currency0) 是输出；core 使用全量输入，费用从毛输出扣。
+        let plain = test_v4_pool_with_position();
+        let mut hooked = test_v4_pool_with_position();
+        hooked.hook_fee = fee;
+        let gross = plain
+            .simulate_swap(plain.token_b.address, plain.token_a.address, amount_in)
+            .unwrap();
+        let expected_net = gross - gross * fee_ppm / ppm;
+        let actual_net = hooked
+            .simulate_swap(hooked.token_b.address, hooked.token_a.address, amount_in)
+            .unwrap();
+        assert_eq!(actual_net, expected_net);
+    }
+
+    #[test]
+    fn test_quote_side_hook_fee_exact_out_gross_up() {
+        let amount_out = U256::from(1_000_000_000_000u128);
+        let fee = V4HookFee::QuoteSideProportional { fee_ppm: 20_000 };
+        let ppm_minus_fee = U256::from(980_000u64);
+        let fee_ppm = U256::from(20_000u64);
+
+        let plain = test_v4_pool_with_position();
+        let mut hooked = test_v4_pool_with_position();
+        hooked.hook_fee = fee;
+
+        // zeroForOne：quote 是输入；用户实付 = core 毛输入 + floor(毛输入×f/(1e6−f))。
+        let gross_in = plain
+            .simulate_swap_exact_out(plain.token_a.address, plain.token_b.address, amount_out)
+            .unwrap();
+        let expected_in = gross_in + gross_in * fee_ppm / ppm_minus_fee;
+        let actual_in = hooked
+            .simulate_swap_exact_out(hooked.token_a.address, hooked.token_b.address, amount_out)
+            .unwrap();
+        assert_eq!(actual_in, expected_in);
+
+        // oneForZero：quote 是输出；先把用户净输出 gross-up 成 core 毛输出，再反推输入。
+        let gross_out = amount_out + amount_out * fee_ppm / ppm_minus_fee;
+        let expected_in_b = plain
+            .simulate_swap_exact_out(plain.token_b.address, plain.token_a.address, gross_out)
+            .unwrap();
+        let actual_in_b = hooked
+            .simulate_swap_exact_out(hooked.token_b.address, hooked.token_a.address, amount_out)
+            .unwrap();
+        assert_eq!(actual_in_b, expected_in_b);
+    }
+
+    #[test]
+    fn test_v4_hook_fee_quote_side_serde_roundtrip() {
+        let fee = V4HookFee::QuoteSideProportional { fee_ppm: 20_000 };
+        let json = serde_json::to_string(&fee).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"quote_side_proportional","fee_ppm":20000}"#
+        );
+        let back: V4HookFee = serde_json::from_str(&json).unwrap();
+        assert_eq!(fee, back);
+    }
+
+    #[test]
     fn test_pons_v2_profile_rate_is_per_pool_frozen_and_symmetric() {
         // PonsV2MemeHook 链上语义：费率按池在 registerPool/毕业瞬间冻结，
         // r_bps = hookFeeBps(默认100) + creatorTaxBps(创建者设定)，双向同率；
@@ -2959,5 +3073,90 @@ mod test {
             .simulate_swap_exact_out(hooked.token_b.address, hooked.token_a.address, amount_out)
             .unwrap();
         assert_eq!(pay, gross_in + split_fee(gross_in));
+    }
+
+    /// 真实 X Layer 链对照（PadHook / Community Hook，XENO/OKB）。
+    ///
+    /// 真值来自 `dex-arbitrage/contracts/arbitrage/test/probe/PadHookXenoFork.t.sol`：
+    /// 固定 fork 区块 `79,938,000`，真实 PadHook 池（poolId 0xddc86f4f…beb1d），
+    /// 真实 `PoolManager.swap` 的 `Trade` / `Swap` 事件金额。
+    /// 这里用同一区块的真实池状态（slot0 / liquidity / tick bitmap / tick data）
+    /// 运行本地模拟，要求四种交易类型的输出/输入与链上逐 wei 相等。
+    ///
+    /// 需要归档 RPC，默认忽略，运行方式：
+    /// `XLAYER_RPC_URL=https://xlayer.drpc.org cargo test --lib padhook_xeno -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "requires XLayer archive RPC at pinned block 79938000"]
+    async fn test_padhook_xeno_chain_compare() -> eyre::Result<()> {
+        let rpc_endpoint = std::env::var("XLAYER_RPC_URL")
+            .unwrap_or_else(|_| "https://xlayer.drpc.org".to_string());
+
+        let client = ClientBuilder::default().http(rpc_endpoint.parse()?);
+        let provider = ProviderBuilder::new().connect_client(client);
+
+        let manager = address!("360E68faCcca8cA495c1B759Fd9EEe466db9FB32");
+        let xeno = address!("69D144E18322B8e128C881F0947c76D4001fC9E9");
+        let pad_hook = address!("e6962A9523Ae386C231B195892F0C6CD478AE8Ec");
+
+        let key = IPoolManager::PoolKey {
+            currency0: Address::ZERO,
+            currency1: xeno,
+            fee: U24::from(0u64),
+            tickSpacing: I24::try_from(10).unwrap(),
+            hooks: pad_hook,
+        };
+        let block_id = BlockId::number(79_938_000u64);
+        let mut pool = UniswapV4Pool::new(manager, key)
+            .init(block_id, provider)
+            .await?;
+        pool.hook_fee = V4HookFee::QuoteSideProportional { fee_ppm: 20_000 };
+
+        // 与 PadHookXenoFork.t.sol 同一区块、同一真实池状态下的链上真实成交额。
+        // exact-in buy: 0.1 OKB -> 3683.102560803476986003 XENO
+        let buy_out =
+            pool.simulate_swap(Address::ZERO, xeno, U256::from(100_000_000_000_000_000u128))?;
+        assert_eq!(
+            buy_out,
+            U256::from(3_683_102_560_803_476_986_003u128),
+            "quote-side exact-in buy output"
+        );
+
+        // exact-in sell: 1000 XENO -> 0.026070188513126892 OKB
+        let sell_out = pool.simulate_swap(
+            xeno,
+            Address::ZERO,
+            U256::from(1_000_000_000_000_000_000_000u128),
+        )?;
+        assert_eq!(
+            sell_out,
+            U256::from(26_070_188_513_126_892u128),
+            "quote-side exact-in sell output"
+        );
+
+        // exact-out buy: 1000 XENO costs 0.027147649501228723 OKB
+        let buy_in = pool.simulate_swap_exact_out(
+            Address::ZERO,
+            xeno,
+            U256::from(1_000_000_000_000_000_000_000u128),
+        )?;
+        assert_eq!(
+            buy_in,
+            U256::from(27_147_649_501_228_723u128),
+            "quote-side exact-out buy input"
+        );
+
+        // exact-out sell: 0.1 OKB costs 3836.302550810182945431 XENO
+        let sell_in = pool.simulate_swap_exact_out(
+            xeno,
+            Address::ZERO,
+            U256::from(100_000_000_000_000_000u128),
+        )?;
+        assert_eq!(
+            sell_in,
+            U256::from(3_836_302_550_810_182_945_431u128),
+            "quote-side exact-out sell input"
+        );
+
+        Ok(())
     }
 }
