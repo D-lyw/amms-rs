@@ -1577,11 +1577,11 @@ mod tests {
         let oracle = "0x10e1a2b624e14ac59426199e520320313a98b0be";
         let weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
         let usdt = "0xdac17f958d2ee523a2206206994597c13d831ec7";
-        let price_slot = crate::amms::fermi_prop::fermi_oracle_price_slot(
+        let price_slot = crate::propamms::fermi_prop::fermi_oracle_price_slot(
             Address::from_str(weth).unwrap(),
             Address::from_str(usdt).unwrap(),
         );
-        let meta_slot = crate::amms::fermi_prop::fermi_oracle_meta_slot(
+        let meta_slot = crate::propamms::fermi_prop::fermi_oracle_meta_slot(
             Address::from_str(weth).unwrap(),
             Address::from_str(usdt).unwrap(),
         );

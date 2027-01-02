@@ -18,13 +18,11 @@ use alloy::{
     providers::ProviderBuilder,
     sol_types::{SolCall, SolValue},
 };
-use amms::amms::{
-    amm::AMM,
-    fluid_dex::{
+use amms::dispatch::amm::AMM;
+use amms::amms::fluid_dex::{
         CollateralReserves, DebtReserves, DexLimits, FluidDexPool, PoolWithReserves, TokenLimit,
         FLUID_DEX_RESOLVER,
-    },
-};
+    };
 use amms::state_space::{sync_services::start_fluid_dex_limits_sync_task, StateSpace};
 use tokio::sync::RwLock;
 

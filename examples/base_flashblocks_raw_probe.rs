@@ -10,12 +10,12 @@ use alloy::{
     sol_types::SolEvent,
 };
 use amms::core::amm::AutomatedMarketMaker;
+use amms::dispatch::amm::AMM;
 use amms::amms::{
     aerodrome_slipstream::{
             AerodromeSlipstreamPool, ICLPool, ICLPoolFactory, ICustomFeeModule,
         },
     aerodrome_v2::AerodromeV2Pool,
-    amm::AMM,
     balancer_v2::{self, BalancerV2Pool, BalancerV2PoolType},
     balancer_v3::{self, BalancerV3Pool, BalancerV3PoolType},
     curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},

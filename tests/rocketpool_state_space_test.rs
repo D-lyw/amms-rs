@@ -8,10 +8,8 @@
 mod common;
 
 use alloy::{primitives::U256, providers::ProviderBuilder};
-use amms::amms::{
-    amm::AMM,
-    rocketpool::{addresses, RocketPoolConverter, NATIVE_ETH_PLACEHOLDER},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::rocketpool::{addresses, RocketPoolConverter, NATIVE_ETH_PLACEHOLDER};
 use amms::state_space::{StateSpaceBuilder, StateSpaceManager};
 use eyre::Result;
 

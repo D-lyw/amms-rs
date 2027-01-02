@@ -459,7 +459,7 @@ impl AutomatedMarketMaker for EkuboPool {
         // Wrap self in AMM wrapper for the factory sync methods
         {
             use super::factory::EkuboFactory;
-            use crate::amms::amm::AMM;
+            use crate::dispatch::amm::AMM;
 
             let mut pools = vec![AMM::EkuboPool(self.clone())];
 

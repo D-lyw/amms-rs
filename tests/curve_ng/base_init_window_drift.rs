@@ -5,10 +5,8 @@ use alloy::{
     rpc::types::{Filter, Log},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    curve_ng::{CurveNGPool, CurveNGPoolType, ICurveNGPool},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType, ICurveNGPool};
 use eyre::{eyre, Result};
 use std::{collections::HashSet, env};
 

@@ -17,20 +17,16 @@ use alloy::{
     primitives::{address, Address},
     providers::{Provider, ProviderBuilder},
 };
-use amms::{
-    amms::{
-        amm::AMM,
-        fermi_prop::{
+use amms::dispatch::amm::AMM;
+use amms::propamms::fermi_prop::{
             fermi_lane_index, fermi_oracle_lane_base_slot, fermi_oracle_meta_slot,
             fermi_virtual_address,
             factory::FermiPropFactory,
             titan::apply_titan_snapshot,
             types::{IFermiEngine, IFermiERC20},
             FermiPropPool, FERMI_ORACLE_ADDRESS, FERMI_ROUTER_ADDRESS, FERMI_VAULT_ADDRESS,
-        },
-    },
-    state_space::titan_stream::{fetch_overrides_snapshot, DEFAULT_OVERRIDES_RPC_URL},
-};
+        };
+use amms::state_space::titan_stream::{fetch_overrides_snapshot, DEFAULT_OVERRIDES_RPC_URL};
 
 use crate::common::rpc::provider_url;
 use crate::live_helpers::{compare_pool_quotes, fresh_meta_override};

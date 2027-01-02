@@ -9,13 +9,11 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     amm::SyncAction,
 };
-use amms::amms::{
-    amm::AMM,
-    curve_ng::{
+use amms::dispatch::amm::AMM;
+use amms::amms::curve_ng::{
         CurveNGFactory, CurveNGPool, CurveNGPoolType, GetCurveNGStableSwapRuntimeDataBatchRequest,
         StableSwapRuntimeData,
-    },
-};
+    };
 use amms::state_space::StateSpaceBuilder;
 use eyre::{eyre, Result};
 use std::{collections::HashMap, env, sync::Arc};

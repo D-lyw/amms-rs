@@ -1,10 +1,8 @@
 #[cfg(test)]
 mod tests {
     use crate::core::amm::AutomatedMarketMaker;
-    use crate::amms::{
-        amm::AMM,
-        erc_4626::ERC4626Vault,
-    };
+    use crate::dispatch::amm::AMM;
+    use crate::amms::erc_4626::ERC4626Vault;
     use alloy::{
         eips::BlockId,
         primitives::address,

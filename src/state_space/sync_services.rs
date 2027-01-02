@@ -18,24 +18,24 @@ use crate::amms::aerodrome_slipstream::pool::{
     DynamicFeeConfig, FeeModuleGlobals, GetAerodromeSlipstreamFeeConfigBatchRequest,
 };
 use crate::core::amm::AutomatedMarketMaker;
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use crate::amms::balancer_v2::BalancerV2Pool;
 use crate::amms::balancer_v3::BalancerV3Pool;
-use crate::amms::binaryfi_prop::{BinaryFiPropPool, Snapshot};
+use crate::propamms::binaryfi_prop::{BinaryFiPropPool, Snapshot};
 use crate::amms::curve_ng::{CurveNGFactory, ICurveNGStableSwap};
-use crate::amms::elfomo_prop::types::OrderbookSnapshot;
-use crate::amms::elfomo_prop::ElfomoFiPropPool;
+use crate::propamms::elfomo_prop::types::OrderbookSnapshot;
+use crate::propamms::elfomo_prop::ElfomoFiPropPool;
 use crate::core::error::AMMError;
 use crate::amms::fluid_dex::{
     DexReservesResolver, FluidDexPeriodicSnapshot, FluidDexPool, FluidDexT1, FluidLiquidity,
     ICenterPrice, IFluidLiquidityResolver, PoolWithReserves, FLUID_DEX_RESOLVER,
     FLUID_LIQUIDITY_RESOLVER,
 };
-use crate::amms::metric_prop::provider::{
+use crate::propamms::metric_prop::provider::{
     fetch_anchored_source, fetch_source_paused, MetricPriceProvider, MetricPriceProviderModel,
     MetricSourceModel,
 };
-use crate::amms::metric_prop::reconcile::{
+use crate::propamms::metric_prop::reconcile::{
     fetch_mutable_price_provider, fetch_oracle_readings, fetch_price_guards, merge_oracle_readings,
     merge_price_guards, merge_provider_config, merge_source_paused, MetricFeedKey,
 };
@@ -1405,7 +1405,7 @@ pub async fn start_caliber_prop_ladder_sync_task<N, P>(
         // 快照块号**显式钉死**（存储节点 canonical head）：它既是事件账本
         // rebase-merge 的自变量，也保证"储备与 ladder 读的是同一块"。
         let snap_block =
-            match crate::amms::caliber_prop::caliber_storage_head::<N, P>(&provider).await {
+            match crate::propamms::caliber_prop::caliber_storage_head::<N, P>(&provider).await {
                 Ok(b) => b,
                 Err(e) => {
                     warn!(error = ?e, "Caliber reconcile: storage head query failed");
@@ -1463,14 +1463,14 @@ pub async fn start_caliber_prop_ladder_sync_task<N, P>(
         let mut reconcile_failed = false;
         let mut fetched: Vec<(
             alloy::primitives::Address,
-            crate::amms::caliber_prop::CaliberSnapshot,
+            crate::propamms::caliber_prop::CaliberSnapshot,
         )> = Vec::with_capacity(pool_count);
         for (contract_address, items) in groups {
             let pairs: Vec<(B256, alloy::primitives::Address, alloy::primitives::Address)> = items
                 .iter()
                 .map(|(_, pid, tx, ty)| (*pid, *tx, *ty))
                 .collect();
-            match crate::amms::caliber_prop::fetch_snapshots_for_pairs::<N, P>(
+            match crate::propamms::caliber_prop::fetch_snapshots_for_pairs::<N, P>(
                 &provider,
                 contract_address,
                 &pairs,

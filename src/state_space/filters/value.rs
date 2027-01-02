@@ -5,7 +5,7 @@ use crate::core::{
     amm::AutomatedMarketMaker,
     error::AMMError,
 };
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use alloy::{
     network::Network,
     primitives::{Address, U256},

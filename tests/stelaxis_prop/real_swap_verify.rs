@@ -17,7 +17,7 @@
 //! 这验证的是实际 `swap` 返回值（而不只是 quote view）。
 
 use alloy::primitives::{address, U256};
-use amms::amms::stelaxis_prop::{
+use amms::propamms::stelaxis_prop::{
     types::StelaxisLevel, StelaxisPropPool, STELAXIS_ORACLE_ADDRESS, STELAXIS_REGISTRY_ADDRESS,
     STELAXIS_VENUE_ADDRESS,
 };

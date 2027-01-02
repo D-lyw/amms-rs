@@ -26,10 +26,8 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     amm::SyncAction,
 };
-use amms::amms::{
-    amm::AMM,
-    metadex_slipstream_v3::{IMetadexSlipstreamV3PoolEvents, MetadexSlipstreamV3Pool},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::metadex_slipstream_v3::{IMetadexSlipstreamV3PoolEvents, MetadexSlipstreamV3Pool};
 use eyre::Result;
 
 /// Official MetaDEX03 Metarouter. The Metarouter always calls CL `swap()` with

@@ -6,10 +6,8 @@ use alloy::{
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    aerodrome_slipstream::{AerodromeSlipstreamFactory, AerodromeSlipstreamPool, ICLPool},
-    amm::AMM,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::aerodrome_slipstream::{AerodromeSlipstreamFactory, AerodromeSlipstreamPool, ICLPool};
 use std::{collections::HashMap, env, sync::Arc};
 
 /// Regression suite for Slipstream dynamic-fee parity against on-chain `fee()`.

@@ -24,18 +24,17 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{Variant, AMM},
-        taurusfi_prop::{
+use amms::dispatch::{
+    amm::Variant,
+    amm::AMM,
+};
+use amms::propamms::taurusfi_prop::{
             taurusfi_block_time,
             titan::apply_titan_snapshot,
             types::{ITaurusFiToken, ITaurusFiVenue},
             TaurusFiPropPool, TAURUSFI_VENUE_ADDRESS,
-        },
-    },
-    state_space::titan_stream::{fetch_overrides_snapshot, TitanOverridesSnapshot, TitanVenue},
-};
+        };
+use amms::state_space::titan_stream::{fetch_overrides_snapshot, TitanOverridesSnapshot, TitanVenue};
 use eyre::{bail, eyre, Result};
 use serde_json::{json, Map, Value};
 

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::primitives::{keccak256, Address, B256, U256};
 use alloy::providers::{Provider, ProviderBuilder};
-use amms::amms::caliber_prop::{
+use amms::propamms::caliber_prop::{
     decode_batch_update_parameters, extract_input_from_raw_tx, extract_to_from_raw_tx,
     CaliberBatchUpdate,
 };

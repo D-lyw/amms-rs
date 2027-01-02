@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::{address, Address, B256, U256};
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::metric_prop::{
+use amms::propamms::metric_prop::{
         provider::{MetricPriceProvider, MetricPriceProviderModel, MetricPriceProviderV1Config},
         quote::quote_for_pool,
         reconcile::advance_target_block_time,
@@ -223,7 +223,7 @@ fn paused_or_unsupported_pools_fail_closed() {
 
     let mut unsupported = synthetic_pool();
     unsupported.provider.model =
-        MetricPriceProviderModel::Unsupported(amms::amms::metric_prop::MetricUnsupportedProvider {
+        MetricPriceProviderModel::Unsupported(amms::propamms::metric_prop::MetricUnsupportedProvider {
             reason: "test".into(),
         });
     assert!(quote_for_pool(&unsupported).is_err());

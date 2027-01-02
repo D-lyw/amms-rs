@@ -11,15 +11,13 @@
 use alloy::primitives::{address, Address, LogData, U256};
 use alloy::rpc::types::eth::Log;
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    kipseli_prop::{
+use amms::dispatch::amm::AMM;
+use amms::propamms::kipseli_prop::{
             KipseliPropPool, KIPSELI_ADJUSTER_ADDRESS, KIPSELI_BAD_PENALTY_SET_EVENT,
             KIPSELI_CURVE_SET_EVENT, KIPSELI_ERC20_TRANSFER_EVENT, KIPSELI_QUOTE_WRAPPER_ADDRESS,
             KIPSELI_QUOTE_WRAPPER_SWAP_EVENT, KIPSELI_SWAPPED_EVENT, KIPSELI_VAULT_ADDRESS,
             KIPSELI_VENUE_ADDRESS,
-        },
-};
+        };
 use amms::state_space::StateSpace;
 
 fn address_topic(a: Address) -> alloy::primitives::B256 {

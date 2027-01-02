@@ -32,7 +32,7 @@ use crate::core::{
     fot,
     Token,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };

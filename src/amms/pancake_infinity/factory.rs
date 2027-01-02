@@ -13,9 +13,9 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use crate::core::amm::AutomatedMarketMaker;
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use crate::core::error::{AMMError, BatchContractError};
-use crate::amms::factory::{AutomatedMarketMakerFactory, DiscoverySync};
+use crate::dispatch::factory::{AutomatedMarketMakerFactory, DiscoverySync};
 use crate::core::get_token_decimals;
 use crate::amms::pancake_infinity::{ICLPoolManager, PancakeInfinityPool};
 use crate::amms::uniswap_v3::tick_to_word;

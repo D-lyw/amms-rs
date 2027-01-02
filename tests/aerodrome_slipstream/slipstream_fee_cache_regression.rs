@@ -6,10 +6,8 @@ use alloy::{
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    aerodrome_slipstream::pool::{AerodromeSlipstreamPool, ICLPool},
-    amm::AMM,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::aerodrome_slipstream::pool::{AerodromeSlipstreamPool, ICLPool};
 use std::{env, str::FromStr, sync::Arc};
 
 /// Targeted regression test for the Slipstream swap-sync fee cache bug.

@@ -5,27 +5,25 @@ use alloy::{
     },
     providers::{Provider, ProviderBuilder, WsConnect},
 };
-use amms::{
-    amms::{
-        aerodrome_slipstream::AerodromeSlipstreamPool,
-        aerodrome_v2::AerodromeV2Pool,
-        amm::AMM,
-        balancer_v2::{BalancerV2Pool, BalancerV2PoolType},
-        balancer_v3::{BalancerV3Pool, BalancerV3PoolType},
-        curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
-        curve_ng::{CurveNGPool, CurveNGPoolType},
-        ekubo::{EkuboPool, EkuboPoolKey},
-        fluid_dex::FluidDexPool,
-        pancake_v2::PancakeV2Pool,
-        pancake_v3::PancakeV3Pool,
-        sky::{SkyConverter, SkyConverterType},
-        sushi_v2::SushiV2Pool,
-        uniswap_v2::UniswapV2Pool,
-        uniswap_v3::UniswapV3Pool,
-        uniswap_v4::{IPoolManager, UniswapV4Pool},
-    },
-    state_space::StateSpaceBuilder,
+use amms::dispatch::amm::AMM;
+use amms::amms::{
+    aerodrome_slipstream::AerodromeSlipstreamPool,
+    aerodrome_v2::AerodromeV2Pool,
+    balancer_v2::{BalancerV2Pool, BalancerV2PoolType},
+    balancer_v3::{BalancerV3Pool, BalancerV3PoolType},
+    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
+    curve_ng::{CurveNGPool, CurveNGPoolType},
+    ekubo::{EkuboPool, EkuboPoolKey},
+    fluid_dex::FluidDexPool,
+    pancake_v2::PancakeV2Pool,
+    pancake_v3::PancakeV3Pool,
+    sky::{SkyConverter, SkyConverterType},
+    sushi_v2::SushiV2Pool,
+    uniswap_v2::UniswapV2Pool,
+    uniswap_v3::UniswapV3Pool,
+    uniswap_v4::{IPoolManager, UniswapV4Pool},
 };
+use amms::state_space::StateSpaceBuilder;
 use eyre::Context;
 use futures::StreamExt;
 use serde::Deserialize;

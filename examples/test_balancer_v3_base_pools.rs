@@ -8,10 +8,8 @@ use alloy::{
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    balancer_v3::{BalancerV3Factory, BalancerV3Pool, BalancerV3PoolType},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::balancer_v3::{BalancerV3Factory, BalancerV3Pool, BalancerV3PoolType};
 
 const BASE_VAULT_ADDRESS: Address = address!("bA1333333333a1BA1108E8412f11850A5C319bA9");
 

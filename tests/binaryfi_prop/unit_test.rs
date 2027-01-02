@@ -9,7 +9,7 @@ use alloy::primitives::{address, keccak256, Address, Bytes, LogData, B256, U256}
 use alloy::rpc::types::Log;
 
 use amms::core::{amm::AutomatedMarketMaker, amm::SyncAction};
-use amms::amms::binaryfi_prop::*;
+use amms::propamms::binaryfi_prop::*;
 use amms::core::Token;
 
 fn address_topic(addr: Address) -> B256 {

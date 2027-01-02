@@ -1,7 +1,7 @@
 use super::{StateSpace, StateSpaceManager};
 use crate::amms::aerodrome_slipstream::pool::GetAerodromeSlipstreamProbeBatchRequest;
 use crate::core::{amm::AutomatedMarketMaker, amm::SyncAction};
-use crate::amms::{amm::Variant, amm::AMM};
+use crate::dispatch::{amm::Variant, amm::AMM};
 use crate::amms::curve_ng::{
     CurveNGFactory, CurveNGPool, GetCurveNGTriCryptoRuntimeDataBatchRequest,
     GetCurveNGTwoCryptoRuntimeDataBatchRequest, TriCryptoRuntimeData, TwoCryptoRuntimeData,
@@ -265,8 +265,8 @@ fn should_skip_async_apply_for(
 /// - `clear_stale_pairs` 只清快照实际覆盖的 pair：否则 RPC 窗口内新标记的 stale 会
 ///   一直残留，之后每次 AsyncUpdate 都退化成全量重拉（RPC 放大）。
 fn merge_binaryfi_snapshot(
-    existing: &mut crate::amms::binaryfi_prop::BinaryFiPropPool,
-    snap: &crate::amms::binaryfi_prop::Snapshot,
+    existing: &mut crate::propamms::binaryfi_prop::BinaryFiPropPool,
+    snap: &crate::propamms::binaryfi_prop::Snapshot,
     snap_block: u64,
     refreshed_pairs: &[usize],
 ) {
@@ -678,8 +678,8 @@ impl<N, P> StateSpaceManager<N, P> {
             return Ok(());
         }
 
-        let mut by_variant: HashMap<crate::amms::amm::Variant, Vec<AMM>> = HashMap::new();
-        let mut variant_addresses: HashMap<crate::amms::amm::Variant, Vec<Address>> =
+        let mut by_variant: HashMap<crate::dispatch::amm::Variant, Vec<AMM>> = HashMap::new();
+        let mut variant_addresses: HashMap<crate::dispatch::amm::Variant, Vec<Address>> =
             HashMap::new();
         let mut drop_addresses = Vec::new();
         let mut deferred_addresses: Vec<(Address, u64)> = Vec::new();
@@ -980,7 +980,7 @@ impl<N, P> StateSpaceManager<N, P> {
                 _ => return Ok(PendingExecutionOutcome::MissingPool),
             }
         };
-        let snap = match crate::amms::caliber_prop::fetch_exact_snapshot(
+        let snap = match crate::propamms::caliber_prop::fetch_exact_snapshot(
             provider,
             probe.contract_address,
             probe.pair_id,
@@ -1044,7 +1044,7 @@ impl<N, P> StateSpaceManager<N, P> {
                 target_block.min(realtime)
             }
         };
-        let snapshot = match crate::amms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
+        let snapshot = match crate::propamms::goliath_prop::batch::fetch_snapshot_at::<N, P>(
             &probe,
             BlockId::from(target_block),
             provider,
@@ -1104,7 +1104,7 @@ impl<N, P> StateSpaceManager<N, P> {
             }
         };
         let mut refreshed = probe;
-        crate::amms::tempest_prop::batch::init_one::<N, P>(
+        crate::propamms::tempest_prop::batch::init_one::<N, P>(
             &mut refreshed,
             BlockId::from(target_block),
             provider,
@@ -3433,7 +3433,7 @@ mod tests {
     /// 水位只前进不回退、只清快照实际覆盖的 stale pair。
     #[test]
     fn binaryfi_async_update_merge_keeps_watermark_and_untouched_stale() {
-        use crate::amms::binaryfi_prop::{BinaryFiPropPool, Snapshot};
+        use crate::propamms::binaryfi_prop::{BinaryFiPropPool, Snapshot};
 
         let empty_snapshot = Snapshot {
             assets: vec![],
@@ -3483,11 +3483,11 @@ mod tests {
 
         let contract = address!("0x154586b2479b9a11e3d4db90024dc0e26f097312");
         let pair_id = B256::from([0x11u8; 32]);
-        let caliber = AMM::CaliberPropPool(crate::amms::caliber_prop::CaliberPropPool {
+        let caliber = AMM::CaliberPropPool(crate::propamms::caliber_prop::CaliberPropPool {
             contract_address: contract,
             pair_id,
             virtual_address:
-                crate::amms::caliber_prop::CaliberPropPool::virtual_address_from_pair_id(
+                crate::propamms::caliber_prop::CaliberPropPool::virtual_address_from_pair_id(
                     pair_id, contract,
                 ),
             token_x: Address::from([1u8; 20]),
@@ -3503,15 +3503,15 @@ mod tests {
             price_b_in_a: 1.0,
             swap_ledger: Default::default(),
         });
-        let elfomo = AMM::ElfomoFiPropPool(crate::amms::elfomo_prop::ElfomoFiPropPool::default());
+        let elfomo = AMM::ElfomoFiPropPool(crate::propamms::elfomo_prop::ElfomoFiPropPool::default());
         // BinaryFi 的水位只由快照 `apply_snapshot` 推进（raw L2 update 不动它），
         // 因此仍走通用闸门。
         let binaryfi =
-            AMM::BinaryFiPropPool(crate::amms::binaryfi_prop::BinaryFiPropPool::default());
-        let other = AMM::FermiPropPool(crate::amms::fermi_prop::FermiPropPool::default());
-        let goliath = AMM::GoliathPropPool(crate::amms::goliath_prop::GoliathPropPool::default());
-        let tempest = AMM::TempestPropPool(crate::amms::tempest_prop::TempestPropPool::new(
-            crate::amms::tempest_prop::TEMPEST_VENUE_ADDRESS,
+            AMM::BinaryFiPropPool(crate::propamms::binaryfi_prop::BinaryFiPropPool::default());
+        let other = AMM::FermiPropPool(crate::propamms::fermi_prop::FermiPropPool::default());
+        let goliath = AMM::GoliathPropPool(crate::propamms::goliath_prop::GoliathPropPool::default());
+        let tempest = AMM::TempestPropPool(crate::propamms::tempest_prop::TempestPropPool::new(
+            crate::propamms::tempest_prop::TEMPEST_VENUE_ADDRESS,
             Address::from([3u8; 20]),
             Address::from([4u8; 20]),
         ));
@@ -3535,13 +3535,13 @@ mod tests {
     /// 再次复制粘贴回退。
     #[test]
     fn set_last_synced_block_is_monotonic_across_pool_types() {
-        let mut fermi = AMM::FermiPropPool(crate::amms::fermi_prop::FermiPropPool::default());
+        let mut fermi = AMM::FermiPropPool(crate::propamms::fermi_prop::FermiPropPool::default());
         let mut curve = AMM::CurveLegacyPool(crate::amms::curve_legacy::CurveLegacyPool::new(
             address!("0x1111111111111111111111111111111111111111"),
             crate::amms::curve_legacy::CurveLegacyPoolType::StableSwap,
         ));
         let mut binaryfi =
-            AMM::BinaryFiPropPool(crate::amms::binaryfi_prop::BinaryFiPropPool::default());
+            AMM::BinaryFiPropPool(crate::propamms::binaryfi_prop::BinaryFiPropPool::default());
 
         for amm in [&mut fermi, &mut curve, &mut binaryfi] {
             amm.set_last_synced_block(500);
@@ -3557,7 +3557,7 @@ mod tests {
     fn test_binaryfi_async_update_not_skipped_by_newer_local_state() {
         // BinaryFi：即使 existing 已新于快照克隆块，也不得竞态丢弃快照——
         // 快照携带事件流无法提供的 quote/bid/容量/费率，丢弃会让恢复通道失效。
-        let pool = crate::amms::binaryfi_prop::BinaryFiPropPool::default();
+        let pool = crate::propamms::binaryfi_prop::BinaryFiPropPool::default();
         let amm = AMM::BinaryFiPropPool(pool);
         assert!(!should_skip_async_apply_for(&amm, 101, 100));
         assert!(!should_skip_async_apply_for(&amm, 100, 100));
@@ -3568,7 +3568,7 @@ mod tests {
     fn test_non_binaryfi_async_update_keeps_stale_skip_semantics() {
         // 非 BinaryFi（此处用 Fermi prop 池代表）：existing 新于快照克隆块 → 仍跳过，
         // 与既有 should_skip_async_apply 语义一致，改动不影响其他 AMM。
-        let pool = crate::amms::fermi_prop::FermiPropPool::default();
+        let pool = crate::propamms::fermi_prop::FermiPropPool::default();
         let amm = AMM::FermiPropPool(pool);
         assert!(should_skip_async_apply_for(&amm, 101, 100));
         assert!(!should_skip_async_apply_for(&amm, 100, 100));

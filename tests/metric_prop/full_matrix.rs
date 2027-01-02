@@ -21,15 +21,15 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     error::AMMError,
 };
-use amms::amms::{
+use amms::dispatch::{
     amm::AMM,
     factory::DiscoverySync,
-    metric_prop::{
+};
+use amms::propamms::metric_prop::{
         factory::MetricPropFactory, quote::quote_for_pool, swap::swap_exact_out_mut,
         titan::apply_titan_snapshot, types::MetricOracleFamily, MetricPriceProviderModel,
         MetricPropPool,
-    },
-};
+    };
 use eyre::{eyre, Result};
 use futures::StreamExt;
 
@@ -57,7 +57,7 @@ async fn factory_batch_init_smoke() -> Result<()> {
         .await?;
     let total = discovered.len();
     let started = Instant::now();
-    let synced = amms::amms::metric_prop::batch::init_batch::<Ethereum, _>(
+    let synced = amms::propamms::metric_prop::batch::init_batch::<Ethereum, _>(
         discovered,
         block_id,
         provider.clone(),

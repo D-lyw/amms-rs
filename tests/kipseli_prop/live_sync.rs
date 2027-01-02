@@ -30,11 +30,12 @@ use alloy::{
     sol_types::SolCall,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
     amm::AMM,
     factory::DiscoverySync,
-    kipseli_prop::{
+};
+use amms::propamms::kipseli_prop::{
             factory::KipseliPropFactory,
             kipseli_block_time,
             titan::apply_titan_snapshot,
@@ -42,8 +43,7 @@ use amms::amms::{
             KipseliPropPool, KIPSELI_ADJUSTER_ADDRESS, KIPSELI_QUOTE_ENGINE_ADDRESS,
             KIPSELI_QUOTE_WRAPPER_ADDRESS, KIPSELI_QUOTE_WRAPPER_SWAP_EVENT, KIPSELI_USDC,
             KIPSELI_VENUE_ADDRESS,
-        },
-};
+        };
 use amms::state_space::titan_stream::{subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue};
 use futures::StreamExt;
 

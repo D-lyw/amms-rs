@@ -27,10 +27,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
 };
 use amms::core::Token;
-use amms::amms::{
-    amm::AMM,
-    caliber_prop::{batch_refresh_snapshots, CaliberPropPool, ICaliberPropAMM},
-};
+use amms::dispatch::amm::AMM;
+use amms::propamms::caliber_prop::{batch_refresh_snapshots, CaliberPropPool, ICaliberPropAMM};
 use eyre::Result;
 use std::env;
 use std::time::Duration;

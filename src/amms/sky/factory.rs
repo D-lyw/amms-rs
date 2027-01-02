@@ -9,11 +9,11 @@ use crate::core::{
     amm::SyncAction,
     error::AMMError,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    sky::SkyConverter,
 };
+use crate::amms::sky::SkyConverter;
 use alloy::{
     eips::BlockId,
     network::Network,

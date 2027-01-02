@@ -51,11 +51,11 @@ use crate::core::{
     error::AMMError,
     Token,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    uniswap_v3::{tick_to_word, GetUniswapV3PoolTickBitmapBatchRequest, UniswapV3Factory},
 };
+use crate::amms::uniswap_v3::{tick_to_word, GetUniswapV3PoolTickBitmapBatchRequest, UniswapV3Factory};
 use rug::ops::Pow;
 use rug::Float;
 use uniswap_v3_math::tick_math::{MAX_SQRT_RATIO, MAX_TICK, MIN_SQRT_RATIO, MIN_TICK};

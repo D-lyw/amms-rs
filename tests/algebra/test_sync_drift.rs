@@ -14,10 +14,8 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     amm::SyncAction,
 };
-use amms::amms::{
-    algebra_integral::{AlgebraIntegralFactory, AlgebraIntegralPool, IAlgebraPool},
-    amm::AMM,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::algebra_integral::{AlgebraIntegralFactory, AlgebraIntegralPool, IAlgebraPool};
 
 sol! {
     #[sol(rpc)]

@@ -33,10 +33,8 @@ use crate::core::{
     fot,
     Token,
 };
-use crate::amms::{
-    amm::AMM,
-    ekubo::math::muldiv,
-};
+use crate::dispatch::amm::AMM;
+use crate::amms::ekubo::math::muldiv;
 
 // ---------------------------------------------------------------------------
 // Solidity interfaces / events

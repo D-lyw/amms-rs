@@ -11,10 +11,8 @@ use alloy::{
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    uniswap_v4::{IPoolManager::PoolKey, UniswapV4Pool},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::uniswap_v4::{IPoolManager::PoolKey, UniswapV4Pool};
 use amms::state_space::StateSpaceBuilder;
 
 fn parse_env_address(key: &str, default: Address) -> Address {

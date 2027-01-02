@@ -11,13 +11,9 @@ use alloy::{
     rpc::client::ClientBuilder,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
-use amms::{
-    amms::{
-        amm::AMM,
-        uniswap_v4::{IPoolManager::PoolKey, UniswapV4Pool},
-    },
-    state_space::StateSpaceBuilder,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::uniswap_v4::{IPoolManager::PoolKey, UniswapV4Pool};
+use amms::state_space::StateSpaceBuilder;
 
 fn create_v4_pool(
     token0: Address,

@@ -20,7 +20,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use alloy::primitives::keccak256;
-use amms::amms::caliber_prop::{extract_input_from_raw_tx, extract_to_from_raw_tx};
+use amms::propamms::caliber_prop::{extract_input_from_raw_tx, extract_to_from_raw_tx};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::connect_async;

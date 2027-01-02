@@ -33,10 +33,8 @@ use alloy::{
     sol,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    caliber_prop::{CaliberPropPool, ICaliberPropAMM},
-};
+use amms::dispatch::amm::AMM;
+use amms::propamms::caliber_prop::{CaliberPropPool, ICaliberPropAMM};
 use amms::state_space::StateSpaceBuilder;
 use eyre::Result;
 use std::env;

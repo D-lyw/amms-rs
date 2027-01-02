@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use alloy::primitives::{address, Address, B256, U256};
-use amms::amms::metric_prop::{
+use amms::propamms::metric_prop::{
     provider::{
         MetricAnchoredPriceProviderConfig, MetricCompressedOracleMidSpreadSource,
         MetricPriceProvider, MetricPriceProviderModel, MetricPriceProviderV1Config,

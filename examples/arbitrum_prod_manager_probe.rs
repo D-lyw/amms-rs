@@ -6,10 +6,10 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
 };
 use amms::core::amm::AutomatedMarketMaker;
+use amms::dispatch::amm::AMM;
 use amms::amms::{
     aerodrome_slipstream::AerodromeSlipstreamPool,
     aerodrome_v2::AerodromeV2Pool,
-    amm::AMM,
     balancer_v2::{BalancerV2Pool, BalancerV2PoolType},
     balancer_v3::{BalancerV3Pool, BalancerV3PoolType},
     curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},

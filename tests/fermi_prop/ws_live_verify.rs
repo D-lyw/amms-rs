@@ -31,22 +31,18 @@ use alloy::{
     primitives::{Address, U256},
     providers::{Provider, ProviderBuilder},
 };
-use amms::{
-    amms::{
-        amm::AMM,
-        fermi_prop::{
+use amms::dispatch::amm::AMM;
+use amms::propamms::fermi_prop::{
             factory::FermiPropFactory,
             fermi_oracle_meta_slot, fermi_oracle_price_slot,
             titan::apply_titan_snapshot,
             types::IFermiEngine,
             FermiPropPool,
-        },
-    },
-    state_space::titan_stream::{
+        };
+use amms::state_space::titan_stream::{
         subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue, DEFAULT_OVERRIDES_RPC_URL,
         DEFAULT_OVERRIDES_WS_URL,
-    },
-};
+    };
 use futures::StreamExt;
 use tracing::info;
 

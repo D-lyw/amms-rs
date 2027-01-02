@@ -7,7 +7,7 @@ use crate::core::{
     get_token_decimals,
     Token,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };

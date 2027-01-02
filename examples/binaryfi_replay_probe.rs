@@ -26,7 +26,7 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     amm::SyncAction,
 };
-use amms::amms::binaryfi_prop::{
+use amms::propamms::binaryfi_prop::{
         enrich_update_log_data, BinaryFiPropPool, GetBinaryFiPropStateBatchRequest, Snapshot,
         BINARYFI_ASSET_COUNT, BINARYFI_ENGINE_ADDRESS, BINARYFI_POOL_ADDRESS,
         BINARYFI_ROUTER_ADDRESS, BINARYFI_SWAP_EVENT, BINARYFI_UPDATE_EVENT,

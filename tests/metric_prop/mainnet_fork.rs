@@ -23,13 +23,11 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     error::AMMError,
 };
-use amms::amms::{
-    amm::AMM,
-    metric_prop::{
+use amms::dispatch::amm::AMM;
+use amms::propamms::metric_prop::{
             quote::quote_for_pool, swap::swap_exact_out_mut, titan::apply_titan_snapshot,
             types::METRIC_SWAP_QUOTER, MetricPropPool,
-        },
-};
+        };
 use amms::state_space::{
         sync_services::reconcile_metric_pools_once, titan_stream::TitanOverridesSnapshot,
         StateSpace,
@@ -460,7 +458,7 @@ async fn metric_init_batch_only_returns_supported_pools() -> Result<()> {
         AMM::MetricPropPool(MetricPropPool::new(WETH_USDC)),
         AMM::MetricPropPool(MetricPropPool::new(PREVIOUSLY_UNSUPPORTED_WETH_USDC)),
     ];
-    let out = amms::amms::metric_prop::batch::init_batch::<Ethereum, _>(
+    let out = amms::propamms::metric_prop::batch::init_batch::<Ethereum, _>(
         batch,
         BlockId::Number(block.into()),
         provider,
@@ -518,7 +516,7 @@ async fn metric_batch_init_matches_single_init() -> Result<()> {
         .iter()
         .map(|address| AMM::MetricPropPool(MetricPropPool::new(*address)))
         .collect();
-    let batch = amms::amms::metric_prop::batch::init_batch::<Ethereum, _>(
+    let batch = amms::propamms::metric_prop::batch::init_batch::<Ethereum, _>(
         batch_input,
         block_id,
         provider.clone(),

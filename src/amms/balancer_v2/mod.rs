@@ -4,7 +4,7 @@ use crate::core::{
     consts::BONE,
     error::AMMError,
 };
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use alloy::primitives::address;
 use alloy::{
     eips::BlockId,

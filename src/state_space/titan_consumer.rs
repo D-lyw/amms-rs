@@ -23,17 +23,17 @@ use futures::StreamExt;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
-use crate::amms::amm::AMM;
-use crate::amms::bopamm_prop::titan::apply_titan_snapshot_with_parent_words as apply_bopamm_titan_snapshot_with_parent_words;
-use crate::amms::bopamm_prop::{bopamm_lane_base, bopamm_slot_plus, BOPAMM_VENUE_ADDRESS};
-use crate::amms::fermi_prop::titan::apply_titan_snapshot;
-use crate::amms::goliath_prop::titan::apply_titan_snapshot as apply_goliath_titan_snapshot;
-use crate::amms::jolt_prop::titan::apply_titan_snapshot as apply_jolt_titan_snapshot;
-use crate::amms::kipseli_prop::titan::apply_titan_snapshot as apply_kipseli_titan_snapshot;
-use crate::amms::metric_prop::titan::apply_titan_snapshot as apply_metric_titan_snapshot;
-use crate::amms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
-use crate::amms::taurusfi_prop::titan::apply_titan_snapshot as apply_taurusfi_titan_snapshot;
-use crate::amms::tempest_prop::titan::apply_titan_snapshot as apply_tempest_titan_snapshot;
+use crate::dispatch::amm::AMM;
+use crate::propamms::bopamm_prop::titan::apply_titan_snapshot_with_parent_words as apply_bopamm_titan_snapshot_with_parent_words;
+use crate::propamms::bopamm_prop::{bopamm_lane_base, bopamm_slot_plus, BOPAMM_VENUE_ADDRESS};
+use crate::propamms::fermi_prop::titan::apply_titan_snapshot;
+use crate::propamms::goliath_prop::titan::apply_titan_snapshot as apply_goliath_titan_snapshot;
+use crate::propamms::jolt_prop::titan::apply_titan_snapshot as apply_jolt_titan_snapshot;
+use crate::propamms::kipseli_prop::titan::apply_titan_snapshot as apply_kipseli_titan_snapshot;
+use crate::propamms::metric_prop::titan::apply_titan_snapshot as apply_metric_titan_snapshot;
+use crate::propamms::stelaxis_prop::titan::apply_titan_snapshot as apply_stelaxis_titan_snapshot;
+use crate::propamms::taurusfi_prop::titan::apply_titan_snapshot as apply_taurusfi_titan_snapshot;
+use crate::propamms::tempest_prop::titan::apply_titan_snapshot as apply_tempest_titan_snapshot;
 
 use super::hooks::HookRegistry;
 use super::titan_stream::{
@@ -484,9 +484,9 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
-    use crate::amms::fermi_prop::factory::FermiPropFactory;
-    use crate::amms::fermi_prop::types::IFermiEngine::TokenPair;
-    use crate::amms::fermi_prop::FermiPropPool;
+    use crate::propamms::fermi_prop::factory::FermiPropFactory;
+    use crate::propamms::fermi_prop::types::IFermiEngine::TokenPair;
+    use crate::propamms::fermi_prop::FermiPropPool;
 
     fn weth() -> Address {
         address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2")
@@ -521,19 +521,19 @@ mod tests {
         update_block: u64,
         sequence: u64,
     ) -> Arc<TitanOverridesSnapshot> {
-        let price_slot = crate::amms::fermi_prop::fermi_oracle_price_slot(weth(), usdc());
-        let meta_slot = crate::amms::fermi_prop::fermi_oracle_meta_slot(weth(), usdc());
+        let price_slot = crate::propamms::fermi_prop::fermi_oracle_price_slot(weth(), usdc());
+        let meta_slot = crate::propamms::fermi_prop::fermi_oracle_meta_slot(weth(), usdc());
         let meta = (U256::from(5000u64) << U256::from(192)) | U256::from(update_block);
         let payload = json!({
             "venues": [{
                 "maker": "Fermi",
-                "quoteAddress": crate::amms::fermi_prop::FERMI_ROUTER_ADDRESS.to_string(),
+                "quoteAddress": crate::propamms::fermi_prop::FERMI_ROUTER_ADDRESS.to_string(),
                 "assetPairs": [{"token_1": weth().to_string(), "token_2": usdc().to_string()}],
                 "pairSequences": [sequence.to_string()],
                 "slot": 15058570u64,
                 "blockNumber": update_block,
                 "stateOverride": {
-                    crate::amms::fermi_prop::FERMI_ORACLE_ADDRESS.to_string(): {
+                    crate::propamms::fermi_prop::FERMI_ORACLE_ADDRESS.to_string(): {
                         "stateDiff": {
                             price_slot.to_string(): format!("{:#x}", U256::from(price_e8)),
                             meta_slot.to_string(): format!("{meta:#x}")

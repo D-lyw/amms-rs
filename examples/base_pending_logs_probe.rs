@@ -9,10 +9,10 @@ use alloy::{
     sol_types::SolEvent,
 };
 use amms::core::amm::AutomatedMarketMaker;
+use amms::dispatch::amm::AMM;
 use amms::amms::{
     aerodrome_slipstream::{ICLPoolEvents, ICustomFeeModule},
     aerodrome_v2::IAerodromeV2Pool,
-    amm::AMM,
 };
 use amms::state_space::StateSpaceBuilder;
 use eyre::Context;

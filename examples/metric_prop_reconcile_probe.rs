@@ -17,10 +17,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    metric_prop::{quote::quote_for_pool, MetricPropPool},
-};
+use amms::dispatch::amm::AMM;
+use amms::propamms::metric_prop::{quote::quote_for_pool, MetricPropPool};
 use amms::state_space::{sync_services::reconcile_metric_pools_once, StateSpace};
 use tokio::sync::RwLock;
 
@@ -95,7 +93,7 @@ async fn main() -> eyre::Result<()> {
             reading.price_e8, reading.spread0, reading.timestamp_ms
         );
     }
-    if let amms::amms::metric_prop::MetricPriceProviderModel::AnchoredPriceProvider(c) =
+    if let amms::propamms::metric_prop::MetricPriceProviderModel::AnchoredPriceProvider(c) =
         &pool.provider.model
     {
         println!(

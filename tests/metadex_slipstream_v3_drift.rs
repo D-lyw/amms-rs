@@ -22,13 +22,11 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     amm::SyncAction,
 };
-use amms::amms::{
-    amm::AMM,
-    metadex_slipstream_v3::{
+use amms::dispatch::amm::AMM;
+use amms::amms::metadex_slipstream_v3::{
         IMetadexSlipstreamV3FactoryEvents, IMetadexSlipstreamV3HookEvents,
         IMetadexSlipstreamV3PoolEvents, MetadexSlipstreamV3Pool,
-    },
-};
+    };
 use eyre::Result;
 
 sol! {

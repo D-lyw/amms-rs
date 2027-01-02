@@ -27,8 +27,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 use crate::core::amm::AutomatedMarketMaker;
-use crate::amms::{amm::Variant, amm::AMM};
-use crate::amms::stelaxis_prop::types::IStelaxisVenue;
+use crate::dispatch::{amm::Variant, amm::AMM};
+use crate::propamms::stelaxis_prop::types::IStelaxisVenue;
 
 use super::hooks::HookRegistry;
 use super::StateSpace;
@@ -287,7 +287,7 @@ where
         let AMM::FermiPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::fermi_prop::fetch_reconcile_snapshot::<N, P>(&live, block_id, provider)
+        match crate::propamms::fermi_prop::fetch_reconcile_snapshot::<N, P>(&live, block_id, provider)
             .await
         {
             Ok(snap) => {
@@ -348,7 +348,7 @@ where
         let AMM::KipseliPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::kipseli_prop::batch::fetch_reconcile_snapshot::<N, P>(
+        match crate::propamms::kipseli_prop::batch::fetch_reconcile_snapshot::<N, P>(
             &live, block_id, provider,
         )
         .await
@@ -412,7 +412,7 @@ where
         let AMM::TaurusFiPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::taurusfi_prop::batch::fetch_reconcile_snapshot::<N, P>(
+        match crate::propamms::taurusfi_prop::batch::fetch_reconcile_snapshot::<N, P>(
             &live, block_id, provider,
         )
         .await
@@ -477,7 +477,7 @@ where
         let AMM::JoltPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::jolt_prop::batch::fetch_snapshot_at::<N, P>(&live, block_id, provider)
+        match crate::propamms::jolt_prop::batch::fetch_snapshot_at::<N, P>(&live, block_id, provider)
             .await
         {
             Ok(Some(snap)) => {
@@ -485,7 +485,7 @@ where
                 fresh.pair_listed = true;
                 fresh.max_balance0 = snap.max_balance0;
                 fresh.max_balance1 = snap.max_balance1;
-                fresh.balance_ledger = crate::amms::jolt_prop::JoltVaultLedger::new();
+                fresh.balance_ledger = crate::propamms::jolt_prop::JoltVaultLedger::new();
                 fresh.balance_ledger.anchor(block, snap.bal0, snap.bal1);
                 upcoming.push((address, fresh));
             }
@@ -539,7 +539,7 @@ where
         let AMM::BopAmmPropPool(live) = amm else {
             continue;
         };
-        match crate::amms::bopamm_prop::batch::fetch_reconcile_snapshot::<N, P>(
+        match crate::propamms::bopamm_prop::batch::fetch_reconcile_snapshot::<N, P>(
             &live, block_id, provider,
         )
         .await
@@ -685,7 +685,7 @@ where
     let mut upcoming = Vec::new();
     let mut failed = Vec::new();
     for (addr, vault, token0, token1) in pools {
-        let bal0 = match crate::amms::tempest_prop::batch::fetch_vault_balance::<N, P>(
+        let bal0 = match crate::propamms::tempest_prop::batch::fetch_vault_balance::<N, P>(
             token0, vault, block_id, provider,
         )
         .await
@@ -702,7 +702,7 @@ where
                 continue;
             }
         };
-        let bal1 = match crate::amms::tempest_prop::batch::fetch_vault_balance::<N, P>(
+        let bal1 = match crate::propamms::tempest_prop::batch::fetch_vault_balance::<N, P>(
             token1, vault, block_id, provider,
         )
         .await
@@ -748,7 +748,7 @@ where
     N: Network,
     P: Provider<N> + Clone + 'static,
 {
-    let pools: Vec<(Address, crate::amms::goliath_prop::GoliathPropPool)> = {
+    let pools: Vec<(Address, crate::propamms::goliath_prop::GoliathPropPool)> = {
         let guard = state.read().await;
         guard
             .state
@@ -767,7 +767,7 @@ where
     let mut affected = Vec::new();
     let mut failed = Vec::new();
     for (addr, probe) in pools {
-        let snapshot = match crate::amms::goliath_prop::batch::fetch_reconcile_snapshot_at::<N, P>(
+        let snapshot = match crate::propamms::goliath_prop::batch::fetch_reconcile_snapshot_at::<N, P>(
             &probe, block_id, provider,
         )
         .await
@@ -827,7 +827,7 @@ struct GoliathHookStamp {
     bal_quote: i128,
 }
 
-fn goliath_hook_stamp(pool: &crate::amms::goliath_prop::GoliathPropPool) -> GoliathHookStamp {
+fn goliath_hook_stamp(pool: &crate::propamms::goliath_prop::GoliathPropPool) -> GoliathHookStamp {
     let (bal_base, bal_quote) = pool.balance_ledger.current_signed();
     GoliathHookStamp {
         pair_listed: pool.pair_listed,
@@ -844,13 +844,13 @@ fn goliath_hook_stamp(pool: &crate::amms::goliath_prop::GoliathPropPool) -> Goli
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amms::bopamm_prop::{BopAmmPropPool, BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS};
-    use crate::amms::fermi_prop::{FermiLane, FermiPairParams, FermiPropPool};
-    use crate::amms::jolt_prop::JoltPropPool;
-    use crate::amms::kipseli_prop::{KipseliPropPool, KIPSELI_VENUE_ADDRESS};
-    use crate::amms::stelaxis_prop::StelaxisPropPool;
-    use crate::amms::taurusfi_prop::TaurusFiPropPool;
-    use crate::amms::tempest_prop::TempestPropPool;
+    use crate::propamms::bopamm_prop::{BopAmmPropPool, BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS};
+    use crate::propamms::fermi_prop::{FermiLane, FermiPairParams, FermiPropPool};
+    use crate::propamms::jolt_prop::JoltPropPool;
+    use crate::propamms::kipseli_prop::{KipseliPropPool, KIPSELI_VENUE_ADDRESS};
+    use crate::propamms::stelaxis_prop::StelaxisPropPool;
+    use crate::propamms::taurusfi_prop::TaurusFiPropPool;
+    use crate::propamms::tempest_prop::TempestPropPool;
     use alloy::primitives::address;
 
     #[test]

@@ -5,11 +5,11 @@ use crate::core::{
     get_token_decimals,
     Token,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    uniswap_v3::{Info, UniswapV3Pool},
 };
+use crate::amms::uniswap_v3::{Info, UniswapV3Pool};
 use alloy::{
     eips::BlockId,
     network::Network,

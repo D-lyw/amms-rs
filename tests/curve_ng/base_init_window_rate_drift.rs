@@ -7,10 +7,8 @@ use alloy::{
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    curve_ng::{CurveNGPool, CurveNGPoolType, ICurveNGPool, ICurveNGStableSwap},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType, ICurveNGPool, ICurveNGStableSwap};
 use eyre::{eyre, Result};
 use std::{collections::HashSet, env};
 

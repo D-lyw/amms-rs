@@ -24,13 +24,13 @@ use super::{
     AppliedLogDedupCache, HookRegistry, LogQueryChunk, LogSource, PendingSyncQueue, StateSpace,
     StateSpaceError, StateSpaceManager,
 };
-use crate::amms::amm::AMM;
-use crate::amms::binaryfi_prop::{enrich_update_log_data, BINARYFI_UPDATE_EVENT};
-use crate::amms::caliber_prop::{
+use crate::dispatch::amm::AMM;
+use crate::propamms::binaryfi_prop::{enrich_update_log_data, BINARYFI_UPDATE_EVENT};
+use crate::propamms::caliber_prop::{
     decode_batch_update_parameters, decode_caliber_swap_log, extract_input_from_raw_tx,
     extract_to_from_raw_tx, CaliberBatchUpdate, CaliberSwapEvent, CALIBER_SWAP_EVENT,
 };
-use crate::amms::elfomo_prop::{ElfomoFiPropPool, ELFOMO_UPDATE_EVENT};
+use crate::propamms::elfomo_prop::{ElfomoFiPropPool, ELFOMO_UPDATE_EVENT};
 use crate::state_space::{
     STREAM_IDLE_TIMEOUT, STREAM_RECONNECT_DELAY, XLAYER_FLASHBLOCKS_RAW_WS_URL,
 };
@@ -1683,7 +1683,7 @@ mod tests {
 
     #[test]
     fn xlayer_caliber_extract_to_apply_end_to_end() {
-        use crate::amms::caliber_prop::CaliberPropPool;
+        use crate::propamms::caliber_prop::CaliberPropPool;
         use crate::core::Token;
 
         let caliber_contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
@@ -1811,7 +1811,7 @@ mod tests {
     /// AsyncUpdate）；apply_price_seed 用本地金库余额重算整本 orderbook。
     #[test]
     fn xlayer_elfomo_update_extraction_to_apply_end_to_end() {
-        use crate::amms::elfomo_prop::ElfomoFiPropPool;
+        use crate::propamms::elfomo_prop::ElfomoFiPropPool;
         use crate::core::Token;
 
         let pool = address!("02dcdf4171939ac0fe28e48e8758649311e9459a");
@@ -1895,7 +1895,7 @@ mod tests {
                 Token::new_with_decimals(address!("e7b000003a45145decf8a28fc755ad5ec5ea025a"), 18),
                 Token::new_with_decimals(address!("779ded0c9e1022225f8e0630b35a9b54be713736"), 6),
             ],
-            levels: crate::amms::elfomo_prop::types::OrderbookSnapshot {
+            levels: crate::propamms::elfomo_prop::types::OrderbookSnapshot {
                 from_to_levels: vec![],
                 to_from_levels: vec![],
                 vault_usdt0: U256::from(19_192_415_254u64),
@@ -1904,13 +1904,13 @@ mod tests {
                 profile_word: U256::ZERO,
             },
             vault_ledger: Default::default(),
-            ladder: crate::amms::elfomo_prop::types::ElfomoLadderConfig {
-                profile: crate::amms::elfomo_prop::types::ElfomoBandProfile {
+            ladder: crate::propamms::elfomo_prop::types::ElfomoLadderConfig {
+                profile: crate::propamms::elfomo_prop::types::ElfomoBandProfile {
                     count: 6,
                     widths: [1, 5, 10, 10, 20, 100],
                     deviations: [7, 10, 15, 25, 40, 50],
                 },
-                ..crate::amms::elfomo_prop::types::ElfomoLadderConfig::from_metadata(&[
+                ..crate::propamms::elfomo_prop::types::ElfomoLadderConfig::from_metadata(&[
                     U256::ZERO,
                     U256::from(18u64),
                     U256::from(2u64),
@@ -1960,7 +1960,7 @@ mod tests {
     /// 宽度/偏离表并本地重算（零 RPC）。这是 profile 动态化的主通道。
     #[test]
     fn xlayer_elfomo_band_profile_extraction_to_apply_end_to_end() {
-        use crate::amms::elfomo_prop::ElfomoFiPropPool;
+        use crate::propamms::elfomo_prop::ElfomoFiPropPool;
         use crate::core::Token;
 
         let pool = address!("02dcdf4171939ac0fe28e48e8758649311e9459a");
@@ -2047,7 +2047,7 @@ mod tests {
                 Token::new_with_decimals(address!("e7b000003a45145decf8a28fc755ad5ec5ea025a"), 18),
                 Token::new_with_decimals(address!("779ded0c9e1022225f8e0630b35a9b54be713736"), 6),
             ],
-            levels: crate::amms::elfomo_prop::types::OrderbookSnapshot {
+            levels: crate::propamms::elfomo_prop::types::OrderbookSnapshot {
                 from_to_levels: vec![],
                 to_from_levels: vec![],
                 vault_usdt0: U256::from(19_192_415_254u64),
@@ -2056,13 +2056,13 @@ mod tests {
                 profile_word: U256::ZERO,
             },
             vault_ledger: Default::default(),
-            ladder: crate::amms::elfomo_prop::types::ElfomoLadderConfig {
-                profile: crate::amms::elfomo_prop::types::ElfomoBandProfile {
+            ladder: crate::propamms::elfomo_prop::types::ElfomoLadderConfig {
+                profile: crate::propamms::elfomo_prop::types::ElfomoBandProfile {
                     count: 6,
                     widths: [1, 5, 10, 10, 20, 100],
                     deviations: [7, 10, 15, 25, 40, 50],
                 },
-                ..crate::amms::elfomo_prop::types::ElfomoLadderConfig::from_metadata(&[
+                ..crate::propamms::elfomo_prop::types::ElfomoLadderConfig::from_metadata(&[
                     U256::ZERO,
                     U256::from(18u64),
                     U256::from(2u64),

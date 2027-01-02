@@ -24,15 +24,15 @@ use alloy::{
     sol_types::SolCall,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
     amm::AMM,
-    stelaxis_prop::{
+};
+use amms::propamms::stelaxis_prop::{
             encode_stelaxis_lane, stelaxis_block_time, stelaxis_lane_slot, stelaxis_slot_deadline,
             titan::apply_titan_snapshot, types::StelaxisLaneState, StelaxisPropPool,
             STELAXIS_BLOCK_TAG_FLAG, STELAXIS_VENUE_ADDRESS,
-        },
-};
+        };
 use amms::state_space::{
         titan_stream::{fetch_overrides_snapshot, DEFAULT_OVERRIDES_RPC_URL},
         StateSpaceBuilder,

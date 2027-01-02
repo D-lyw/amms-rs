@@ -23,7 +23,7 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     Token,
 };
-use amms::amms::binaryfi_prop::{BinaryFiPropPool, BINARYFI_POOL_ADDRESS, BINARYFI_ROUTER_ADDRESS};
+use amms::propamms::binaryfi_prop::{BinaryFiPropPool, BINARYFI_POOL_ADDRESS, BINARYFI_ROUTER_ADDRESS};
 
 sol! {
     #[sol(rpc)]

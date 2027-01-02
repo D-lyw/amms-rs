@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use alloy::{eips::BlockId, primitives::U256, providers::ProviderBuilder};
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::metric_prop::{
+use amms::propamms::metric_prop::{
         quote::quote_for_pool, swap::swap_exact_out_mut, titan::apply_titan_snapshot,
         MetricPropPool,
     };

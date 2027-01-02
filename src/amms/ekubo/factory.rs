@@ -5,7 +5,7 @@
 use super::pool::EkuboPool;
 use super::types::EkuboPoolKey;
 use crate::core::error::AMMError;
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };

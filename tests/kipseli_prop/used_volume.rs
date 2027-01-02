@@ -14,13 +14,14 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     rpc::types::Filter,
 };
-use amms::amms::{
-    amm::{Variant, AMM},
-    kipseli_prop::{
+use amms::dispatch::{
+    amm::Variant,
+    amm::AMM,
+};
+use amms::propamms::kipseli_prop::{
         types::IKipseliWrapper, KipseliPropPool, KIPSELI_BEACON_GENESIS_TS, KIPSELI_SECS_PER_SLOT,
         KIPSELI_SWAPPED_EVENT, KIPSELI_USDC, KIPSELI_VENUE_ADDRESS,
-    },
-};
+    };
 use eyre::Result;
 
 const BLOCK: u64 = 26_705_386;

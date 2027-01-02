@@ -11,7 +11,7 @@ use alloy::{
     },
     sol_types::SolCall,
 };
-use amms::amms::fermi_prop::{
+use amms::propamms::fermi_prop::{
     fermi_last_trade_slot, fermi_oracle_max_output_slot, FermiPairParams, FermiPropPool,
     types::{IFermiEngine, IFermiERC20},
 };

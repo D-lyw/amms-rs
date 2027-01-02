@@ -8,7 +8,7 @@ use crate::core::{
     Token,
     IERC20,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
@@ -4021,14 +4021,14 @@ mod tests {
     use std::str::FromStr;
 
     use crate::core::amm::AutomatedMarketMaker;
-    use crate::amms::{
+    use crate::dispatch::{
         amm::AMM,
         factory::DiscoverySync,
-        fluid_dex::{
+    };
+    use crate::amms::fluid_dex::{
             DexReservesResolver, FluidDexFactory, FluidDexPool, FluidDexT1, FLUID_DEX_RESOLVER,
             FLUID_NATIVE_ETH,
-        },
-    };
+        };
 
     const WSTETH_ETH_POOL: &str = "0x0B1a513ee24972DAEf112bC777a5610d4325C9e7";
     const USDC_USDT_POOL: &str = "0x667701e51B4D1Ca244F17C78F7aB8744B4C99F9B";

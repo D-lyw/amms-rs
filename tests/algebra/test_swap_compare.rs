@@ -10,10 +10,8 @@ use alloy::{
 
 use alloy::network::Ethereum;
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    algebra_integral::{AlgebraIntegralFactory, AlgebraIntegralPool},
-    amm::AMM,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::algebra_integral::{AlgebraIntegralFactory, AlgebraIntegralPool};
 
 use super::support::{
     algebra_cases, bps_diff, exact_in_amounts_by_decimals, exact_out_amounts_by_decimals,

@@ -11,10 +11,8 @@ use alloy::{
     sol,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    metadex_basic::MetadexBasicPool,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::metadex_basic::MetadexBasicPool;
 use eyre::Result;
 
 sol! {

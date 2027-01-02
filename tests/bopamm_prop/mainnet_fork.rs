@@ -26,9 +26,12 @@ use alloy::{
     sol_types::{SolCall, SolValue},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
     amm::AMM,
+    factory::DiscoverySync,
+};
+use amms::propamms::{
     bopamm_prop::factory::BopAmmPropFactory,
     bopamm_prop::types::{IBopAmmPricing, IBopAmmVenue},
     bopamm_prop::{
@@ -36,7 +39,6 @@ use amms::amms::{
             BopAmmPropPool, BOPAMM_MAKER_FILL_EVENT, BOPAMM_PRICING_ADDRESS,
             BOPAMM_REGISTRY_ADDRESS, BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS,
         },
-    factory::DiscoverySync,
 };
 use amms::state_space::titan_stream::{
         TitanAccountOverride, TitanAssetPair, TitanOverridesSnapshot, TitanVenue,
@@ -189,8 +191,8 @@ async fn test_bopamm_fork_quote_and_swap() -> Result<()> {
         .ok_or_else(|| eyre::eyre!("fork block {BLOCK} missing"))?;
     assert_eq!(header.header.timestamp, BLOCK_TS);
     assert_eq!(
-        (BLOCK_TS - amms::amms::bopamm_prop::BOPAMM_BEACON_GENESIS_TS)
-            / amms::amms::bopamm_prop::BOPAMM_SECS_PER_SLOT,
+        (BLOCK_TS - amms::propamms::bopamm_prop::BOPAMM_BEACON_GENESIS_TS)
+            / amms::propamms::bopamm_prop::BOPAMM_SECS_PER_SLOT,
         SLOT
     );
 
@@ -252,7 +254,7 @@ async fn test_bopamm_fork_quote_and_swap() -> Result<()> {
         ..Default::default()
     };
     let outcome =
-        amms::amms::bopamm_prop::titan::apply_titan_snapshot(&mut pools[weth_idx], &snapshot);
+        amms::propamms::bopamm_prop::titan::apply_titan_snapshot(&mut pools[weth_idx], &snapshot);
     assert_eq!(
         outcome.lanes_applied, 1,
         "Titan lane not applied: {outcome:?}"
@@ -486,7 +488,7 @@ async fn run_fork_state_transition<P: Provider + Clone>(
         }],
         ..Default::default()
     };
-    let outcome = amms::amms::bopamm_prop::titan::apply_titan_snapshot(pool, &snapshot);
+    let outcome = amms::propamms::bopamm_prop::titan::apply_titan_snapshot(pool, &snapshot);
     assert_eq!(
         outcome.lanes_applied, 1,
         "next-block snapshot not applied: {outcome:?}"

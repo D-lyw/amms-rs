@@ -7,7 +7,7 @@ use blacklist::BlacklistFilter;
 use whitelist::{PoolWhitelistFilter, TokenWhitelistFilter};
 
 use crate::core::error::AMMError;
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 #[async_trait]
 pub trait AMMFilter {
     async fn filter(&self, amms: Vec<AMM>) -> Result<Vec<AMM>, AMMError>;

@@ -15,8 +15,8 @@ use alloy::{
     rpc::types::Block,
 };
 use amms::core::amm::AutomatedMarketMaker;
+use amms::dispatch::amm::AMM;
 use amms::amms::{
-    amm::AMM,
     erc_4626::ERC4626Vault,
     fluid_dex::{FluidDexPool, FLUID_DEX_RESOLVER},
     pancake_v3::PancakeV3Pool,

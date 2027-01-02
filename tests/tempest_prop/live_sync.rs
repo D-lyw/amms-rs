@@ -32,18 +32,17 @@ use alloy::{
     },
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{Variant, AMM},
-        tempest_prop::{
+use amms::dispatch::{
+    amm::Variant,
+    amm::AMM,
+};
+use amms::propamms::tempest_prop::{
             tempest_block_time, titan::apply_titan_snapshot, types::ITempestToken,
             ITempestVenue, TempestPropPool, TEMPEST_VENUE_ADDRESS,
-        },
-    },
-    state_space::titan_stream::{
+        };
+use amms::state_space::titan_stream::{
         subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue,
-    },
-};
+    };
 use futures::StreamExt;
 
 use crate::common::rpc::provider_url;

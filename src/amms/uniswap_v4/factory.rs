@@ -16,10 +16,10 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::core::amm::AutomatedMarketMaker;
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 // use crate::core::consts::U256_1; // keep consistency with crate imports
 use crate::core::error::{AMMError, BatchContractError};
-use crate::amms::factory::{AutomatedMarketMakerFactory, DiscoverySync};
+use crate::dispatch::factory::{AutomatedMarketMakerFactory, DiscoverySync};
 use crate::core::get_token_decimals;
 use crate::amms::uniswap_v3::{tick_to_word, Info};
 use crate::amms::uniswap_v4::lense::{

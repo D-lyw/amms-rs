@@ -13,7 +13,7 @@ use alloy::{
     providers::ProviderBuilder,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::metric_prop::{
+use amms::propamms::metric_prop::{
         provider::MetricPriceProviderModel,
         titan::{decode_reading_from_snapshot, metric_venue_quote_addresses},
         MetricPropPool,

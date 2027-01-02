@@ -12,13 +12,11 @@ use alloy::{
     rpc::types::eth::Log,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    goliath_prop::{
+use amms::dispatch::amm::AMM;
+use amms::propamms::goliath_prop::{
             GoliathPropPool, GOLIATH_AMM_ADDRESS, GOLIATH_SWAPPED_EVENT, GOLIATH_USDC,
             GOLIATH_USDT, GOLIATH_WBTC, GOLIATH_WETH,
-        },
-};
+        };
 use amms::state_space::StateSpace;
 
 fn topic_address(address: Address) -> B256 {
@@ -146,8 +144,8 @@ fn unknown_pair_swapped_is_consumed_without_cross_talk() {
 #[ignore = "requires an Ethereum archive RPC for block 26693492 (ETHEREUM_PROVIDER)"]
 async fn live_init_and_quote_at_anchor_block() -> eyre::Result<()> {
     use alloy::{eips::BlockId, network::Ethereum, providers::ProviderBuilder};
-    use amms::amms::goliath_prop::batch::init_batch;
-    use amms::amms::goliath_prop::{
+    use amms::propamms::goliath_prop::batch::init_batch;
+    use amms::propamms::goliath_prop::{
         GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_VAULT_USDC_WETH,
     };
 
@@ -223,7 +221,7 @@ async fn live_init_and_quote_at_anchor_block() -> eyre::Result<()> {
     // Any pair with an unknown engine config must fail loudly, not guess.
     let unknown = GoliathPropPool::new(GOLIATH_AMM_ADDRESS, GOLIATH_USDC, GOLIATH_WETH);
     assert!(matches!(
-        amms::amms::goliath_prop::goliath_engine_config(
+        amms::propamms::goliath_prop::goliath_engine_config(
             alloy::primitives::Address::with_last_byte(1)
         ),
         None
@@ -241,8 +239,8 @@ async fn live_init_and_quote_at_anchor_block() -> eyre::Result<()> {
 #[tokio::test]
 #[ignore = "requires public Titan v2 RPC (https://eu.data.titanbuilder.xyz/data)"]
 async fn live_titan_venue_lists_goliath_and_applies_four_quotes() -> eyre::Result<()> {
-    use amms::amms::goliath_prop::titan::apply_titan_snapshot;
-    use amms::amms::goliath_prop::{
+    use amms::propamms::goliath_prop::titan::apply_titan_snapshot;
+    use amms::propamms::goliath_prop::{
         GOLIATH_ENGINE_USDC_WETH, GOLIATH_ENGINE_WBTC_USDC, GOLIATH_ENGINE_WBTC_USDT,
         GOLIATH_ENGINE_WETH_USDT,
     };
@@ -283,7 +281,7 @@ async fn live_titan_venue_lists_goliath_and_applies_four_quotes() -> eyre::Resul
         assert!(p.quote_is_fresh(), "Titan quote not fresh for {block}");
         assert!(
             p.expiry
-                > amms::amms::goliath_prop::goliath_block_time(
+                > amms::propamms::goliath_prop::goliath_block_time(
                     p.quote_slot.expect("quote_slot missing")
                 )
         );

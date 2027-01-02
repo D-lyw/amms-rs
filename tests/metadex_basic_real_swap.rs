@@ -19,10 +19,8 @@ use amms::core::{
     amm::AutomatedMarketMaker,
     amm::SyncAction,
 };
-use amms::amms::{
-    amm::AMM,
-    metadex_basic::{IMetadexBasicPool, MetadexBasicPool},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::metadex_basic::{IMetadexBasicPool, MetadexBasicPool};
 use eyre::Result;
 
 fn provider(env: &str) -> Option<(impl Provider<Ethereum> + Clone, String)> {

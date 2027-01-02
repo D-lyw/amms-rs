@@ -15,10 +15,8 @@ use alloy::{
     sol,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    metadex_slipstream_v3::MetadexSlipstreamV3Pool,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use eyre::Result;
 
 sol! {

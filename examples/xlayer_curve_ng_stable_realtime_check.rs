@@ -4,16 +4,12 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol_types::SolValue,
 };
-use amms::{
-    amms::{
-        amm::AMM,
-        curve_ng::{
+use amms::dispatch::amm::AMM;
+use amms::amms::curve_ng::{
             CurveNGPool, CurveNGPoolType, GetCurveNGStableSwapRuntimeDataBatchRequest,
             StableSwapRuntimeData,
-        },
-    },
-    state_space::{RealtimeSyncSource, StateSpaceBuilder},
-};
+        };
+use amms::state_space::{RealtimeSyncSource, StateSpaceBuilder};
 use eyre::{eyre, Result};
 use futures::StreamExt;
 use std::{

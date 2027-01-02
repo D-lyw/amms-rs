@@ -13,7 +13,7 @@
 
 use alloy::primitives::Address;
 use alloy::providers::{Provider, ProviderBuilder, WsConnect};
-use amms::amms::amm::AMM;
+use amms::dispatch::amm::AMM;
 use amms::amms::pancake_v2::PancakeV2Pool;
 use amms::state_space::{RealtimeSyncSource, StateSpaceBuilder};
 use eyre::Context;

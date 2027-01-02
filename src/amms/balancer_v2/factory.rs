@@ -20,7 +20,7 @@ use crate::core::{
     amm::AutomatedMarketMaker,
     error::AMMError,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::DiscoverySync,
 };

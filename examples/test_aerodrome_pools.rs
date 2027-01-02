@@ -8,11 +8,13 @@ use alloy::{
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
+    amm::AMM,
+};
+use amms::amms::{
     aerodrome_slipstream::AerodromeSlipstreamPool,
     aerodrome_v2::AerodromeV2Pool,
-    amm::AMM,
 };
 use amms::state_space::StateSpaceBuilder;
 

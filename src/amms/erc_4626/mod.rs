@@ -5,10 +5,8 @@ use crate::core::{
     error::AMMError,
     float::q64_to_float,
 };
-use crate::amms::{
-    amm::AMM,
-    uniswap_v2::div_uu,
-};
+use crate::dispatch::amm::AMM;
+use crate::amms::uniswap_v2::div_uu;
 use alloy::{
     eips::BlockId,
     network::Network,

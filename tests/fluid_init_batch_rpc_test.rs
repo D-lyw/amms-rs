@@ -20,14 +20,12 @@ use alloy::{
     providers::ProviderBuilder,
     sol_types::{SolCall, SolValue},
 };
-use amms::amms::{
-    amm::AMM,
-    fluid_dex::{
+use amms::dispatch::amm::AMM;
+use amms::amms::fluid_dex::{
         CollateralReserves, ConstantViews, DebtReserves, DexLimits, FluidDexFactory, FluidDexPool,
         FluidDexT1, FluidLiquidity, IFluidLiquidityResolver, Implementations, PoolWithReserves,
         TokenLimit, FLUID_DEX_RESOLVER, FLUID_LIQUIDITY_RESOLVER, FLUID_NATIVE_ETH,
-    },
-};
+    };
 
 const POOL: Address = address!("00000000000000000000000000000000000000aa");
 const POOL2: Address = address!("00000000000000000000000000000000000000bb");

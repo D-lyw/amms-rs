@@ -12,10 +12,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    fluid_dex::{FluidDexFactory, FluidDexPool, FLUID_DEX_RESOLVER},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::fluid_dex::{FluidDexFactory, FluidDexPool, FLUID_DEX_RESOLVER};
 use std::str::FromStr;
 
 const POOLS: [(&str, &str); 2] = [

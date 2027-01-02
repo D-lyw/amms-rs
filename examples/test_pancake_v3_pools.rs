@@ -6,10 +6,9 @@ use alloy::{
     rpc::client::ClientBuilder,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
-use amms::{
-    amms::{amm::AMM, pancake_v3::PancakeV3Pool},
-    state_space::StateSpaceBuilder,
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::pancake_v3::PancakeV3Pool;
+use amms::state_space::StateSpaceBuilder;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {

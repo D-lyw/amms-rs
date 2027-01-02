@@ -208,10 +208,10 @@ impl PendlePool {
 
     /// Batch initialization of multiple PendlePools.
     pub async fn init_batch<N, P>(
-        amms: Vec<super::amm::AMM>,
+        amms: Vec<crate::dispatch::amm::AMM>,
         block_number: BlockId,
         provider: P,
-    ) -> Result<Vec<super::amm::AMM>, AMMError>
+    ) -> Result<Vec<crate::dispatch::amm::AMM>, AMMError>
     where
         N: Network,
         P: Provider<N> + Clone,
@@ -221,7 +221,7 @@ impl PendlePool {
         let mut pendle_indices = Vec::with_capacity(total);
 
         for (idx, amm) in amms.iter().enumerate() {
-            if let super::amm::AMM::PendlePool(pool) = amm {
+            if let crate::dispatch::amm::AMM::PendlePool(pool) = amm {
                 market_addresses.push(pool.address);
                 pendle_indices.push(idx);
             }
@@ -258,7 +258,7 @@ impl PendlePool {
                 continue;
             }
             let data = &batch_data[batch_idx];
-            if let super::amm::AMM::PendlePool(ref mut pool) = result[pool_idx] {
+            if let crate::dispatch::amm::AMM::PendlePool(ref mut pool) = result[pool_idx] {
                 pool.total_pt = data.0.into_raw();
                 pool.total_sy = data.1.into_raw();
                 pool.scalar_root = if data.2 >= I256::ZERO {

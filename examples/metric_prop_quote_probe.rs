@@ -17,7 +17,7 @@ use alloy::{
     sol_types::{SolCall, SolValue},
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::metric_prop::{
+use amms::propamms::metric_prop::{
         quote::quote_for_pool,
         titan::{apply_titan_snapshot, metric_venue_quote_addresses},
         types::METRIC_SWAP_QUOTER,
@@ -145,23 +145,23 @@ async fn main() -> eyre::Result<()> {
         pool.provider.model.is_supported()
     );
     match &pool.provider.model {
-        amms::amms::metric_prop::MetricPriceProviderModel::PriceProviderV1(_) => {
+        amms::propamms::metric_prop::MetricPriceProviderModel::PriceProviderV1(_) => {
             println!("provider: PriceProviderV1")
         }
-        amms::amms::metric_prop::MetricPriceProviderModel::AnchoredPriceProvider(c) => {
+        amms::propamms::metric_prop::MetricPriceProviderModel::AnchoredPriceProvider(c) => {
             println!(
                 "provider: AnchoredPriceProvider source={} source_model_supported={}",
                 c.source,
                 c.source_model.is_supported()
             );
         }
-        amms::amms::metric_prop::MetricPriceProviderModel::NoExpiryHalfSpread(c) => {
+        amms::propamms::metric_prop::MetricPriceProviderModel::NoExpiryHalfSpread(c) => {
             println!(
                 "provider: NoExpiryHalfSpread feed={} confidence={}",
                 c.offchain_feed_id, c.confidence_param
             );
         }
-        amms::amms::metric_prop::MetricPriceProviderModel::Unsupported(u) => {
+        amms::propamms::metric_prop::MetricPriceProviderModel::Unsupported(u) => {
             println!("provider: Unsupported: {}", u.reason)
         }
     }

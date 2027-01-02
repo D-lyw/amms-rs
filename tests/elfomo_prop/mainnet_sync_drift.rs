@@ -58,9 +58,9 @@ use alloy::eips::BlockId;
 use alloy::primitives::{Address, U256};
 use alloy::providers::{Network, Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
-use amms::amms::amm::AMM;
-use amms::amms::elfomo_prop::types::OrderbookSnapshot;
-use amms::amms::elfomo_prop::{
+use amms::dispatch::amm::AMM;
+use amms::propamms::elfomo_prop::types::OrderbookSnapshot;
+use amms::propamms::elfomo_prop::{
     ElfomoFiPropPool, ELFOMO_FACTORY_ADDRESS, ELFOMO_POOL_ADDRESS, ELFOMO_ROUTER_ADDRESS,
     ELFOMO_TRADE_EVENT, ELFOMO_USDT0_ADDRESS, ELFOMO_VAULT_ADDRESS, ELFOMO_XETH_ADDRESS,
 };

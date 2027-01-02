@@ -1194,7 +1194,7 @@ impl AutomatedMarketMaker for CurveNGPool {
         N: Network,
         P: Provider<N> + Clone,
     {
-        use crate::amms::amm::AMM;
+        use crate::dispatch::amm::AMM;
 
         // Use the robust batch initialization logic from Factory
         // This handles coin fetching (via helper contract), parameter decoding, and default rate calculation correctly.

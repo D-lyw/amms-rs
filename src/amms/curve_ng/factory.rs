@@ -7,7 +7,7 @@ use super::{
     AMMError,
 };
 use crate::core::amm::AutomatedMarketMaker;
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,

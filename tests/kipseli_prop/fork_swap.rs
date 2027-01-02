@@ -30,15 +30,16 @@ use alloy::{
     },
     sol_types::SolCall,
 };
-use amms::amms::{
-    amm::{Variant, AMM},
+use amms::dispatch::{
+    amm::Variant,
+    amm::AMM,
     factory::DiscoverySync,
-    kipseli_prop::{
+};
+use amms::propamms::kipseli_prop::{
         factory::KipseliPropFactory, types::IKipseliWrapper, KipseliPropPool,
         KIPSELI_BEACON_GENESIS_TS, KIPSELI_QUOTE_ENGINE_ADDRESS, KIPSELI_SECS_PER_SLOT,
         KIPSELI_VENUE_ADDRESS,
-    },
-};
+    };
 use eyre::Result;
 
 const BLOCK: u64 = 26_705_255;

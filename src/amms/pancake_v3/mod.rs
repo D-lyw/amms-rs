@@ -8,14 +8,14 @@ use crate::core::{
     get_token_decimals,
     Token,
 };
-use crate::amms::{
+use crate::dispatch::{
     amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    uniswap_v3::{
+};
+use crate::amms::uniswap_v3::{
         GetUniswapV3PoolStaticMetaBatchRequest, GetUniswapV3PoolTickBitmapBatchRequest,
         GetUniswapV3PoolTickDataBatchRequest, UniswapV3Factory,
-    },
-};
+    };
 use crate::core::consts::{MAX_LIQUIDITY_DISTANCE_WORDS, U256_1};
 use crate::amms::uniswap_v3::{
     GetUniswapV3PoolTickBitmapBatchRequest::TickBitmapInfo,

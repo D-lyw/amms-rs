@@ -40,19 +40,18 @@ use alloy::{
     sol,
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{Variant, AMM},
-        stelaxis_prop::{
+use amms::dispatch::{
+    amm::Variant,
+    amm::AMM,
+};
+use amms::propamms::stelaxis_prop::{
             decode_stelaxis_lane, stelaxis_block_time, stelaxis_lane_slot,
             titan::apply_titan_snapshot, StelaxisPropPool, STELAXIS_VENUE_ADDRESS,
-        },
-    },
-    state_space::titan_stream::{
+        };
+use amms::state_space::titan_stream::{
         subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue, DEFAULT_OVERRIDES_RPC_URL,
         DEFAULT_OVERRIDES_WS_URL,
-    },
-};
+    };
 use futures::StreamExt;
 use tracing::info;
 

@@ -28,7 +28,7 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::elfomo_prop::{
+use amms::propamms::elfomo_prop::{
     types::{ElfomoLadderConfig, IElfomoFiFactory},
     ElfomoFiPropPool, ELFOMO_FACTORY_ADDRESS, ELFOMO_POOL_ADDRESS, ELFOMO_ROUTER_ADDRESS,
     ELFOMO_UPDATE_SELECTOR, ELFOMO_USDT0_ADDRESS, ELFOMO_VAULT_ADDRESS, ELFOMO_XETH_ADDRESS,
@@ -107,14 +107,14 @@ async fn verify_block<P>(provider: P, pc: &PendingCheck) -> Result<(bool, bool, 
 where
     P: alloy::providers::Provider + Clone + Send + Sync + 'static,
 {
-    use amms::amms::elfomo_prop::types::IElfomoFiRouter;
+    use amms::propamms::elfomo_prop::types::IElfomoFiRouter;
 
     let bid = BlockId::Number(BlockNumberOrTag::Number(pc.block));
     // 1) 种子 == slot2 >> 32（2026-10-02 起 v2 pool 的种子槽）
     let slot: U256 = provider
         .get_storage_at(
             ELFOMO_POOL_ADDRESS,
-            U256::from(amms::amms::elfomo_prop::types::ELFOMO_SEED_SLOT),
+            U256::from(amms::propamms::elfomo_prop::types::ELFOMO_SEED_SLOT),
         )
         .block_id(bid)
         .await?;
@@ -283,14 +283,14 @@ async fn test_elfomo_prop_ws_live_verify() -> Result<()> {
                             continue;
                         };
                         // 轻量提取 to（与生产路径同一解析）
-                        let Some(to) = amms::amms::caliber_prop::extract_to_from_raw_tx(&raw)
+                        let Some(to) = amms::propamms::caliber_prop::extract_to_from_raw_tx(&raw)
                         else {
                             continue;
                         };
                         if to != ELFOMO_POOL_ADDRESS {
                             continue;
                         }
-                        let Some(input) = amms::amms::caliber_prop::extract_input_from_raw_tx(&raw)
+                        let Some(input) = amms::propamms::caliber_prop::extract_input_from_raw_tx(&raw)
                         else {
                             continue;
                         };

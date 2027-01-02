@@ -12,8 +12,8 @@
 //!   `expected_in` are the flavour-B direction the venue quotes.
 
 use alloy::primitives::U256;
-use amms::amms::jolt_prop::math::{quote_exact_in, quote_exact_out};
-use amms::amms::jolt_prop::types::decode_jolt_slot0;
+use amms::propamms::jolt_prop::math::{quote_exact_in, quote_exact_out};
+use amms::propamms::jolt_prop::types::decode_jolt_slot0;
 
 const CASES: &str = include_str!("jolt_prop/fixtures/fixed_cases.json");
 const EXACTOUT: &str = include_str!("jolt_prop/fixtures/fixed_exactout_expected.json");

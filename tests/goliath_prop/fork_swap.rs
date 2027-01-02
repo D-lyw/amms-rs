@@ -29,15 +29,15 @@ use alloy::{
     sol_types::SolCall,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
     amm::AMM,
     factory::DiscoverySync,
-    goliath_prop::{
+};
+use amms::propamms::goliath_prop::{
         factory::GoliathPropFactory, IGoliathAmm, GOLIATH_AMM_ADDRESS, GOLIATH_USDC, GOLIATH_USDT,
         GOLIATH_WBTC, GOLIATH_WETH,
-    },
-};
+    };
 use eyre::Result;
 
 const BLOCK: u64 = 26_693_489;
@@ -156,8 +156,8 @@ async fn test_goliath_fork_real_swap_path() -> Result<()> {
         .ok_or_else(|| eyre::eyre!("fork block {BLOCK} missing"))?;
     assert_eq!(header.header.timestamp, BLOCK_TS);
     assert_eq!(
-        (BLOCK_TS - amms::amms::goliath_prop::GOLIATH_BEACON_GENESIS_TS)
-            / amms::amms::goliath_prop::GOLIATH_SECS_PER_SLOT,
+        (BLOCK_TS - amms::propamms::goliath_prop::GOLIATH_BEACON_GENESIS_TS)
+            / amms::propamms::goliath_prop::GOLIATH_SECS_PER_SLOT,
         BLOCK_SLOT
     );
 

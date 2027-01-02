@@ -7,10 +7,8 @@ use alloy::{
     sol,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::curve_legacy::{CurveLegacyPool, CurveLegacyPoolType};
 use amms::state_space::StateSpaceBuilder;
 use eyre::{eyre, Result};
 

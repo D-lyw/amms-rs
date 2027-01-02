@@ -26,16 +26,16 @@ use alloy::{
     sol_types::SolCall,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
     amm::AMM,
     factory::DiscoverySync,
-    goliath_prop::{
+};
+use amms::propamms::goliath_prop::{
             factory::GoliathPropFactory, goliath_block_time, titan::apply_titan_snapshot,
             GoliathPropPool, IGoliathAmm, IGoliathErc20, GOLIATH_AMM_ADDRESS,
             GOLIATH_SWAPPED_EVENT, GOLIATH_USDC, GOLIATH_USDT, GOLIATH_WBTC,
-        },
-};
+        };
 use amms::state_space::titan_stream::{subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue};
 use futures::StreamExt;
 

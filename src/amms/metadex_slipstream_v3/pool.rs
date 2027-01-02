@@ -43,11 +43,11 @@ use crate::core::{
     fot,
     Token,
 };
+use crate::dispatch::amm::AMM;
 use crate::amms::{
     aerodrome_slipstream::pool::{
         AerodromeSlipstreamPool, DynamicFeeConfig, Observation, TickInfo,
     },
-    amm::AMM,
     uniswap_v3::{tick_to_word, GetUniswapV3PoolTickBitmapBatchRequest},
 };
 use uniswap_v3_math::tick_math::{MAX_TICK, MIN_TICK};

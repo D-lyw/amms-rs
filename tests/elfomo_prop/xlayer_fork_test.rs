@@ -39,7 +39,7 @@ use alloy::{
     sol,
 };
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::elfomo_prop::{
+use amms::propamms::elfomo_prop::{
         types::{ElfomoLadderConfig, IElfomoFiFactory},
         ElfomoFiPropPool, ELFOMO_FACTORY_ADDRESS, ELFOMO_POOL_ADDRESS, ELFOMO_ROUTER_ADDRESS,
         ELFOMO_USDT0_ADDRESS, ELFOMO_VAULT_ADDRESS, ELFOMO_XETH_ADDRESS,
@@ -205,7 +205,7 @@ async fn chain_price_seed<P: Provider + Clone>(provider: P, block_id: BlockId) -
     let slot: U256 = provider
         .get_storage_at(
             ELFOMO_POOL_ADDRESS,
-            U256::from(amms::amms::elfomo_prop::types::ELFOMO_SEED_SLOT),
+            U256::from(amms::propamms::elfomo_prop::types::ELFOMO_SEED_SLOT),
         )
         .block_id(block_id)
         .await?;
@@ -219,7 +219,7 @@ async fn chain_quote<P: Provider + Clone>(
     amount_in: U256,
     block_id: BlockId,
 ) -> Result<U256> {
-    use amms::amms::elfomo_prop::types::IElfomoFiRouter;
+    use amms::propamms::elfomo_prop::types::IElfomoFiRouter;
     let router = IElfomoFiRouter::new(ELFOMO_ROUTER_ADDRESS, provider);
     Ok(router
         .getAmountOut(token_in, token_out, amount_in)
@@ -531,7 +531,7 @@ async fn test_elfomo_prop_fork_orderbook_quote_replication() -> Result<()> {
     rev_exact_outs.sort_unstable();
     rev_exact_outs.dedup();
 
-    use amms::amms::elfomo_prop::types::IElfomoFiRouter;
+    use amms::propamms::elfomo_prop::types::IElfomoFiRouter;
     let router = IElfomoFiRouter::new(ELFOMO_ROUTER_ADDRESS, provider.clone());
     let mut ok_eo = 0usize;
     let mut total_eo = 0usize;

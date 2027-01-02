@@ -1,9 +1,7 @@
 use alloy::primitives::{address, U256};
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
-    amm::AMM,
-    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType, LegacyStableSwapType},
-};
+use amms::dispatch::amm::AMM;
+use amms::amms::curve_legacy::{CurveLegacyPool, CurveLegacyPoolType, LegacyStableSwapType};
 use amms::state_space::StateSpace;
 
 fn wad(n: u64) -> U256 {

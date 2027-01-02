@@ -17,15 +17,15 @@ use alloy::{
 };
 
 use amms::core::amm::AutomatedMarketMaker;
-use amms::amms::{
+use amms::dispatch::{
     amm::Variant,
     amm::AMM,
     factory::DiscoverySync,
-    jolt_prop::{
+};
+use amms::propamms::jolt_prop::{
         encode_jolt_lane_word, factory::JoltPropFactory, jolt_lane_base, types::IJoltVenue,
         JoltPropPool, JOLT_REGISTRY_ADDRESS,
-    },
-};
+    };
 use eyre::Result;
 
 use crate::common::rpc::provider_url;
@@ -170,7 +170,7 @@ async fn test_jolt_mainnet_init_and_quote_parity() -> Result<()> {
         }
         assert_eq!(
             pool.decimals(pool.token0),
-            amms::amms::jolt_prop::types::IJoltErc20::new(pool.token0, provider.clone())
+            amms::propamms::jolt_prop::types::IJoltErc20::new(pool.token0, provider.clone())
                 .decimals()
                 .block(block_id)
                 .call()

@@ -23,10 +23,10 @@ mod xlayer_flashblocks;
 
 use crate::core::amm::AutomatedMarketMaker;
 use crate::core::amm::SyncAction;
-use crate::amms::amm::AMM;
-use crate::amms::caliber_prop::CaliberPropPool;
+use crate::dispatch::amm::AMM;
+use crate::propamms::caliber_prop::CaliberPropPool;
 use crate::core::error::AMMError;
-use crate::amms::factory::Factory;
+use crate::dispatch::factory::Factory;
 use crate::amms::fluid_dex::get_liquidity_layer;
 use crate::amms::{
     aerodrome_slipstream::ICustomFeeModule, algebra_integral::IDynamicFeeManager, balancer_v2,
@@ -65,7 +65,7 @@ use std::{future::Future, marker::PhantomData, sync::Arc};
 use titan_stream::TitanPammStreamConfig;
 use tokio::sync::{Mutex, Notify, RwLock};
 
-use crate::amms::caliber_prop::{decode_caliber_swap_log, CaliberSwapEvent, CALIBER_SWAP_EVENT};
+use crate::propamms::caliber_prop::{decode_caliber_swap_log, CaliberSwapEvent, CALIBER_SWAP_EVENT};
 use tokio::time::{sleep, Duration};
 use tracing::{debug, error, info, warn};
 use xlayer_flashblocks::{CaliberTxEvent, ElfomoTxEvent};
@@ -848,7 +848,7 @@ impl<N, P> StateSpaceManager<N, P> {
                 // policy was supplied.
                 if let Some(titan) = &titan_config {
                     config.set_interval(
-                        crate::amms::amm::Variant::FermiPropPool,
+                        crate::dispatch::amm::Variant::FermiPropPool,
                         titan.reconcile_interval,
                     );
                 }
@@ -861,16 +861,16 @@ impl<N, P> StateSpaceManager<N, P> {
                 info!(
                     target: "state_space::propamm_reconcile",
                     fermi_s = reconcile_config
-                        .interval_for(crate::amms::amm::Variant::FermiPropPool)
+                        .interval_for(crate::dispatch::amm::Variant::FermiPropPool)
                         .as_secs(),
                     stelaxis_s = reconcile_config
-                        .interval_for(crate::amms::amm::Variant::StelaxisPropPool)
+                        .interval_for(crate::dispatch::amm::Variant::StelaxisPropPool)
                         .as_secs(),
                     kipseli_s = reconcile_config
-                        .interval_for(crate::amms::amm::Variant::KipseliPropPool)
+                        .interval_for(crate::dispatch::amm::Variant::KipseliPropPool)
                         .as_secs(),
                     tempest_s = reconcile_config
-                        .interval_for(crate::amms::amm::Variant::TempestPropPool)
+                        .interval_for(crate::dispatch::amm::Variant::TempestPropPool)
                         .as_secs(),
                     "shared PropAMM reconcile enabled"
                 );
@@ -2836,7 +2836,7 @@ where
             // 按小批初始化（HTTP 多连接并发 + 批间 sleep 节流）规避连接保护；
             // 批大小与 init_batch 内部 POOLS_STEP=30 对齐（每阶段恰 1 组），
             // 其余 variant 一次全量。
-            let batch_size = if matches!(variant, crate::amms::amm::Variant::PancakeV3Pool) {
+            let batch_size = if matches!(variant, crate::dispatch::amm::Variant::PancakeV3Pool) {
                 30
             } else {
                 remaining_amms.len()
@@ -3410,7 +3410,7 @@ impl StateSpace {
         topics: &[FixedBytes<32>],
         data: &[u8],
     ) -> Option<Vec<Address>> {
-        use crate::amms::elfomo_prop::ELFOMO_TRADE_EVENT;
+        use crate::propamms::elfomo_prop::ELFOMO_TRADE_EVENT;
 
         if topics.first() != Some(&ELFOMO_TRADE_EVENT) {
             return None;
@@ -3460,7 +3460,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::taurusfi_prop::TAURUSFI_SWAPPED_EVENT;
+        use crate::propamms::taurusfi_prop::TAURUSFI_SWAPPED_EVENT;
 
         let topic0 = topics.first()?;
         if *topic0 != TAURUSFI_SWAPPED_EVENT || topics.len() < 4 {
@@ -3499,7 +3499,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::stelaxis_prop::{
+        use crate::propamms::stelaxis_prop::{
             STELAXIS_PAUSED_EVENT, STELAXIS_SWAPPED_EVENT, STELAXIS_UNPAUSED_EVENT,
         };
 
@@ -3547,7 +3547,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::bopamm_prop::{
+        use crate::propamms::bopamm_prop::{
             BOPAMM_MAKER_FILL_EVENT, BOPAMM_PAUSED_EVENT, BOPAMM_UNPAUSED_EVENT,
         };
         let topic0 = topics.first()?;
@@ -3596,7 +3596,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::tempest_prop::{
+        use crate::propamms::tempest_prop::{
             TEMPEST_OPEN_TAKER_ACCESS_EVENT, TEMPEST_PAUSED_EVENT, TEMPEST_SWAPPED_EVENT,
             TEMPEST_UNPAUSED_EVENT, TEMPEST_UPGRADED_EVENT,
         };
@@ -3635,7 +3635,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::kipseli_prop::{
+        use crate::propamms::kipseli_prop::{
             KIPSELI_BAD_PENALTY_SET_EVENT, KIPSELI_CURVE_SET_EVENT,
             KIPSELI_QUOTE_WRAPPER_SWAP_EVENT,
         };
@@ -3702,7 +3702,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::goliath_prop::GOLIATH_SWAPPED_EVENT;
+        use crate::propamms::goliath_prop::GOLIATH_SWAPPED_EVENT;
 
         let topic0 = topics.first()?;
         if *topic0 != GOLIATH_SWAPPED_EVENT || topics.len() < 4 {
@@ -3740,7 +3740,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::fermi_prop::{
+        use crate::propamms::fermi_prop::{
             FERMI_PAIR_ACTIVE_SET_EVENT, FERMI_PAIR_UNREGISTERED_EVENT, FERMI_SWAPPED_EVENT,
         };
 
@@ -3818,7 +3818,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        if *topics.first()? != crate::amms::fermi_prop::ERC20_TRANSFER_EVENT {
+        if *topics.first()? != crate::propamms::fermi_prop::ERC20_TRANSFER_EVENT {
             return None;
         }
         if topics.len() < 3 {
@@ -4018,7 +4018,7 @@ impl StateSpace {
         log_address: Address,
         topics: &[FixedBytes<32>],
     ) -> Option<Vec<Address>> {
-        use crate::amms::binaryfi_prop::{
+        use crate::propamms::binaryfi_prop::{
             BINARYFI_FEE_ACCOUNT_EVENT, BINARYFI_FEE_EVENT, BINARYFI_SWAP_EVENT,
             BINARYFI_UPDATE_EVENT,
         };
@@ -5077,7 +5077,7 @@ mod tests {
 
     #[test]
     fn elfomo_trade_event_routes_from_router_to_pool() {
-        use crate::amms::elfomo_prop::{
+        use crate::propamms::elfomo_prop::{
             ElfomoFiPropPool, ELFOMO_ROUTER_ADDRESS, ELFOMO_TRADE_EVENT, ELFOMO_UPDATE_EVENT,
             ELFOMO_USDT0_ADDRESS, ELFOMO_XETH_ADDRESS,
         };
@@ -5212,7 +5212,7 @@ mod tests {
 
     #[test]
     fn binaryfi_fee_event_routes_to_all_pools_of_engine() {
-        use crate::amms::binaryfi_prop::{
+        use crate::propamms::binaryfi_prop::{
             BinaryFiPropPool, BINARYFI_FEE_EVENT, BINARYFI_UPDATE_EVENT,
         };
 
@@ -5264,7 +5264,7 @@ mod tests {
 
     #[test]
     fn binaryfi_swap_routes_to_instances_touching_shared_asset() {
-        use crate::amms::binaryfi_prop::{BinaryFiPropPool, BINARYFI_SWAP_EVENT};
+        use crate::propamms::binaryfi_prop::{BinaryFiPropPool, BINARYFI_SWAP_EVENT};
         use crate::core::Token;
 
         let pool_addr = address!("1111111111111111111111111111111111111111");
@@ -5479,7 +5479,7 @@ mod tests {
 
     #[test]
     fn caliber_updates_route_apply_in_tx_order_and_skip_unknown() {
-        use crate::amms::caliber_prop::{CaliberBatchUpdate, CaliberPropPool};
+        use crate::propamms::caliber_prop::{CaliberBatchUpdate, CaliberPropPool};
         use crate::core::Token;
 
         let contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
@@ -5554,7 +5554,7 @@ mod tests {
         // 推到 B 之后。水位语义应允许该漏更新补账（块号 < last_synced 但
         // (block, tx_index) 新于最近一次已应用报价更新），同时旧事件不回卷、
         // 重复事件幂等跳过。
-        use crate::amms::caliber_prop::{CaliberBatchUpdate, CaliberPropPool, CaliberSwapEvent};
+        use crate::propamms::caliber_prop::{CaliberBatchUpdate, CaliberPropPool, CaliberSwapEvent};
         use crate::core::Token;
 
         let contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
@@ -5647,7 +5647,7 @@ mod tests {
 
     #[test]
     fn caliber_swaps_route_apply_in_tx_order_and_skip_unknown() {
-        use crate::amms::caliber_prop::{CaliberPropPool, CaliberSwapEvent};
+        use crate::propamms::caliber_prop::{CaliberPropPool, CaliberSwapEvent};
         use crate::core::Token;
 
         let contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
@@ -5864,8 +5864,8 @@ macro_rules! sync {
 #[cfg(test)]
 mod stelaxis_event_routing_tests {
     use super::*;
-    use crate::amms::amm::AMM;
-    use crate::amms::stelaxis_prop::{
+    use crate::dispatch::amm::AMM;
+    use crate::propamms::stelaxis_prop::{
         StelaxisPropPool, STELAXIS_PAUSED_EVENT, STELAXIS_SWAPPED_EVENT, STELAXIS_UNPAUSED_EVENT,
         STELAXIS_VENUE_ADDRESS,
     };
@@ -5982,7 +5982,7 @@ mod stelaxis_event_routing_tests {
 #[cfg(test)]
 mod bopamm_event_routing_tests {
     use super::*;
-    use crate::amms::bopamm_prop::{
+    use crate::propamms::bopamm_prop::{
         BopAmmBook, BopAmmLevel, BopAmmMaker, BopAmmPropPool, BOPAMM_MAKER_FILL_EVENT,
         BOPAMM_PAUSED_EVENT, BOPAMM_UNPAUSED_EVENT, BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS,
     };
@@ -6127,8 +6127,8 @@ mod bopamm_event_routing_tests {
 #[cfg(test)]
 mod taurusfi_event_routing_tests {
     use super::*;
-    use crate::amms::amm::AMM;
-    use crate::amms::taurusfi_prop::{
+    use crate::dispatch::amm::AMM;
+    use crate::propamms::taurusfi_prop::{
         TaurusFiPropPool, TAURUSFI_SWAPPED_EVENT, TAURUSFI_TRANSFER_EVENT, TAURUSFI_VAULT_ADDRESS,
         TAURUSFI_VENUE_ADDRESS,
     };

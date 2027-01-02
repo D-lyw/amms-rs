@@ -561,7 +561,7 @@ async fn test_sync_active_weth_usdc_pool() -> Result<()> {
 
 use alloy::rpc::types::Filter;
 use amms::amms::ekubo::EkuboFactory;
-use amms::amms::factory::AutomatedMarketMakerFactory;
+use amms::dispatch::factory::AutomatedMarketMakerFactory;
 
 /// 通过 PoolInitialized 事件发现主网上所有的 Ekubo V2 池子
 #[tokio::test]
@@ -620,7 +620,7 @@ async fn test_discover_pools_via_factory() -> Result<()> {
 
                     for log in logs {
                         if let Ok(amm) = factory.create_pool(log) {
-                            if let amms::amms::amm::AMM::EkuboPool(pool) = amm {
+                            if let amms::dispatch::amm::AMM::EkuboPool(pool) = amm {
                                 // 尝试初始化检查流动性
                                 // 注意：我们只对有潜力的池子做 RPC 请求，避免请求过多
 

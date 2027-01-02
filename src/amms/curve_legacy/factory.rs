@@ -8,9 +8,9 @@ use super::types::{
     CurveLegacyPool, CurveLegacyPoolType,
 };
 use crate::core::amm::AutomatedMarketMaker;
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use crate::core::error::AMMError;
-use crate::amms::factory::{AutomatedMarketMakerFactory, DiscoverySync};
+use crate::dispatch::factory::{AutomatedMarketMakerFactory, DiscoverySync};
 use alloy::{
     eips::BlockId,
     network::Network,

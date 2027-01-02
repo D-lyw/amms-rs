@@ -14,7 +14,7 @@ use crate::core::{
     error::AMMError,
     float::q64_to_float,
 };
-use crate::amms::amm::AMM;
+use crate::dispatch::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,
