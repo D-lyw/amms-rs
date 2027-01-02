@@ -401,7 +401,7 @@ CurveSet]`，StateSpace 的 query chunk address 同时包含 `quote_wrapper`、
      `last_synced_block` 最旧优先入队 `Resync`，然后
      `drain_maintenance_coverage_batch` 调 `variant.sync_all_pools(...)`。Kipseli 在
      `Variant::KipseliPropPool` 的 `sync_all_pools` 分支已接到
-     `kipseli_prop::batch::init_batch`（在 `src/amms/factory.rs`）。
+     `kipseli_prop::batch::init_batch`（在 `src/dispatch/factory.rs`）。
    - 该 `init_batch` 在 canonical block 重读：engine tier 四个数组、adjuster
      `slippageCurve/caps/tokenTargetBalance/badPenaltyIn1M/CURVE_RESOLUTION/
      minSlippageInBps`、两个 ERC20 decimals、vault 两个 `balanceOf`，以及 PUR 的

@@ -269,7 +269,7 @@ IVault.isVaultPaused()
 扩展批量初始化辅助合约：
 
 - `contracts/src/Balancer/GetBalancerV3PoolDataBatchRequest.sol`
-- 生成的 `src/amms/abi/GetBalancerV3PoolDataBatchRequest.json`（由 `build.rs` / `forge build` 生成）
+- 生成的 `src/core/abi/GetBalancerV3PoolDataBatchRequest.json`（由 `build.rs` / `forge build` 生成）
 - `src/amms/balancer_v3/factory.rs` 中 `PoolData` 的 Rust ABI 镜像
 
 在 Solidity `PoolData` 末尾增加 `bool isPoolPaused`（放末尾可减少对已有字段顺序的扰动），并通过 `VaultExplorer.isPoolPaused(pool)` 或 `getPoolConfig(pool).isPoolPaused` 获取。
@@ -383,7 +383,7 @@ start_balancer_v3_pause_sync_task(...)
 - `contracts/src/Balancer/GetBalancerV3PoolDataBatchRequest.sol`
   - 批量返回 `isPoolPaused`；
   - 查询失败按 paused 处理。
-- `src/amms/abi/GetBalancerV3PoolDataBatchRequest.json`
+- `src/core/abi/GetBalancerV3PoolDataBatchRequest.json`
   - 由 `build.rs` 自动重新生成，不要手工改 ABI/bytecode。
 - `src/state_space/mod.rs`
   - `VaultPausedStateChanged` 全局 fan-out 处理；

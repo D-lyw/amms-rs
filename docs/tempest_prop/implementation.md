@@ -6,7 +6,7 @@
 ## 1. 模块边界
 
 ```
-src/amms/tempest_prop/
+src/propamms/tempest_prop/
   mod.rs      TempestPropPool / AutomatedMarketMaker / quote 与 simulate
   types.rs    常量、Sol ABI、lane/band 解码、虚拟地址
   batch.rs    init_batch / init 链上读取
@@ -16,9 +16,9 @@ src/amms/tempest_prop/
 
 接入点：
 
-- `src/amms/amm.rs`：`AMM::TempestPropPool`
-- `src/amms/mod.rs`：`pub mod tempest_prop`
-- `src/amms/factory.rs`：`Variant::TempestPropPool` init_batch / sync_all
+- `src/dispatch/amm.rs`：`AMM::TempestPropPool`
+- `src/propamms/mod.rs`：`pub mod tempest_prop`
+- `src/dispatch/factory.rs`：`Variant::TempestPropPool` init_batch / sync_all
 - `src/state_space/filters/value.rs`
 - `src/state_space/mod.rs`：查询地址、resolver、`processed_head` 绑定
 - `src/state_space/titan_consumer.rs`：`pool_requires_titan_stream`、

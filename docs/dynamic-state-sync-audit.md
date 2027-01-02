@@ -29,7 +29,7 @@
 
 ### 1.1 框架级基础定义
 
-`SyncAction` 的语义定义见 [src/amms/amm.rs](../src/amms/amm.rs)：
+`SyncAction` 的语义定义见 [src/core/amm.rs](../src/core/amm.rs)：
 
 - `None`: 事件应用后无需额外动作。
 - `AsyncUpdate`: 事件应用后需要异步补拉链上状态。
@@ -467,8 +467,8 @@ Pendle 看起来事件字段很多，但仍不能因此误判为纯事件协议�
 
 ### 7.1 框架层
 
-- `SyncAction` 定义: `src/amms/amm.rs`
-- `AutomatedMarketMaker::update()` 默认 no-op: `src/amms/amm.rs`
+- `SyncAction` 定义: `src/core/amm.rs`
+- `AutomatedMarketMaker::update()` 默认 no-op: `src/core/amm.rs`
 - 后台同步任务集合: `src/state_space/sync_services.rs`
 
 ### 7.2 第一类协议

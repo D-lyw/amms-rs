@@ -1,6 +1,6 @@
 # bopAMM (BopAmm) PropAMM 协议机制（Ethereum 主网）
 
-> 2026-12-26 协议机制与主网实测稿（实现已落地 `src/amms/bopamm_prop/`）。对象：Ethereum Mainnet，chainId 1。
+> 2026-12-26 协议机制与主网实测稿（实现已落地 `src/propamms/bopamm_prop/`）。对象：Ethereum Mainnet，chainId 1。
 > 依据：前期 bopAMM 调研/实现级规范（用户提供，2026-12-24 版）、
 > Sourcify verified source、`eth_call(stateOverride)`、Titan v2
 > `titan_getPammVenues`、`debug_traceCall(callTracer)` 与链上随机对拍。
@@ -745,6 +745,6 @@ message StateSnapshot {
   quote/多 maker 随机对拍。
 - 第 3 步：接 `MakerFill` / `Paused` / `Unpaused` 事件与 `processed_head`
   freshness gate；用 anvil fork 做同块扣减与事件回放。
-- 第 4 步：2026-12-26 已完成 `src/amms/bopamm_prop/` 的 types/math/pool/
+- 第 4 步：2026-12-26 已完成 `src/propamms/bopamm_prop/` 的 types/math/pool/
   titan/batch/factory 与 21 个 BopAmm 定向单测；后续扩展仍须按
   implementation.md §9 的验收清单补测试。

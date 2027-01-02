@@ -6,7 +6,7 @@
 ## 1. 模块边界
 
 ```text
-src/amms/goliath_prop/
+src/propamms/goliath_prop/
   mod.rs       GoliathPropPool / AutomatedMarketMaker / quote + simulate
   types.rs     地址常量、ABI、slot0 编解码、价格护栏/库存 cap 配置、虚拟地址
   ledger.rs    vault 库存的 checkpoint + redo 账本（事件与快照 rebase 合并）
@@ -17,9 +17,9 @@ src/amms/goliath_prop/
 
 接入点（与 Stelaxis 等 propAMM 相同）：
 
-- `src/amms/mod.rs`：`pub mod goliath_prop`
-- `src/amms/amm.rs`：`AMM::GoliathPropPool`
-- `src/amms/factory.rs`：`Variant::GoliathPropPool` 的 `init_batch` / `sync_all_pools`
+- `src/propamms/mod.rs`：`pub mod goliath_prop`
+- `src/dispatch/amm.rs`：`AMM::GoliathPropPool`
+- `src/dispatch/factory.rs`：`Variant::GoliathPropPool` 的 `init_batch` / `sync_all_pools`
 - `src/state_space/filters/value.rs`：value filter 的 poolType
 - `src/state_space/mod.rs`：query address、`Swapped` 事件 resolver
 - `src/state_space/titan_consumer.rs`：Titan v2 venue 分流 / `apply_titan_snapshot`

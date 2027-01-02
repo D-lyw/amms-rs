@@ -42,8 +42,8 @@ Swap 数学委托给旧内核，避免复制 V3 的 tick 遍历、swap math 和�
 | [state_space/maintenance.rs](../../state_space/maintenance.rs) | `DriftProbeKind::MetadexSlipstreamV3` 探针 |
 | [contracts/src/MetadexSlipstreamV3/GetMetadexSlipstreamV3PoolDataBatchRequest.sol](../../../contracts/src/MetadexSlipstreamV3/GetMetadexSlipstreamV3PoolDataBatchRequest.sol) | static/slot0/hook 配置批量读取 |
 | [contracts/src/MetadexSlipstreamV3/GetMetadexSlipstreamV3PoolTickDataBatchRequest.sol](../../../contracts/src/MetadexSlipstreamV3/GetMetadexSlipstreamV3PoolTickDataBatchRequest.sol) | 新 Tick.Info 中取 liquidityGross/liquidityNet/initialized |
-| [src/amms/abi/GetMetadexSlipstreamV3PoolDataBatchRequest.json](../abi/GetMetadexSlipstreamV3PoolDataBatchRequest.json) | 批量数据 ABI |
-| [src/amms/abi/GetMetadexSlipstreamV3PoolTickDataBatchRequest.json](../abi/GetMetadexSlipstreamV3PoolTickDataBatchRequest.json) | tick data ABI |
+| [src/core/abi/GetMetadexSlipstreamV3PoolDataBatchRequest.json](../../core/abi/GetMetadexSlipstreamV3PoolDataBatchRequest.json) | 批量数据 ABI |
+| [src/core/abi/GetMetadexSlipstreamV3PoolTickDataBatchRequest.json](../../core/abi/GetMetadexSlipstreamV3PoolTickDataBatchRequest.json) | tick data ABI |
 
 主要入口：
 

@@ -41,7 +41,7 @@ const PROBE_MAX_PAIRS: usize = 6;
 const PACE_MS: u64 = 60;
 
 // ============================================================================
-// 逐槽参考读取（槽位布局与 src/amms/caliber_prop/mod.rs 完全一致）
+// 逐槽参考读取（槽位布局与 src/propamms/caliber_prop/mod.rs 完全一致）
 // ============================================================================
 
 fn pair_slot(pair_id: B256, index: u64) -> B256 {

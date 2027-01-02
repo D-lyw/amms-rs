@@ -1,6 +1,6 @@
 //! BinaryFi propAMM 单元测试（报价公式 / L2 calldata 解析 / 三层同步）。
 //!
-//! 由 `src/amms/binaryfi_prop/mod.rs` 的 `#[cfg(test)] mod tests` 迁移而来，
+//! 由 `src/propamms/binaryfi_prop/mod.rs` 的 `#[cfg(test)] mod tests` 迁移而来，
 //! 通过 `tests/binaryfi_prop.rs` 入口编译运行。
 
 use alloy::hex;

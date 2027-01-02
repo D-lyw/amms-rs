@@ -2,9 +2,9 @@
 
 > 协议机制、当前多 maker lane 的位级布局与 quote 数学见
 > [`protocol.md`](protocol.md)；证据/对拍见 [`internal.md`](internal.md)。
-> **状态（2026-12-26）：已实现。** 代码在 `src/amms/bopamm_prop/`；
+> **状态（2026-12-26）：已实现。** 代码在 `src/propamms/bopamm_prop/`；
 > `AMMS_CODEGEN=0 cargo test --lib bopamm` 21 passed；`cargo check --lib` 通过。
-> 本文按「可以直接照着写 `src/amms/bopamm_prop/`」的粒度编写；
+> 本文按「可以直接照着写 `src/propamms/bopamm_prop/`」的粒度编写；
 > 与前期单 maker 文档冲突处，一律以 protocol.md 的 2026-12-26
 > 主网实测为准（多 maker、per-maker storage FIFO、k-way merge）。
 >
@@ -18,7 +18,7 @@
 ## 1. 模块边界
 
 ```text
-src/amms/bopamm_prop/
+src/propamms/bopamm_prop/
   mod.rs       BopAmmPropPool / AutomatedMarketMaker / simulate_swap(+mut)
   types.rs     地址常量、ABI、laneBase、header/lane 解码、虚拟地址、
                event topic；BopAmmMakerBook/Level/Book 结构
@@ -31,9 +31,9 @@ src/amms/bopamm_prop/
 
 接入点（与 Kipseli/Goliath/Jolt 的 propAMM 一致）：
 
-- `src/amms/mod.rs`：`pub mod bopamm_prop`
-- `src/amms/amm.rs`：`AMM::BopAmmPropPool`
-- `src/amms/factory.rs`：`Variant::BopAmmPropPool` 的 `init_batch` / `sync_all_pools`
+- `src/propamms/mod.rs`：`pub mod bopamm_prop`
+- `src/dispatch/amm.rs`：`AMM::BopAmmPropPool`
+- `src/dispatch/factory.rs`：`Variant::BopAmmPropPool` 的 `init_batch` / `sync_all_pools`
 - `src/state_space/filters/value.rs`：value filter 的 `BopAmmPropPool`
 - `src/state_space/mod.rs`：`build_query_chunks` 加 BopAmm 地址、
   `resolve_bopamm_targets`（maker/pause 事件 fan-out）、

@@ -2,7 +2,7 @@
 
 > 复现场景：XLayer 196，`update_seq=6338`，block 71297916，`ms_multi_hop=175`（典型 18~130）。
 > 嫌疑池：UniswapV4 `0xbd985f978a1c9dcc8322ce37df82fd625646c4a1`（USDG/USDT0，`fee=9`，`tick_spacing=1`）。
-> 观测代码：`src/amms/sim_stats.rs` + `tests/sim_stats_walk.rs`。
+> 观测代码：`src/core/sim_stats.rs` + `tests/sim_stats_walk.rs`。
 
 ## 1. 观测设施
 
@@ -17,9 +17,9 @@
 - `take_snapshot()` 会清空聚合表 → 天然按批切分。
 
 ```rust
-amms::amms::sim_stats::set_enabled(true);
+amms::core::sim_stats::set_enabled(true);
 // ... 跑一批检测 ...
-tracing::info!(top = %amms::amms::sim_stats::summary_top(5), "模拟热点");
+tracing::info!(top = %amms::core::sim_stats::summary_top(5), "模拟热点");
 ```
 
 ## 2. 事故形状被逐位复现

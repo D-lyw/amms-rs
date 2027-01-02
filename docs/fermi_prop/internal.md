@@ -597,7 +597,7 @@ titan_stream.rs（M1，已有）                     amms/fermi_prop/titan.rs（
 
 #### 6.4.3 模块设计
 
-**A. `src/amms/fermi_prop/titan.rs`（新增，Fermi 快照应用器）**
+**A. `src/propamms/fermi_prop/titan.rs`（新增，Fermi 快照应用器）**
 
 ```rust
 /// 单个快照对 Fermi 部署的应用结果
@@ -889,7 +889,7 @@ engine 每 pair 存储"最后成交"记录（存储槽 7 的嵌套 mapping）：
 ```
 src/state_space/titan_stream.rs    # M1:Titan 流基础设施(overrides + price-levels + RPC/WS + slot 守卫)
 src/state_space/titan_consumer.rs  # M4:流消费者(state 应用 + hooks 通知 + 链上校准)
-src/amms/fermi_prop/
+src/propamms/fermi_prop/
 ├── mod.rs                         # M2/M3:FermiPropPool + AMM trait + quote 复刻 + apply_titan_lane
 ├── titan.rs                       # M4:快照应用器(venue 过滤 + 槽位查找 + lane 应用)
 ├── types.rs                       # ABI、lane/pair params 结构、槽位公式
@@ -900,7 +900,7 @@ docs/fermi_prop/internal.md        # 本文档
 ## 9. 里程碑与开发节奏
 
 - **M1 基础设施** ✅：`state_space::titan_stream`（WS 订阅 + RPC 快照回退 + slot 单调守卫 + 重连）+ 解析器 + 4 个单测（真实 payload fixture）。2026-08-23 完成。
-- **M2 状态模型** ✅：`src/amms/fermi_prop/`（mod.rs/types.rs/factory.rs），`FermiPropPool` per-pair 结构 + 链上 init（getPairs/getPairParams/isActive/registry getState/ERC20 balanceOf）+ pair 事件同步（PairActiveSet/Swapped/Transfer）+ AMM trait 全套 + 注册到 AMM enum/Factory/state_space filters + 10 个单测。2026-08-23 完成。
+- **M2 状态模型** ✅：`src/propamms/fermi_prop/`（mod.rs/types.rs/factory.rs），`FermiPropPool` per-pair 结构 + 链上 init（getPairs/getPairParams/isActive/registry getState/ERC20 balanceOf）+ pair 事件同步（PairActiveSet/Swapped/Transfer）+ AMM trait 全套 + 注册到 AMM enum/Factory/state_space filters + 10 个单测。2026-08-23 完成。
 - **M3 报价模拟** ✅：engine_quote 曲线精确复刻（trace 级逆向）+ anvil eth_call 对拍测试（正向/反向/边界全覆盖）。2026-08-23 完成。
 - **M3.1 lane 映射** ✅：registry lane→槽位映射破解（`keccak256(abi.encode(engine, laneIndex))`），
   8/8 pair 双数据源验证 + 存储槽直读上线（init 首选，getState 兜底）。2026-08-24 完成。
@@ -995,7 +995,7 @@ docs/fermi_prop/internal.md        # 本文档
 ## 9.6 M4.6 关键实证（2026-08-25，失衡度/delta2 三项根因修复，生产对拍 + anvil trace）
 
 4-pair 1800 块漂移对拍暴露 WBTC/cbBTC 系与 WETH 系差异，三项根因修复后本地 quote 与
-链上逐位一致（代码在 `src/amms/fermi_prop/mod.rs`）：
+链上逐位一致（代码在 `src/propamms/fermi_prop/mod.rs`）：
 
 1. **imbalance_m 基准**：`M = (L2 - S*b/1e4) * 1e18 / S`（SDIV 截断向零）。WETH 系
    b=5000 时 `S*b/1e4 ≡ S/2`，旧公式（S/2）对 WETH 巧合成立；WBTC/cbBTC 系 b=3333

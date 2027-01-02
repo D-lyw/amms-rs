@@ -189,7 +189,7 @@
 
 ### 5.1 `init_batch` 克隆逻辑错误
 
-位置：`src/amms/fermi_prop/factory.rs` 的 `init_batch`。
+位置：`src/propamms/fermi_prop/factory.rs` 的 `init_batch`。
 
 现状按部署分组后只对 `seed` 调一次 `init`，随后克隆给其他 pair。但克隆循环没有使用 `_other`，只把 token 重置成 seed token；导致：
 
@@ -207,7 +207,7 @@
 
 ### 5.2 参数夹具与链上不一致
 
-位置：`src/amms/fermi_prop/mod.rs` 测试夹具约第 983 行。
+位置：`src/propamms/fermi_prop/mod.rs` 测试夹具约第 983 行。
 
 当前夹具写死 `pair_params.a = 5e17`，但链上旧 engine 的 `getPairParams(WETH, USDC)` 实际为 `2e17`，`docs/fermi_prop/internal.md` 的 M4.6 也记录为 `2e17`；`types.rs` 注释仍写 `5e17`。这导致当前 `cargo test --lib fermi_prop::` 出现 4 个失败：
 

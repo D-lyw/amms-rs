@@ -6,7 +6,7 @@
 ## 1. 模块边界
 
 ```text
-src/amms/kipseli_prop/
+src/propamms/kipseli_prop/
   mod.rs      KipseliPropPool / AutomatedMarketMaker / 本地报价与 simulate
   types.rs    常量、ABI、PUR lane 解码、tier 配置、虚拟地址
   batch.rs    init_batch / 链上初始化（价格 lane + token + adjuster 参数）
@@ -16,9 +16,9 @@ src/amms/kipseli_prop/
 
 接入点（与 Tempest/Stelaxis 相同）：
 
-- `src/amms/amm.rs`：`AMM::KipseliPropPool`
-- `src/amms/mod.rs`：`pub mod kipseli_prop`
-- `src/amms/factory.rs`：`Variant::KipseliPropPool` 的 init_batch / sync_all
+- `src/dispatch/amm.rs`：`AMM::KipseliPropPool`
+- `src/propamms/mod.rs`：`pub mod kipseli_prop`
+- `src/dispatch/factory.rs`：`Variant::KipseliPropPool` 的 init_batch / sync_all
 - `src/state_space/filters/value.rs`
 - `src/state_space/mod.rs`：query addresses、事件 resolver、processed_head 绑定
 - `src/state_space/titan_consumer.rs`：`pool_requires_titan_stream`、地址收集、

@@ -3,14 +3,14 @@
 > 状态：**已实现（2026-12-28）**；`AMMS_CODEGEN=0 cargo test --lib taurusfi` 20 passed。  
 > 协议机制见 [`protocol.md`](protocol.md)，证据见 [`internal.md`](internal.md)。
 > **v3/v4 已最终取代本文前部的 `mode4` / 20-bit `lo` / 旧 capacity / 权重方向待定等历史写法；冲突处以 protocol §10/§11 为准。**
-> 源码：`src/amms/taurusfi_prop/{types,mod,titan,batch,factory}.rs`。
+> 源码：`src/propamms/taurusfi_prop/{types,mod,titan,batch,factory}.rs`。
 
 ---
 
 ## 1. 文件布局（照 `stelaxis_prop`）
 
 ```
-src/amms/taurusfi_prop/
+src/propamms/taurusfi_prop/
   mod.rs       TaurusFiPropPool 状态；freshness gate；exact-in 五档数学；
                AutomatedMarketMaker 实现
   types.rs     地址常量 / ABI / lane slot / word decode+encode / virtual_address
@@ -21,9 +21,9 @@ src/amms/taurusfi_prop/
 
 接线点（与 Stelaxis / bopamm 相同）：
 
-- `src/amms/amm.rs`：`AMM::TaurusFiPropPool`
-- `src/amms/mod.rs`：`pub mod taurusfi_prop;`
-- `src/amms/factory.rs`：`Variant`、`init_batch` / `sync_all_pools`、`factory!`
+- `src/dispatch/amm.rs`：`AMM::TaurusFiPropPool`
+- `src/propamms/mod.rs`：`pub mod taurusfi_prop;`
+- `src/dispatch/factory.rs`：`Variant`、`init_batch` / `sync_all_pools`、`factory!`
 - `src/state_space/mod.rs`：`build_query_chunks`（query address = venue,
   token 地址 = token0/token1，用于 Swapped）、`insert_amm` 绑定
   `processed_head`、`resolve_taurusfi_targets`（venue→虚拟子池 fan-out）

@@ -4,7 +4,13 @@
 
 ## 1. 架构概览
 
-在 `crates/amms/src/amms/` 目录下，每个协议通常作为一个独立的模块存在（例如 `uniswap_v3/`, `curve_ng/`）。
+在 `src/` 下按协议类型分目录：
+- `src/amms/`：传统 AMM 池子模块（例如 `uniswap_v3/`, `curve_ng/`）；
+- `src/propamms/`：PropAMM 模块（例如 `caliber_prop/`, `elfomo_prop/`）；
+- `src/core/`：共享基座（`AutomatedMarketMaker` trait、`Token`、`AMMError`、storage 批读等）；
+- `src/dispatch/`：`AMM`/`Variant` 枚举与 `amm!` 宏、Factory trait 与注册列表。
+
+每个协议作为一个独立模块存在。
 
 集成新协议的核心工作包括：
 1.  **数据建模**：定义 Pool 的 Rust 结构体，映射链上存储状态。
@@ -16,12 +22,12 @@
 ## 2. 集成步骤 (Step-by-Step)
 
 ### Step 1: 创建模块结构
-在 `crates/amms/src/amms/` 下创建新目录（如 `my_new_amm/`），并包含以下文件：
+在 `src/amms/`（或 `src/propamms/`）下创建新目录（如 `my_new_amm/`），并包含以下文件：
 *   `mod.rs`: 核心 Pool 定义和 Trait 实现。
 *   `factory.rs`: 负责 Pool 的发现和批量初始化。
 *   `abi/`: (可选) 存放相关的 Solidity 接口或 JSON ABI。
 
-**Action**: 在 `crates/amms/src/amms/mod.rs` 中声明新模块：
+**Action**: 在对应目录的 `mod.rs`（`src/amms/mod.rs` 或 `src/propamms/mod.rs`）中声明新模块：
 ```rust
 pub mod my_new_amm;
 ```
@@ -89,7 +95,7 @@ pub struct MyNewAmmPool {
 **功能区分**:
 1.  **`init_batch`**: 用于**全量初始化**。它需要获取池子的所有数据，包括**静态数据**（如 `token0`, `fee`）和**动态数据**（如 `reserves`, `liquidity`）。
     *   **RPC Warning**: 批量调用 RPC 时，数据量较大，**必须分批处理**（Chunking），以免超过 RPC 节点的限制（如 Gas Limit 或 Request Size）。
-    *   **Best Practice**: 如果单个池子数据需要多次 RPC 调用才能获取完整，建议编写**批量查询合约**来优化（参考 `crates/amms/contracts` 目录下的合约）。
+    *   **Best Practice**: 如果单个池子数据需要多次 RPC 调用才能获取完整，建议编写**批量查询合约**来优化（参考 `contracts/` 目录下的合约）。
 2.  **`sync_all_pools`**: 用于**快速重同步**。它只获取**动态数据**，用于在重启或重组后快速刷新状态。
 
 **Checklist**:
@@ -99,7 +105,7 @@ pub struct MyNewAmmPool {
 - [ ] **[Critical]** 在 `init_batch` 中，填充完 Pool 数据后，显式调用 `pool.update_spot_prices()`。
 
 ### Step 6: 注册到系统
-修改 `crates/amms/src/amms/amm.rs`。
+修改 `src/dispatch/amm.rs`（`AutomatedMarketMaker` trait 本身在 `src/core/amm.rs`）。
 
 1.  引入新模块的 Pool 结构体。
 2.  在 `amm!` 宏的末尾添加你的 Pool 类型：
@@ -130,7 +136,7 @@ amm!(
 - [ ] **Factory 实现**:
     - [ ] `init_batch` 实现了全量数据获取，并正确**分批 (Chunking)** 避免 RPC 限制。
     - [ ] `sync_all_pools` 实现了轻量级动态数据更新。
-    - [ ] 若需优化多重 RPC 调用，已实现并使用了自定义 Batch 合约（参考 `crates/amms/contracts`）。
+    - [ ] 若需优化多重 RPC 调用，已实现并使用了自定义 Batch 合约（参考 `contracts/`）。
 
 ### 集成与注册
 - [ ] `mod.rs` 已公开模块。
@@ -143,7 +149,7 @@ amm!(
 ## 4. 常见问题 (FAQ)
 
 **Q: 为什么需要自定义 Batch 合约?**
-A: 某些 AMM (如 Curve NG) 的数据分散在多个合约方法中。如果在客户端通过多次 `eth_call` 获取，速度慢且容易触发 Rate Limit。编写一个 Solidity 合约将这些调用打包成一次 `staticcall` 能极大提升初始化速度。请参考 `crates/amms/contracts` 目录。
+A: 某些 AMM (如 Curve NG) 的数据分散在多个合约方法中。如果在客户端通过多次 `eth_call` 获取，速度慢且容易触发 Rate Limit。编写一个 Solidity 合约将这些调用打包成一次 `staticcall` 能极大提升初始化速度。请参考 `contracts/` 目录。
 
 **Q: simulate_swap 和 calculate_price 有什么区别?**
 A: `simulate_swap` 考虑了具体的输入金额和滑点，通常用于执行阶段的预估。`calculate_price` 计算的是无穷小额交换的边际价格（即 Spot Price），用于路径发现算法。

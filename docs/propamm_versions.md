@@ -76,7 +76,7 @@
   `getPool/getLiquidity/getParams` 来自 PricingEngine；`0x794dfa50` 返回的
   `0x335b5ed40240e407fb610e63df899d26eede7f7b` 尚未解释（code size 相同于
   PricingEngine，但 `getPool` revert）。只检查 proxy hash 不足以发现升级。
-- bopAMM 是 2026-12-26 补齐并已实现（`src/amms/bopamm_prop/`）：BopAmm Sourcify exact_match (matchId 51111361, solc 0.8.24 viaIR cancun)；Pricing/Router 未 verified。旧一代地址 `0xB09AaA…Dd76`/`0xB099…D03C` 不要用（codehash 不同）。当前 WETH lane 是多 maker（numSlots 4/5），不是前期文档的单 maker numSlots=2；详见 `bopamm_prop/protocol.md`。
+- bopAMM 是 2026-12-26 补齐并已实现（`src/propamms/bopamm_prop/`）：BopAmm Sourcify exact_match (matchId 51111361, solc 0.8.24 viaIR cancun)；Pricing/Router 未 verified。旧一代地址 `0xB09AaA…Dd76`/`0xB099…D03C` 不要用（codehash 不同）。当前 WETH lane 是多 maker（numSlots 4/5），不是前期文档的单 maker numSlots=2；详见 `bopamm_prop/protocol.md`。
 - Kipseli 的核心逻辑合约没有 EIP-1967 implementation slot（wrapper/propAMM/
   quoteWrapper/quoteEngine/adjuster/vault 均为 direct）。共享可选 `PropAMMRouter`
   (`0x4ddf...75e1`) 是 proxy：proxy hash `0x14d841456cb8f422abd2cda024e6cc2c50e08831e4a28564966ed5fabdbc1b9c`

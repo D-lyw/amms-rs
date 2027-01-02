@@ -393,7 +393,7 @@ canonical head，XLayer flashblock 事件流领先 canonical 1-2 块 → 快照�
   旧行为）。配套：锚定后 `reserves == 0` 为"已空"（权威归零），未锚定 0
   仍为"未知"。
 
-设计细节与长期维护注意见 `src/amms/binaryfi_prop/mod.rs` 模块顶部
+设计细节与长期维护注意见 `src/propamms/binaryfi_prop/mod.rs` 模块顶部
 "reserves 快照写回：rebase-merge" 一节。
 
 ## 9. 链上实测验证数据（SELL）

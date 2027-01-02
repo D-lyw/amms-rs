@@ -9,7 +9,7 @@
 
 ## 当前状态（2026-12-28）
 
-**已实现** `src/amms/taurusfi_prop/`（`types` / `mod` / `titan` / `batch` / `factory`），
+**已实现** `src/propamms/taurusfi_prop/`（`types` / `mod` / `titan` / `batch` / `factory`），
 并接入 `AMM::TaurusFiPropPool`、`Variant`、factory、value filter、StateSpace、Titan consumer。
 `AMMS_CODEGEN=0 cargo test --lib taurusfi` → **20 passed**。
 

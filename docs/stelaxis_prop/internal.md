@@ -230,7 +230,7 @@ stateOverride:
 
 ## 7. 接入建议（和 Fermi 的对应）
 
-新增独立 `src/amms/stelaxis_prop/` 模块；一个 `StelaxisPropPool` 实例 = 一个 pair：
+新增独立 `src/propamms/stelaxis_prop/` 模块；一个 `StelaxisPropPool` 实例 = 一个 pair：
 
 ```text
 pool_index, token0, token1, decimals0
@@ -282,7 +282,7 @@ last_synced_block
 
 ## 10. 实现状态（2026-12-23）
 
-已落代码（`src/amms/stelaxis_prop/`）：
+已落代码（`src/propamms/stelaxis_prop/`）：
 
 - `types.rs`：常量/ABI、lane slot、`decode_stelaxis_lane` / `encode_stelaxis_lane`、
   virtual address；

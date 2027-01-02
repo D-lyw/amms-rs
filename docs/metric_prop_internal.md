@@ -22,7 +22,7 @@
 
 ## 0. 当前实现状态（M2）
 
-已落地（`src/amms/metric_prop/`）：
+已落地（`src/propamms/metric_prop/`）：
 
 | 能力 | 位置 | 状态 |
 |---|---|---|
@@ -513,7 +513,7 @@ stable-ladder USDC/USDG `0x070d…`（$73.7M）、USDe/USDC `0xF4E1…`（$25.0M
 ## 7. 文件结构与注册点
 
 ```
-src/amms/metric_prop/
+src/propamms/metric_prop/
   mod.rs        MetricPropPool + AutomatedMarketMaker impl
   types.rs      地址常量 / sol! ABI / slot helpers / slot0+bin+oracle 解码 + 单测
   provider.rs   MetricPriceProvider 分类 + 参数解析
@@ -531,8 +531,8 @@ examples/metric_prop_reconcile_probe.rs 链上 provider/oracle 对账探针
 ```
 
 注册点：
-- `src/amms/amm.rs`：`AMM::MetricPropPool`、`Variant::MetricPropPool`；
-- `src/amms/factory.rs`：`Factory::MetricPropFactory` + `init_batch`/`sync_all_pools`
+- `src/dispatch/amm.rs`：`AMM::MetricPropPool`、`Variant::MetricPropPool`；
+- `src/dispatch/factory.rs`：`Factory::MetricPropFactory` + `init_batch`/`sync_all_pools`
   分支（均调 `metric_prop::batch::init_batch`）；
 - `src/state_space/filters/value.rs`：pool type = 1；
 - `src/state_space/titan_consumer.rs`：`pool_requires_titan_stream` 含 Metric；
@@ -633,4 +633,4 @@ examples/metric_prop_reconcile_probe.rs 链上 provider/oracle 对账探针
   `LazerConsumer.sol`）
 - 本库：`docs/fermi_prop/internal.md`、`docs/dynamic_state_sync_principles.md`、
   `src/state_space/titan_stream.rs`、`src/state_space/titan_consumer.rs`、
-  `src/amms/evm_storage.rs`
+  `src/core/evm_storage.rs`

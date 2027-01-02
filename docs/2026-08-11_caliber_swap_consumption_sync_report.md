@@ -35,10 +35,10 @@
 
 | 位置 | 改动 |
 |---|---|
-| `src/amms/caliber_prop/mod.rs` | `CALIBER_SWAP_EVENT`、`CaliberSwapEvent`、`decode_caliber_swap_log`、`apply_chain_swap`（储备 + pos_forward/pos_reverse，方向切换归零；输入侧按 `ladder_input_for_output` 复刻受限入账，反向 pos 累计扣费后输入）；`quote_forward_pos_exact`/`quote_reverse_exact` 支持 low96/mid96 pos；`fetch_exact_snapshot` 拆 pos_reverse/pos_forward |
+| `src/propamms/caliber_prop/mod.rs` | `CALIBER_SWAP_EVENT`、`CaliberSwapEvent`、`decode_caliber_swap_log`、`apply_chain_swap`（储备 + pos_forward/pos_reverse，方向切换归零；输入侧按 `ladder_input_for_output` 复刻受限入账，反向 pos 累计扣费后输入）；`quote_forward_pos_exact`/`quote_reverse_exact` 支持 low96/mid96 pos；`fetch_exact_snapshot` 拆 pos_reverse/pos_forward |
 | `src/state_space/xlayer_flashblocks.rs` | `extract_logs_from_xlayer_flashblock` 增加 caliber swap 提取通道（`caliber_contracts` 地址预筛 + status==0x1 过滤 + dedup 占键）；流循环 `apply_caliber_swaps_for_block` |
 | `src/state_space/mod.rs` | `apply_caliber_swaps`（pairId+合约 → virtual_address 路由、tx_index 排序、幂等块号保护） |
-| `src/amms/caliber_prop/types.rs` | `pos` → `pos_reverse` + `pos_forward`（serde alias 兼容旧快照） |
+| `src/propamms/caliber_prop/types.rs` | `pos` → `pos_reverse` + `pos_forward`（serde alias 兼容旧快照） |
 
 纪律（与 2026-08-09 P0 一致）：失败/未确认交易事件一律不应用；pairId 不匹配静默跳过；
 块号落后于池子已同步块跳过（禁止回卷）；`consumed_*` 为纯模拟状态不随真实事件累加

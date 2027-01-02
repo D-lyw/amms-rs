@@ -108,7 +108,7 @@ block 26712244: vault cbBTC balance = 183,822,695
 
 ### 4.1 Kipseli 模块只注册了 wrapper 的 `Swapped`
 
-`src/amms/kipseli_prop/mod.rs:623-629`：
+`src/propamms/kipseli_prop/mod.rs:623-629`：
 
 ```rust
 fn sync_events(&self) -> Vec<B256> {
@@ -120,7 +120,7 @@ fn sync_events(&self) -> Vec<B256> {
 }
 ```
 
-`src/amms/kipseli_prop/mod.rs:631-642`：
+`src/propamms/kipseli_prop/mod.rs:631-642`：
 
 ```rust
 fn sync(&mut self, log: &Log) -> Result<SyncAction, AMMError> {
@@ -136,11 +136,11 @@ fn sync(&mut self, log: &Log) -> Result<SyncAction, AMMError> {
 
 StateSpace 的 Kipseli resolver 也只认识 wrapper 地址的 `Swapped`（`src/state_space/mod.rs:3291-3318`）。
 
-虽然 `KipseliPropPool` 已经有 `pub quote_wrapper: Address` 字段（`src/amms/kipseli_prop/mod.rs:61-62`），但该地址没有进入 Kipseli 的事件处理路径。
+虽然 `KipseliPropPool` 已经有 `pub quote_wrapper: Address` 字段（`src/propamms/kipseli_prop/mod.rs:61-62`），但该地址没有进入 Kipseli 的事件处理路径。
 
 ### 4.2 vault balance 与 `used[tokenIn]` 都会漏
 
-`apply_swapped_log`（`src/amms/kipseli_prop/mod.rs:538` 起）同时负责：
+`apply_swapped_log`（`src/propamms/kipseli_prop/mod.rs:538` 起）同时负责：
 
 - 更新 `vault_balance0/1`；
 - 按 `Swapped.amountIn` 推进同一 block 的 `used[tokenIn]`。
@@ -265,12 +265,12 @@ quote_wrapper topic: 0xa441699ef46589494a7167a03b4dc78a5adfb1dbf33323acd42fbdd30
 
 ### 10.3 关键代码路径
 
-- `src/amms/kipseli_prop/mod.rs:538`  `apply_swapped_log`
-- `src/amms/kipseli_prop/mod.rs:623`  `sync_events`
-- `src/amms/kipseli_prop/mod.rs:631`  `sync`
-- `src/amms/kipseli_prop/mod.rs:61`   `quote_wrapper` 字段
+- `src/propamms/kipseli_prop/mod.rs:538`  `apply_swapped_log`
+- `src/propamms/kipseli_prop/mod.rs:623`  `sync_events`
+- `src/propamms/kipseli_prop/mod.rs:631`  `sync`
+- `src/propamms/kipseli_prop/mod.rs:61`   `quote_wrapper` 字段
 - `src/state_space/mod.rs:3291`       `resolve_kipseli_targets`
-- `src/amms/kipseli_prop/protocol.md` §8 / §10 关于 `Swapped` 与 vault balance 的说明
+- `src/propamms/kipseli_prop/protocol.md` §8 / §10 关于 `Swapped` 与 vault balance 的说明
 
 ---
 
@@ -284,7 +284,7 @@ quote_wrapper topic: 0xa441699ef46589494a7167a03b4dc78a5adfb1dbf33323acd42fbdd30
 > 第一版曾按第一条建议用 quoteWrapper 事件同时更新 vault 余额 + used；review 后
 > 改成下面的方案，因为 Transfer 同时覆盖 swap 结算与非 swap 直接转账，更完整。
 
-- `src/amms/kipseli_prop/types.rs` 新增 `KIPSELI_ERC20_TRANSFER_EVENT`
+- `src/propamms/kipseli_prop/types.rs` 新增 `KIPSELI_ERC20_TRANSFER_EVENT`
   （topic0 `0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef`）
   和 `KIPSELI_QUOTE_WRAPPER_SWAP_EVENT`（topic0
   `0xa441699ef46589494a7167a03b4dc78a5adfb1dbf33323acd42fbdd30a27c5b0`）；

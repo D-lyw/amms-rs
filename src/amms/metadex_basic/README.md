@@ -31,7 +31,7 @@ gas 上下文时通过 `total_fee_bps` 计算，默认 `simulate_swap` 使用 `s
 | [state_space/mod.rs](../../state_space/mod.rs) | 日志 query chunks、非池事件路由 |
 | [state_space/maintenance.rs](../../state_space/maintenance.rs) | `DriftProbeKind::MetadexBasic` 探针 |
 | [contracts/src/MetadexBasic/GetMetadexBasicPoolDataBatchRequest.sol](../../../contracts/src/MetadexBasic/GetMetadexBasicPoolDataBatchRequest.sol) | 批量读取以太合约 |
-| [src/amms/abi/GetMetadexBasicPoolDataBatchRequest.json](../abi/GetMetadexBasicPoolDataBatchRequest.json) | Rust `sol!` 使用的 ABI |
+| [src/core/abi/GetMetadexBasicPoolDataBatchRequest.json](../../core/abi/GetMetadexBasicPoolDataBatchRequest.json) | Rust `sol!` 使用的 ABI |
 
 主要入口：
 

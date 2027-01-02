@@ -55,7 +55,7 @@ Jolt 在池索引里是“每交易对一个虚拟池地址”，而 `SwapStep.p
 - 与执行块高度无关：在 `snapshotBlock`（N 状态 + blockOverrides 到 N+1）与直接用 `N+1` 区块状态两种方式下，同一条路由的输出一致（例如 `[37]` 两次都是 `out=995238` vs `expected=999737`）；
 - 这两跳路由的预期 999 DAI 与实际 780 DAI 差距 22%，不是舍入 / fee 的 bps 级偏差；第一跳 Goliath USDC→WBTC 单独验证为 0 误差。
 
-## 3. 怀疑点（`src/amms/jolt_prop`，供开发者定位）
+## 3. 怀疑点（`src/propamms/jolt_prop`，供开发者定位）
 
 1. **vault balance ledger 与链上不一致**（最可能解释两跳的 22%）：
    - `JoltPropPool.balance_ledger` 只从 `JOLT_TRANSFER_EVENT` 增量维护 `current()` 的 `(bal0, bal1)`；
@@ -106,8 +106,8 @@ Jolt 在池索引里是“每交易对一个虚拟池地址”，而 `SwapStep.p
 
 ### 6.4 修复
 
-1. `src/amms/jolt_prop/math.rs`：抽出 `flavour_select` / `direction_allowed`；`f0 & 8` 时仅放行 flavour_B 方向（exact-in 与 exact-out 共用）。
-2. `src/amms/jolt_prop/titan.rs`：快照未带该 pair lane（含 registry account 缺失、asset_pairs 无此 pair、lane 解码失败、lane 时间戳过期）且块号不旧于当前 quote 时，清空 `quote_slot/quote_block` 并推进 `pair_sequence`（新增 `quotes_cleared` 计数）；`titan_consumer` 日志同步输出 jolt 计数。
+1. `src/propamms/jolt_prop/math.rs`：抽出 `flavour_select` / `direction_allowed`；`f0 & 8` 时仅放行 flavour_B 方向（exact-in 与 exact-out 共用）。
+2. `src/propamms/jolt_prop/titan.rs`：快照未带该 pair lane（含 registry account 缺失、asset_pairs 无此 pair、lane 解码失败、lane 时间戳过期）且块号不旧于当前 quote 时，清空 `quote_slot/quote_block` 并推进 `pair_sequence`（新增 `quotes_cleared` 计数）；`titan_consumer` 日志同步输出 jolt 计数。
 3. 测试：`cargo test --lib jolt_prop`（20 passed，含 `f0_bit8_gates_on_flavour_b_not_direction`、`f0_bit8_exact_out_chain_vectors` 与 4 个缺席/过期 lane 清空用例）；`cargo test --test jolt_fixed_cases`（24+24 冻结向量 + 新增 `fixed_f0_flag_gate_cases` 8 条链上 f0&8 向量全过）。
 
 ### 6.5 冻结 fixture（防止同类回归）

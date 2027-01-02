@@ -8,7 +8,7 @@
 ## 1. 模块边界
 
 ```text
-src/amms/jolt_prop/
+src/propamms/jolt_prop/
   mod.rs       JoltPropPool / AutomatedMarketMaker / quote + simulate
   types.rs     地址常量、ABI、slot0 字段解码、laneBase、虚拟地址、方向枚举
   math.rs      正/反向整数定价（U256、isqrt、ceil_sqrt；逐 opcode 保留 floor 顺序）
@@ -20,9 +20,9 @@ src/amms/jolt_prop/
 
 接入点（与 Goliath/Fermi/Stelaxis 的 propAMM 一样）：
 
-- `src/amms/mod.rs`：`pub mod jolt_prop`
-- `src/amms/amm.rs`：`AMM::JoltPropPool`
-- `src/amms/factory.rs`：`Variant::JoltPropPool` 的 `init_batch` / `sync_all_pools`
+- `src/propamms/mod.rs`：`pub mod jolt_prop`
+- `src/dispatch/amm.rs`：`AMM::JoltPropPool`
+- `src/dispatch/factory.rs`：`Variant::JoltPropPool` 的 `init_batch` / `sync_all_pools`
 - `src/state_space/filters/value.rs`：value filter 的 poolType
 - `src/state_space/mod.rs`：query address、`Swapped`/ERC20 `Transfer` resolver、
   `processed_head` 绑定

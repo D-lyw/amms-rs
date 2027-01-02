@@ -118,7 +118,7 @@ B2=5791627703、cap=8017537993 边界）。
 - **对拍结果（2026-09-11 重做，覆盖旧"打表"结论）**：anvil fork XLayer +
   `eth_call` stateOverride 全网格（`T∈{1..6,10,30,200}` × `F∈{0,60,120}` ×
   `SL∈{0,1,5,29,30}` × 9 档 vault 组合 + 真实池状态）共 **30,240 组逐位一致**；
-  其中 490 组固化为 `src/amms/elfomo_prop/fixtures/ladder_grid.json` + 单测
+  其中 490 组固化为 `src/propamms/elfomo_prop/fixtures/ladder_grid.json` + 单测
   `test_chain_ladder_grid_bit_exact`（零 RPC 回归）。真链当前 head 亦用
   "真实 `(seed, vault)` → 本地重算 == 链上 `getOrderbook`" 逐位复核通过。
 
@@ -157,7 +157,7 @@ Kyber 实现（`kyberswap-dex-lib/pkg/liquidity-source/elfomofi/`）：
 
 ## 5. 同步与模拟架构（参照 binaryfi_prop / caliber_prop）
 
-### 5.1 模块结构（`src/amms/elfomo_prop/`）
+### 5.1 模块结构（`src/propamms/elfomo_prop/`）
 
 ```
 elfomo_prop/
@@ -389,10 +389,10 @@ slot0 读取。keeper 改表由 raw-tx/快照实时同步；模型自证用**快
 
 ## 8. 模块落地状态（2026-09-01）
 
-- `src/amms/elfomo_prop/types.rs`：ABI（Router/Factory getOrderbook/vault balanceOf）+
+- `src/propamms/elfomo_prop/types.rs`：ABI（Router/Factory getOrderbook/vault balanceOf）+
   `OrderbookLevel`/`OrderbookSnapshot`（`LevelConsumed` 已于 2026-09-10 删除：
   读时重算模型下不存在本地档位消耗状态）。
-- `src/amms/elfomo_prop/mod.rs`：`ElfomoFiPropPool`（AutomatedMarketMaker impl），
+- `src/propamms/elfomo_prop/mod.rs`：`ElfomoFiPropPool`（AutomatedMarketMaker impl），
   四向 quote 纯函数（fwd/rev × exact-in/out）、`build_orderbook` 生成公式
   （种子+金库余额读时重算）、`parse_update_prices_calldata`（raw-tx 解种子）、
   `apply_price_seed`（本地直算）、L2 `fetch_orderbook_snapshot`
@@ -404,7 +404,7 @@ slot0 读取。keeper 改表由 raw-tx/快照实时同步；模型自证用**快
   （网格从本地 orderbook 动态派生）、Phase 4 flashblocks 历史回放种子直算
   （±1 wei 容忍）；长跑 `ws_live_verify`（`#[ignore]`，env 门控）验证
   raw-tx → 本地直算 → 模拟全链路。
-- `src/amms/elfomo_prop/factory.rs`：`ElfomoFiPropFactory`（多 pair 独立 pool，
+- `src/propamms/elfomo_prop/factory.rs`：`ElfomoFiPropFactory`（多 pair 独立 pool，
   参照 caliber_prop：`ElfomoPairConfig{token_x, token_y, pool_address,
   vault_address}` 部署配置传入，`new(pairs,…)`/`new_default`，`discover()` 遍历
   pairs 返回多池骨架），已注册 `AMM`/`Factory` 枚举与 `Variant::init_batch`。
@@ -440,7 +440,7 @@ slot0 读取。keeper 改表由 raw-tx/快照实时同步；模型自证用**快
   `ElfomoFiPropPool::fetch_ladder` 在 `init` 时对 `[token_x, token_y]` 调
   `getMetadata` 逐池取参；`build_orderbook_with` 是唯一的生成实现（含 vault 相关
   加宽）；`factory.with_ladder/ladders` 已删除。回归锚点：
-  `src/amms/elfomo_prop/fixtures/ladder_grid.json`（链上实测 490 组）+
+  `src/propamms/elfomo_prop/fixtures/ladder_grid.json`（链上实测 490 组）+
   单测 `test_chain_ladder_grid_bit_exact`。
 - 账本语义（已确认）：`ElfomoTrade` 事件 data 的 fromAmount/toAmount 是**实际
   成交额**，与 router `swap(int256 specifiedAmount)` 的符号无关（负值=exact-out、

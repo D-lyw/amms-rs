@@ -73,7 +73,7 @@ state = snapshot(S) + Σ_{块 > S} 事件净变化
 ```
 
 - BinaryFi：`ReservesDeltaLedger`（`7c1e9d7`）。
-- Caliber：`CaliberSwapLedger`（`src/amms/caliber_prop/ledger.rs`），记账的是
+- Caliber：`CaliberSwapLedger`（`src/propamms/caliber_prop/ledger.rs`），记账的是
   `reserve_a/b`（**实际生效**增量，含 `saturating_sub` 截断）与 `pos_forward/reverse`
   （按 `cfg+7` 块门控语义记**块终值**）。分支：
   - `Anchored`：`S ≥ last_event_block` → 快照覆盖全部事件，清账本锚定；
@@ -196,10 +196,10 @@ Caliber 2026-09-10 才补齐）。
 | Ethereum PropAMM 周期对账 | `src/state_space/propamm_reconcile.rs`（共享调度器 + 每协议字段级 merge；Fermi/Stelaxis lane 对账已从 `titan_consumer.rs` 迁入） |
 | 实时 apply 与水位 | `src/state_space/mod.rs`（`sync()`、`apply_caliber_updates`、`apply_logs_for_block_timed`） |
 | XLayer 实时提取 | `src/state_space/xlayer_flashblocks.rs` |
-| Caliber 池子 | `src/amms/caliber_prop/{mod.rs,types.rs,factory.rs}` |
-| Caliber 累积量账本 | `src/amms/caliber_prop/ledger.rs`（`CaliberSwapLedger::record_swap/rebase`、`LedgerApply`、`anchor_block`） |
-| BinaryFi 池子 | `src/amms/binaryfi_prop/`（`ReservesDeltaLedger`、`apply_l2_update_full`、`apply_snapshot`） |
-| Elfomo 池子 | `src/amms/elfomo_prop/`（`sync` 只吃 `ElfomoTrade`、`build_orderbook` 读时纯函数、`apply_price_seed`、`merge_snapshot`、`price_seed_block` 字段水位、`verify_model_against_chain` 模型自证、`observe_block` 覆盖率自证） |
-| Caliber 纠错通道 | `src/state_space/maintenance.rs`（`resync_skips_block_watermark_gate`、`execute_caliber_snapshot_reconcile`）、`src/amms/caliber_prop/mod.rs`（`fetch_exact_snapshot`、`apply_snapshot_merged`） |
+| Caliber 池子 | `src/propamms/caliber_prop/{mod.rs,types.rs,factory.rs}` |
+| Caliber 累积量账本 | `src/propamms/caliber_prop/ledger.rs`（`CaliberSwapLedger::record_swap/rebase`、`LedgerApply`、`anchor_block`） |
+| BinaryFi 池子 | `src/propamms/binaryfi_prop/`（`ReservesDeltaLedger`、`apply_l2_update_full`、`apply_snapshot`） |
+| Elfomo 池子 | `src/propamms/elfomo_prop/`（`sync` 只吃 `ElfomoTrade`、`build_orderbook` 读时纯函数、`apply_price_seed`、`merge_snapshot`、`price_seed_block` 字段水位、`verify_model_against_chain` 模型自证、`observe_block` 覆盖率自证） |
+| Caliber 纠错通道 | `src/state_space/maintenance.rs`（`resync_skips_block_watermark_gate`、`execute_caliber_snapshot_reconcile`）、`src/propamms/caliber_prop/mod.rs`（`fetch_exact_snapshot`、`apply_snapshot_merged`） |
 | Elfomo 周期对账（45s） | `src/state_space/mod.rs`（`DEFAULT_ELFOMO_RECONCILE_INTERVAL`、`with_elfomo_sync_interval`、`observe_elfomo_seed_coverage`）、`src/state_space/maintenance.rs`（`execute_elfomo_snapshot_reconcile`） |
-| Elfomo 累积量账本 | `src/amms/elfomo_prop/ledger.rs`（`VaultDeltaLedger::record_trade/rebase`、`VaultLedgerApply`、`anchor_block`；余额由账本派生） |
+| Elfomo 累积量账本 | `src/propamms/elfomo_prop/ledger.rs`（`VaultDeltaLedger::record_trade/rebase`、`VaultLedgerApply`、`anchor_block`；余额由账本派生） |

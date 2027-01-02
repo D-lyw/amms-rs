@@ -122,7 +122,7 @@
 
 - 模块：`src/amms/metadex_basic/{mod.rs,pool.rs}`，导出 `MetadexBasicPool`。
 - 批量初始化合约：`contracts/src/MetadexBasic/GetMetadexBasicPoolDataBatchRequest.sol`
-  （ABI 入 `src/amms/abi/`，并加入 `build.rs` `TARGET_CONTRACTS`）。
+  （ABI 入 `src/core/abi/`，并加入 `build.rs` `TARGET_CONTRACTS`）。
   读取 token0/token1、reserves、token decimals、factory、POOL_TYPE、base fee、
   default fee、custom fee、fee module、mevTax module（及参数）、paused。
 - 注册：`amms/mod.rs`、`amm.rs` 的 `amm!` 宏、`factory.rs` 的

@@ -167,7 +167,7 @@ f24=300000, f4=1500
 
 **当前 Rust 实现**
 
-- 文件：`src/amms/jolt_prop/math.rs`
+- 文件：`src/propamms/jolt_prop/math.rs`
 - 统一入口：`quote_exact_in(slot,bal0,bal1,amount,zero_for_one)`
   → `quote_v9(..., forward=zero_for_one)`
 - 旧 `quote_forward` / `quote_reverse` 与旧 j 公式已删除。
@@ -175,7 +175,7 @@ f24=300000, f4=1500
 - 循环均 U256 checked 算术，上限24。
 - 池子层 `JoltPropPool::quote_exact_in` 负责 pair 是否 listed、余额、maxBalance、
   math None→error 的映射。
-- 相关实现：`src/amms/jolt_prop/{mod,types,ledger,titan,batch,factory}.rs`
+- 相关实现：`src/propamms/jolt_prop/{mod,types,ledger,titan,batch,factory}.rs`
   与 `AMM::JoltPropPool` / state_space 接入（此前已完成）。
 
 **验证现状（截至 2026-12-27）**

@@ -5,7 +5,7 @@
   `minLots`、逐档 floor、跨 pair 双腿、同块扣减、Titan/Bebop 状态源与事件。
 - [`implementation.md`](implementation.md) — amms 模块设计与实现说明：文件边界、
   字段、init、Titan snapshot、quote/simulate、`MakerFill` 同块扣减、StateSpace
-  接线、验收测试与开放项。**已实现 `src/amms/bopamm_prop/`。**
+  接线、验收测试与开放项。**已实现 `src/propamms/bopamm_prop/`。**
 - [`internal.md`](internal.md) — 2026-12-26 逆向/复核与对拍：Sourcify/codehash、
   Titan 快照原始 word、getBook/quote 数值、fuzz 模型、anvil trace。
 - [`fork_validation.md`](fork_validation.md) — mainnet fork quote/真实 swap 与
@@ -67,7 +67,7 @@ ceil 扣减）仍然有效。具体旧→新对照表与验证数据见
 
 ## 当前实现状态（2026-12-26）
 
-- **已实现** `src/amms/bopamm_prop/`：`types` / `math` / `mod` / `titan` /
+- **已实现** `src/propamms/bopamm_prop/`：`types` / `math` / `mod` / `titan` /
   `batch` / `factory`，并接入 `AMM::BopAmmPropPool`、`Variant`、factory 列表、
   value filter、StateSpace（query address、processed_head、
   `resolve_bopamm_targets`）与 `titan_consumer`。

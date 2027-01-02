@@ -184,7 +184,7 @@ out = 1 * 1e6 * 1e9 * 1e12 * 2 * 838499337
 **存储读取**：本地 `fetch_exact_snapshot` 读 `cfg+7` 提取 `pos_block`/`pos`，
 并按有效性规则决定使用真实 pos 还是 0（已落地，§5）。
 
-## 5. 本地实现（src/amms/caliber_prop）
+## 5. 本地实现（src/propamms/caliber_prop）
 
 现状与待办：
 

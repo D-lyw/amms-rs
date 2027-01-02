@@ -3,7 +3,7 @@
 # TaurusFi propAMM — 机制复核与对拍记录
 
 > 时间：2026-12-26（Asia/Shanghai）；2026-12-27 续做 F 闭式。  
-> 目标：在写 `src/amms/taurusfi_prop/` 之前，把正在运行的链上语义钉死。
+> 目标：在写 `src/propamms/taurusfi_prop/` 之前，把正在运行的链上语义钉死。
 > 本文只记证据和数字；可直接使用的机制结论在 [`protocol.md`](protocol.md)。
 >
 > **2026-12-27 更新：`F` 闭式已解。** `hi = (A>>20)` 实际是

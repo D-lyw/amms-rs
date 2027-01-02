@@ -65,7 +65,7 @@ pub struct UniswapV2Pool {
    - `init_batch()`、`sync_all_pools()` 使用相同结构，也没有 supply。
 4. **没有 LP burn / remove-liquidity 模拟方法**。
    - 当前只有 `simulate_swap` / `simulate_swap_mut`
-     （`src/amms/amm.rs:116` 起），都是 swap。
+     （`src/core/amm.rs` 中的 `simulate_swap` / `simulate_swap_mut`），都是 swap。
 
 因此，当前实现无法从 `lp_amount` 直接准确计算两种底层 Token 数量。
 若在每次 `simulate_burn` 时再调用 RPC 读取 `totalSupply()`，会破坏纯本地
@@ -271,7 +271,7 @@ amount1  = lp_amount * balance1 / totalSupply
 - 当前事件同步：`src/amms/uniswap_v2/mod.rs:114`
 - 当前初始化：`src/amms/uniswap_v2/mod.rs:370`
 - 当前批量初始化 / 刷新：`src/amms/uniswap_v2/mod.rs:753`、`:895`
-- 当前 AMM swap 模拟接口：`src/amms/amm.rs:116`
+- 当前 AMM swap 模拟接口：`src/core/amm.rs:116`
 - Uniswap V2 Pair 源合约：`contracts/UniswapV2Pair.sol`（Uniswap v2-core）
 
 ## 9. 待确认

@@ -214,7 +214,7 @@ diff = abs(bal_base - Y) // 2
 另外在 `block 26,693,492` 对 WBTC/USDC 用 state override 把 expiry 设为
 `ts+1`（原值已过期）并对多个 amount 对拍：`1e6`→`2134`，
 `1e8`→`213412`，`1e12`→`0`；反向 `1e6` WBTC→USDC→`468479673`，`1e8`→`0`。
-更多随机/边界组合由 `src/amms/goliath_prop` 单测固化。
+更多随机/边界组合由 `src/propamms/goliath_prop` 单测固化。
 
 2026-12-25 复测（同一 Python 整数模型，state override 仅改 expiry=ts+1 让
 WETH/USDT、WBTC/USDC、WBTC/USDT 的过期 slot0 可报价）：4 个 pair × 两个方向

@@ -72,7 +72,7 @@ start_caliber_prop_ladder_sync_task(降频保留)     ← 对账/兜底
 
 ## 4. 具体改动清单
 
-### A. 池子侧（`src/amms/caliber_prop/mod.rs`，纯逻辑，可单测）
+### A. 池子侧（`src/propamms/caliber_prop/mod.rs`，纯逻辑，可单测）
 
 1. **ABI 解码器**（不写固定偏移，用 `sol!` 标准 ABI）：
    ```rust

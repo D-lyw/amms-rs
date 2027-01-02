@@ -107,9 +107,9 @@
 | `src/amms/aerodrome_slipstream/pool.rs` | 旧 Slipstream 建模：CL tick/bitmap/liquidity、`ObservationsCache`、`DynamicFeeConfig`、`compute_fee`、`compute_twap_tick`、batch slot0/tick/fee-config 读取、drift probe |
 | `src/amms/uniswap_v3/mod.rs` | 共享 V3 tick 数学、`tick_to_word`、tick bitmap 批处理 ABI 等 |
 | `src/amms/pancake_v2/mod.rs` | V2-style 固定费率池实现参考 |
-| `src/amms/amm.rs` | `AutomatedMarketMaker` trait 定义、`amm!` 宏生成的 `AMM`/`Variant` 枚举 |
-| `src/amms/factory.rs` | `AutomatedMarketMakerFactory`、`DiscoverySync`、`Variant::init_batch` / `sync_all_pools` 匹配分支 |
-| `src/amms/abi/` + `contracts/src/` + `build.rs` | 批初始化 Solidity 合约与 ABI 生成流程（新增 batch 合约需加入 `build.rs` 的 `TARGET_CONTRACTS`） |
+| `src/core/amm.rs`、`src/dispatch/amm.rs` | `AutomatedMarketMaker` trait 定义（core）、`amm!` 宏生成的 `AMM`/`Variant` 枚举（dispatch） |
+| `src/dispatch/factory.rs` | `AutomatedMarketMakerFactory`、`DiscoverySync`、`Variant::init_batch` / `sync_all_pools` 匹配分支 |
+| `src/core/abi/` + `contracts/src/` + `build.rs` | 批初始化 Solidity 合约与 ABI 生成流程（新增 batch 合约需加入 `build.rs` 的 `TARGET_CONTRACTS`） |
 | `src/state_space/maintenance.rs` | 周期 drift probe 的 `ClProbeSnapshot` / `V2LikeProbeSnapshot`、`DriftProbeKind`、`Variant` 分支 |
 | `src/state_space/mod.rs`、`sync_services.rs`、`filters/value.rs` | 按 `AMM::XxxPool` / `Variant::XxxPool` 分发的状态同步、探针、估值分支 |
 
@@ -137,12 +137,12 @@ src/amms/metadex_slipstream_v3/
   tests
 ```
 
-并在 `src/amms/amm.rs` 的 `amm!` 宏列表中注册两个新类型，确保 `AMM` 枚举与 `Variant` 自动生成对应分支。
+并在 `src/dispatch/amm.rs` 的 `amm!` 宏列表中注册两个新类型，确保 `AMM` 枚举与 `Variant` 自动生成对应分支。
 （命名建议：`MetadexBasicPool`、`MetadexSlipstreamV3Pool`、`MetadexBasicFactory`、`MetadexSlipstreamV3Factory`；如仓库有更贴合的命名规范可按规范调整，但需在 PR/说明中写清。）
 
 ### 5.2 `AutomatedMarketMaker` trait 实现（每个新池子）
 
-必须实现/覆盖（以 `src/amms/amm.rs` 当前 trait 为准）：
+必须实现/覆盖（以 `src/core/amm.rs` 当前 trait 为准）：
 
 - `address()`、`tokens()`、`decimals()`
 - `sync_events()`、`sync(&mut self, log)`（含 `SyncAction` 的 `None/AsyncUpdate/Resync` 语义）

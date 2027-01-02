@@ -64,7 +64,7 @@ runtime codehash 一致。完整索引见 [`../propamm_versions.md`](../propamm_
 ### 文件结构
 
 ```
-src/amms/fermi_prop/
+src/propamms/fermi_prop/
   mod.rs      FermiPropPool；AutomatedMarketMaker；engine_quote；apply_titan_lane
   types.rs    ABI / lane / pair_params / 槽位公式（含 v1 历史常量）
   factory.rs  factory/discover/init_batch/周期同步（生产发现辅助）

@@ -155,7 +155,7 @@ quote 的 cap 检查（只 cap 有效）；本地也不读 used 作 cap 门控�
 ## B1. 文件与职责
 
 ```
-src/amms/stelaxis_prop/
+src/propamms/stelaxis_prop/
   types.rs   常量 / Solidity ABI / lane slot / decode+encode / virtual_address
   batch.rs   init_one（单池）+ init_group（Multicall3 批处理）+ 公共 helper
   mod.rs     StelaxisPropPool 状态；quote 数学；AutomatedMarketMaker 实现
@@ -165,8 +165,8 @@ src/amms/stelaxis_prop/
 
 接入点：
 
-- `src/amms/amm.rs`：`AMM::StelaxisPropPool` 枚举
-- `src/amms/factory.rs`：`Variant` / `Factory` 的 Stelaxis 分支
+- `src/dispatch/amm.rs`：`AMM::StelaxisPropPool` 枚举
+- `src/dispatch/factory.rs`：`Variant` / `Factory` 的 Stelaxis 分支
 - `src/state_space/mod.rs`：`build_query_chunks`、`insert_amm` 绑定
   `processed_head`、`resolve_stelaxis_targets`（事件路由）
 - `src/state_space/titan_consumer.rs`：`apply_snapshot_to_state` 的 Stelaxis 分支、
