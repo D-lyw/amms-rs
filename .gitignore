@@ -32,3 +32,6 @@ __pycache__/
 *.pyc
 
 .metadex-*
+
+# macOS Finder metadata
+.DS_Store
