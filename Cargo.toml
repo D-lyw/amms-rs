@@ -1,6 +1,6 @@
 [package]
 name = "amms"
-version = "1.36.1"
+version = "1.37.0"
 edition = "2021"
 license = "MIT"
 description = "A library to interact with automated market makers across EVM chains."
@@ -53,6 +53,7 @@ tokio = { version = "1.42", default-features = false, features = [
 alloy = { version = "1.0.25", features = ["rpc-client", "reqwest-rustls-tls"] }
 alloy-provider = { version = "1.0.25", default-features = false, features = ["throttle", "reqwest", "reqwest-rustls-tls"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+alloy-node-bindings = "1.0.25"
 
 
 [build-dependencies]

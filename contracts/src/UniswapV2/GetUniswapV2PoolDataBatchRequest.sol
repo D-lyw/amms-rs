@@ -28,6 +28,7 @@ contract GetUniswapV2PoolDataBatchRequest {
         uint112 reserve1;
         uint8 tokenADecimals;
         uint8 tokenBDecimals;
+        uint256 totalSupply;
     }
 
     constructor(address[] memory pools) {
@@ -110,6 +111,30 @@ contract GetUniswapV2PoolDataBatchRequest {
             (poolData.reserve0, poolData.reserve1, ) = IUniswapV2Pair(
                 poolAddress
             ).getReserves();
+
+            // Get LP totalSupply (the pair itself is the LP token contract).
+            // simulate_burn depends on this being anchored at the same block
+            // as the reserves above, so a failed read skips the pool entirely
+            // (same semantics as the decimals guard above).
+            (
+                bool totalSupplySuccess,
+                bytes memory totalSupplyData
+            ) = poolAddress.call{gas: 20000}(
+                abi.encodeWithSignature("totalSupply()")
+            );
+
+            if (totalSupplySuccess) {
+                if (totalSupplyData.length == 32) {
+                    poolData.totalSupply = abi.decode(
+                        totalSupplyData,
+                        (uint256)
+                    );
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
 
             allPoolData[i] = poolData;
         }

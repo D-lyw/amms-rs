@@ -47,6 +47,8 @@ contract IUniswapV2Factory {
 #[sol(rpc)]
 contract IUniswapV2Pair {
     event Sync(uint112 reserve0, uint112 reserve1);
+    // pair 即 LP Token 合约：本事件的 from/to/value 描述的是 LP Token 的转移
+    event Transfer(address indexed from, address indexed to, uint256 value);
     function token0() external view returns (address);
     function token1() external view returns (address);
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data);
@@ -80,6 +82,16 @@ pub enum UniswapV2Error {
     DivisionByZero,
     #[error("Rounding Error")]
     RoundingError,
+    /// `total_supply` 为 0：可能是未锚定（旧快照缺失字段默认为 0）或空池。
+    /// 此时无法换算 LP 份额，`simulate_burn` 必须报错而不是算出错误数量。
+    #[error("Total supply unavailable (uninitialized or empty pool)")]
+    TotalSupplyUnavailable,
+    #[error("LP amount exceeds total supply")]
+    LpAmountExceedsTotalSupply,
+    #[error("Arithmetic overflow in burn simulation")]
+    ArithmeticOverflow,
+    #[error("Pool has zero reserves")]
+    InsufficientReserves,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -91,6 +103,13 @@ pub struct UniswapV2Pool {
     pub token_b: Token,
     pub reserve_0: u128,
     pub reserve_1: u128,
+    /// pair 自身 LP Token 的 `totalSupply()`，与 reserves 在同一区块锚定。
+    ///
+    /// `#[serde(default)]`：旧快照缺失时为 `U256::ZERO`（不可用状态），
+    /// `simulate_burn` 必须返回错误，不能算出错误数量。
+    /// 实时维护：由 pair 自身发出的 LP `Transfer` 事件增减（见 `sync`）。
+    #[serde(default)]
+    pub total_supply: U256,
     pub fee: usize,
     #[serde(default)]
     pub token_a_price: f64, // Price of 1 TokenA in terms of TokenB
@@ -112,7 +131,10 @@ impl AutomatedMarketMaker for UniswapV2Pool {
     }
 
     fn sync_events(&self) -> Vec<B256> {
-        vec![IUniswapV2Pair::Sync::SIGNATURE_HASH]
+        vec![
+            IUniswapV2Pair::Sync::SIGNATURE_HASH,
+            IUniswapV2Pair::Transfer::SIGNATURE_HASH,
+        ]
     }
 
     fn sync(&mut self, log: &Log) -> Result<SyncAction, AMMError> {
@@ -142,6 +164,70 @@ impl AutomatedMarketMaker for UniswapV2Pool {
                 } else {
                     self.token_b_price = 0.0;
                 }
+            }
+        } else if signature == IUniswapV2Pair::Transfer::SIGNATURE_HASH {
+            // 地址守卫：只处理本 pair 自己发出的 LP Token Transfer，
+            // 不处理底层 token 的 Transfer（R3）。
+            if log.address() == self.address {
+                let transfer = IUniswapV2Pair::Transfer::decode_log(&log.inner)?;
+                let value = transfer.value;
+
+                if transfer.from.is_zero() {
+                    // mint：覆盖普通 mint、fee LP mint，以及首次添加流动性时
+                    // `_mint(address(0), MINIMUM_LIQUIDITY)` 产生的 Transfer(0, 0, x)
+                    // —— 双零按 mint 处理，增加 total_supply（R3 陷阱）。
+                    match self.total_supply.checked_add(value) {
+                        Some(s) => {
+                            info!(
+                                target = "amms::uniswap_v2::sync",
+                                block_number = ?log.block_number,
+                                address = ?self.address,
+                                minted = %value,
+                                total_supply = %s,
+                                "LP mint"
+                            );
+                            self.total_supply = s;
+                        }
+                        None => {
+                            tracing::warn!(
+                                target = "amms::uniswap_v2::sync",
+                                block_number = ?log.block_number,
+                                address = ?self.address,
+                                "total_supply overflow on LP mint; requiring resync"
+                            );
+                            return Ok(SyncAction::Resync);
+                        }
+                    }
+                } else if transfer.to.is_zero() {
+                    // burn：pair._burn 会发出 Transfer(pair, 0, liquidity)
+                    match self.total_supply.checked_sub(value) {
+                        Some(s) => {
+                            info!(
+                                target = "amms::uniswap_v2::sync",
+                                block_number = ?log.block_number,
+                                address = ?self.address,
+                                burned = %value,
+                                total_supply = %s,
+                                "LP burn"
+                            );
+                            self.total_supply = s;
+                        }
+                        None => {
+                            // supply 不可用（如旧快照未锚定）或状态漂移：
+                            // 报警并交给框架重新拉取链上状态，绝不静默算错。
+                            tracing::warn!(
+                                target = "amms::uniswap_v2::sync",
+                                block_number = ?log.block_number,
+                                address = ?self.address,
+                                value = %value,
+                                total_supply = %self.total_supply,
+                                "LP burn underflow on total_supply; requiring resync"
+                            );
+                            return Ok(SyncAction::Resync);
+                        }
+                    }
+                }
+                // from != 0 && to != 0：普通 LP 转账，总供应量不变
             }
         }
         Ok(SyncAction::None)
@@ -379,8 +465,15 @@ impl AutomatedMarketMaker for UniswapV2Pool {
 
         let res = deployer.call_raw().block(block_number).await?;
 
-        let pool_data =
-            <Vec<(Address, Address, u128, u128, u32, u32)> as SolValue>::abi_decode(&res)?[0];
+        let pool_data = <Vec<(
+            Address,
+            Address,
+            u128,
+            u128,
+            u32,
+            u32,
+            U256,
+        )> as SolValue>::abi_decode(&res)?[0];
 
         if pool_data.0.is_zero() {
             todo!("Return error");
@@ -392,6 +485,8 @@ impl AutomatedMarketMaker for UniswapV2Pool {
         fot::apply_to_token(&mut self.token_b);
         self.reserve_0 = pool_data.2;
         self.reserve_1 = pool_data.3;
+        // totalSupply 与 reserves 同一 RPC、同一 block 锚定（R2/R7）
+        self.total_supply = pool_data.6;
 
         // If fee is zero (default), set it to 300 (0.3%) which is the standard Uniswap V2 fee.
         if self.fee == 0 {
@@ -487,6 +582,54 @@ impl UniswapV2Pool {
         } else {
             q + U256_1
         }
+    }
+
+    /// 纯读取 LP 赎回（remove liquidity）模拟：`lp_amount` 赎回得到的
+    /// `(token0 数量, token1 数量)`，均为 ERC20 原始整数数量（不做 decimals 归一化）。
+    ///
+    /// 计算口径与 Uniswap V2 pair `burn()` 一致（整数除法向下取整）：
+    /// `amount = lp * reserve / total_supply`，不收取 swap fee。
+    ///
+    /// 语义约束（R5）：
+    /// - 只返回计算结果，不修改 `total_supply` / reserves / 价格缓存 /
+    ///   `last_synced_block`，`&self` 可并发只读调用；
+    /// - 不发任何 RPC：结果完全由已同步到本地的池子状态计算。
+    ///
+    /// 边界（R6）：
+    /// - `lp_amount == 0`：固定返回 `Ok((0, 0))`；
+    /// - `total_supply == 0`（含旧快照未锚定）：`Err(TotalSupplyUnavailable)`；
+    /// - `lp_amount > total_supply`：`Err(LpAmountExceedsTotalSupply)`；
+    /// - 任一储备为 0：`Err(InsufficientReserves)`；
+    /// - 乘法溢出：`Err(ArithmeticOverflow)`（checked arithmetic）。
+    ///
+    /// 已知边界（R8）：模拟使用 `Sync` 事件给出的储备；若存在直接转入 pair
+    /// 尚未 `Sync` 的 token（donation），真实 `burn()` 按 `balanceOf` 计算会
+    /// 包含这部分余额，本模拟会低估。标准状态（balance == reserve）下逐 wei
+    /// 一致；FoT / rebasing token / 自定义 fork 行为超出最小范围。
+    pub fn simulate_burn(&self, lp_amount: U256) -> Result<(U256, U256), AMMError> {
+        if self.total_supply.is_zero() {
+            return Err(UniswapV2Error::TotalSupplyUnavailable.into());
+        }
+        if lp_amount.is_zero() {
+            return Ok((U256::ZERO, U256::ZERO));
+        }
+        if lp_amount > self.total_supply {
+            return Err(UniswapV2Error::LpAmountExceedsTotalSupply.into());
+        }
+        if self.reserve_0 == 0 || self.reserve_1 == 0 {
+            return Err(UniswapV2Error::InsufficientReserves.into());
+        }
+
+        let amount0 = lp_amount
+            .checked_mul(U256::from(self.reserve_0))
+            .map(|v| v / self.total_supply)
+            .ok_or(UniswapV2Error::ArithmeticOverflow)?;
+        let amount1 = lp_amount
+            .checked_mul(U256::from(self.reserve_1))
+            .map(|v| v / self.total_supply)
+            .ok_or(UniswapV2Error::ArithmeticOverflow)?;
+
+        Ok((amount0, amount1))
     }
 
     /// Calculates the price of the base token in terms of the quote token.
@@ -781,10 +924,20 @@ impl UniswapV2Factory {
             futures_unordered.push(async move {
                 let res = deployer.call_raw().block(block_number).await?;
 
-                let return_data =
-                    <Vec<(Address, Address, u128, u128, u32, u32)> as SolValue>::abi_decode(&res)?;
+                let return_data = <Vec<(
+                    Address,
+                    Address,
+                    u128,
+                    u128,
+                    u32,
+                    u32,
+                    U256,
+                )> as SolValue>::abi_decode(&res)?;
 
-                Ok::<(Vec<Address>, Vec<(Address, Address, u128, u128, u32, u32)>), AMMError>((
+                Ok::<(
+                    Vec<Address>,
+                    Vec<(Address, Address, u128, u128, u32, u32, U256)>,
+                ), AMMError>((
                     group,
                     return_data,
                 ))
@@ -853,6 +1006,19 @@ impl UniswapV2Factory {
                 pool.reserve_0 = pool_data.2;
                 pool.reserve_1 = pool_data.3;
 
+                // total_supply 漂移检测（R7）：事件增量维护的本地值与链上锚定值
+                // 偏差即告警，覆盖本身就是自愈。
+                if !pool.total_supply.is_zero() && pool.total_supply != pool_data.6 {
+                    tracing::warn!(
+                        target = "amms::uniswap_v2::sync_all_pools",
+                        address = ?pool_address,
+                        local = %pool.total_supply,
+                        chain = %pool_data.6,
+                        "total_supply drift detected; overwriting with chain value"
+                    );
+                }
+                pool.total_supply = pool_data.6;
+
                 if pool.reserve_0 > 0 && pool.reserve_1 > 0 {
                     if let Ok(price) =
                         pool.calculate_price(pool.token_a.address, pool.token_b.address)
@@ -920,10 +1086,20 @@ impl UniswapV2Factory {
             futures_unordered.push(async move {
                 let res = deployer.call_raw().block(block_number).await?;
 
-                let return_data =
-                    <Vec<(Address, Address, u128, u128, u32, u32)> as SolValue>::abi_decode(&res)?;
+                let return_data = <Vec<(
+                    Address,
+                    Address,
+                    u128,
+                    u128,
+                    u32,
+                    u32,
+                    U256,
+                )> as SolValue>::abi_decode(&res)?;
 
-                Ok::<(Vec<Address>, Vec<(Address, Address, u128, u128, u32, u32)>), AMMError>((
+                Ok::<(
+                    Vec<Address>,
+                    Vec<(Address, Address, u128, u128, u32, u32, U256)>,
+                ), AMMError>((
                     group,
                     return_data,
                 ))
@@ -968,6 +1144,19 @@ impl UniswapV2Factory {
                 fot::apply_to_token(&mut pool.token_b);
                 pool.reserve_0 = pool_data.2;
                 pool.reserve_1 = pool_data.3;
+
+                // init/re-sync 锚定：与 reserves 同块（R7）。非零旧值与新值不一致
+                // 说明此前事件维护漂移，告警后覆盖。
+                if !pool.total_supply.is_zero() && pool.total_supply != pool_data.6 {
+                    tracing::warn!(
+                        target = "amms::uniswap_v2::init_batch",
+                        address = ?pool_address,
+                        local = %pool.total_supply,
+                        chain = %pool_data.6,
+                        "total_supply drift detected; overwriting with chain value"
+                    );
+                }
+                pool.total_supply = pool_data.6;
 
                 if pool.fee == 0 {
                     pool.fee = 300;
@@ -1035,6 +1224,7 @@ impl AutomatedMarketMakerFactory for UniswapV2Factory {
             token_b: event.token1.into(),
             reserve_0: 0,
             reserve_1: 0,
+            total_supply: U256::ZERO,
             fee: self.fee,
             token_a_price: 0.0,
             token_b_price: 0.0,
@@ -1077,6 +1267,7 @@ impl DiscoverySync for UniswapV2Factory {
                         token_b: Address::default().into(),
                         reserve_0: 0,
                         reserve_1: 0,
+                        total_supply: U256::ZERO,
                         fee: self.fee,
                         token_a_price: 0.0,
                         token_b_price: 0.0,
@@ -1250,6 +1441,7 @@ mod tests {
             }, // XLS (3% FoT)
             reserve_0: 5_000_000_000_000,          // 5M USDT
             reserve_1: 5_000_000 * 10u128.pow(18), // 5M XLS
+            total_supply: U256::ZERO,
             fee: 300,
             token_a_price: 0.0,
             token_b_price: 0.0,
@@ -1500,6 +1692,7 @@ mod tests {
             ),
             reserve_0: 23595096345912178729927,
             reserve_1: 154664232014390554564,
+            total_supply: U256::ZERO,
             fee: 300,
             token_a_price: 1658.3725965327264, // Not used but needed for init
             token_b_price: 0.0006030007985483893,
@@ -1524,6 +1717,7 @@ mod tests {
             ),
             reserve_0: 47092140895915,
             reserve_1: 28396598565590008529300,
+            total_supply: U256::ZERO,
             fee: 300,
             token_a_price: 1658.3725965327264, // Not used but needed for init
             token_b_price: 0.0006030007985483893,
@@ -1557,6 +1751,7 @@ mod tests {
             ),
             reserve_0: 47092140895915,
             reserve_1: 28396598565590008529300,
+            total_supply: U256::ZERO,
             fee: 300,
             token_a_price: 1658.3725965327264, // Not used but needed for init
             token_b_price: 0.0006030007985483893,
@@ -1699,6 +1894,639 @@ mod tests_price {
 
         assert!(price_a > 1000.0 && price_a < 2000.0); // Rough sanity check for block 18000000
         assert!(price_b > 0.0005 && price_b < 0.001);
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests_burn {
+    use super::*;
+    use alloy::primitives::address;
+
+    const POOL_ADDR: Address = address!("B4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc");
+    const HOLDER: Address = address!("1111111111111111111111111111111111111111");
+    const HOLDER_B: Address = address!("2222222222222222222222222222222222222222");
+    const FEE_TO: Address = address!("3333333333333333333333333333333333333333");
+    /// Uniswap V2 `MINIMUM_LIQUIDITY`
+    const MINIMUM_LIQUIDITY: u64 = 1000;
+
+    fn supply_pool() -> UniswapV2Pool {
+        UniswapV2Pool {
+            address: POOL_ADDR,
+            last_synced_block: 12345,
+            token_a: Token::new_with_decimals(
+                address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                6,
+            ),
+            token_b: Token::new_with_decimals(
+                address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+                18,
+            ),
+            reserve_0: 1_000_000u128,
+            reserve_1: 2_000_000u128,
+            total_supply: U256::from(10_000u64),
+            fee: 300,
+            token_a_price: 2.0,
+            token_b_price: 0.5,
+        }
+    }
+
+    fn lp_transfer_log(from: Address, to: Address, value: U256) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address: POOL_ADDR,
+                data: IUniswapV2Pair::Transfer { from, to, value }.encode_log_data(),
+            },
+            block_number: Some(1000),
+            ..Default::default()
+        }
+    }
+
+    fn sync_log(reserve_0: u64, reserve_1: u64) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address: POOL_ADDR,
+                data: IUniswapV2Pair::Sync {
+                    reserve0: alloy::primitives::Uint::<112, 2>::from(reserve_0),
+                    reserve1: alloy::primitives::Uint::<112, 2>::from(reserve_1),
+                }
+                .encode_log_data(),
+            },
+            block_number: Some(1001),
+            ..Default::default()
+        }
+    }
+
+    // ---------- simulate_burn：公式 / 纯读取 / 边界 ----------
+
+    #[test]
+    fn test_simulate_burn_formula() {
+        let pool = supply_pool();
+
+        // 25% 份额：amount0 = 2500 * 1_000_000 / 10_000 = 250_000
+        let (a0, a1) = pool
+            .simulate_burn(U256::from(2_500u64))
+            .expect("burn should succeed");
+        assert_eq!(a0, U256::from(250_000u64));
+        assert_eq!(a1, U256::from(500_000u64));
+        // 顺序约定：第一个值对应 token0 / token_a
+        assert!(a0 <= U256::from(pool.reserve_0) && a1 <= U256::from(pool.reserve_1));
+
+        // floor 取整：9999 * 1000 / 10000 = 999
+        let mut p = pool.clone();
+        p.reserve_0 = 1000;
+        let (a0, _) = p.simulate_burn(U256::from(9_999u64)).unwrap();
+        assert_eq!(a0, U256::from(999u64));
+
+        // lp == 0：固定返回 (0, 0)（R6 文档口径）
+        assert_eq!(
+            pool.simulate_burn(U256::ZERO).unwrap(),
+            (U256::ZERO, U256::ZERO)
+        );
+
+        // 全额赎回：恰好拿走全部储备
+        let (a0, a1) = pool.simulate_burn(U256::from(10_000u64)).unwrap();
+        assert_eq!(a0, U256::from(pool.reserve_0));
+        assert_eq!(a1, U256::from(pool.reserve_1));
+    }
+
+    #[test]
+    fn test_simulate_burn_is_pure_read() {
+        let pool = supply_pool();
+        let before = pool.clone();
+        let _ = pool.simulate_burn(U256::from(5_000u64)).unwrap();
+        assert_eq!(pool.total_supply, before.total_supply);
+        assert_eq!(pool.reserve_0, before.reserve_0);
+        assert_eq!(pool.reserve_1, before.reserve_1);
+        assert_eq!(pool.token_a_price, before.token_a_price);
+        assert_eq!(pool.token_b_price, before.token_b_price);
+        assert_eq!(pool.last_synced_block, before.last_synced_block);
+    }
+
+    #[test]
+    fn test_simulate_burn_errors() {
+        // supply == 0（旧快照缺失 / 空池）：不可用，报错
+        let mut p = supply_pool();
+        p.total_supply = U256::ZERO;
+        assert!(matches!(
+            p.simulate_burn(U256::from(1u64)),
+            Err(AMMError::UniswapV2Error(
+                UniswapV2Error::TotalSupplyUnavailable
+            ))
+        ));
+
+        // lp > supply
+        let p = supply_pool();
+        assert!(matches!(
+            p.simulate_burn(U256::from(10_001u64)),
+            Err(AMMError::UniswapV2Error(
+                UniswapV2Error::LpAmountExceedsTotalSupply
+            ))
+        ));
+
+        // 零储备
+        let mut p = supply_pool();
+        p.reserve_1 = 0;
+        assert!(matches!(
+            p.simulate_burn(U256::from(1u64)),
+            Err(AMMError::UniswapV2Error(
+                UniswapV2Error::InsufficientReserves
+            ))
+        ));
+
+        // 乘法溢出：supply ≈ 2^256 × reserve = u128::MAX
+        let mut p = supply_pool();
+        p.total_supply = U256::MAX;
+        p.reserve_0 = u128::MAX;
+        p.reserve_1 = 1;
+        assert!(matches!(
+            p.simulate_burn(U256::MAX),
+            Err(AMMError::UniswapV2Error(UniswapV2Error::ArithmeticOverflow))
+        ));
+    }
+
+    #[test]
+    fn test_serde_old_snapshot_without_total_supply() {
+        let pool = supply_pool();
+        let json = serde_json::to_string(&pool).unwrap();
+        assert!(json.contains("total_supply"));
+
+        // 模拟旧版本快照：移除 total_supply 字段
+        let mut map: serde_json::Value = serde_json::from_str(&json).unwrap();
+        map.as_object_mut().unwrap().remove("total_supply");
+        let old: UniswapV2Pool = serde_json::from_value(map).unwrap();
+        assert_eq!(old.total_supply, U256::ZERO);
+
+        // 旧快照不可用于 burn：报错而不是算出错误数量（R1）
+        assert!(old.simulate_burn(U256::from(1u64)).is_err());
+        // swap 路径不受影响
+        assert!(old
+            .simulate_swap(old.token_a.address, old.token_b.address, U256::from(1u64))
+            .is_ok());
+
+        // 新结构 round-trip 保值
+        let rt: UniswapV2Pool = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt.total_supply, pool.total_supply);
+    }
+
+    // ---------- sync：LP Transfer 维护 total_supply ----------
+
+    #[test]
+    fn test_sync_lp_transfer_updates_total_supply() {
+        let mut p = supply_pool();
+
+        // mint：Transfer(0, holder, x) → supply += x
+        p.sync(&lp_transfer_log(Address::ZERO, HOLDER, U256::from(500u64)))
+            .unwrap();
+        assert_eq!(p.total_supply, U256::from(10_500u64));
+
+        // burn：Transfer(holder, 0, x) → supply -= x
+        p.sync(&lp_transfer_log(HOLDER, Address::ZERO, U256::from(300u64)))
+            .unwrap();
+        assert_eq!(p.total_supply, U256::from(10_200u64));
+
+        // 普通 LP 转账：supply 不变
+        p.sync(&lp_transfer_log(HOLDER, HOLDER_B, U256::from(100u64)))
+            .unwrap();
+        assert_eq!(p.total_supply, U256::from(10_200u64));
+
+        // MINIMUM_LIQUIDITY：Transfer(0, 0, 1000) 仍是 mint（R3 陷阱）
+        p.sync(&lp_transfer_log(
+            Address::ZERO,
+            Address::ZERO,
+            U256::from(MINIMUM_LIQUIDITY),
+        ))
+        .unwrap();
+        assert_eq!(p.total_supply, U256::from(11_200u64));
+
+        // fee LP mint：Transfer(0, feeTo, x) → supply += x
+        p.sync(&lp_transfer_log(Address::ZERO, FEE_TO, U256::from(123u64)))
+            .unwrap();
+        assert_eq!(p.total_supply, U256::from(11_323u64));
+
+        // reserves / 价格缓存不受 Transfer 影响
+        assert_eq!(p.reserve_0, 1_000_000);
+        assert_eq!(p.reserve_1, 2_000_000);
+    }
+
+    #[test]
+    fn test_sync_lp_transfer_from_wrong_address_ignored() {
+        let mut p = supply_pool();
+        // 非 pair 地址发出的 Transfer（如底层 token 日志误投）不得改动 supply
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: HOLDER,
+                data: IUniswapV2Pair::Transfer {
+                    from: Address::ZERO,
+                    to: HOLDER,
+                    value: U256::from(999u64),
+                }
+                .encode_log_data(),
+            },
+            block_number: Some(1000),
+            ..Default::default()
+        };
+        p.sync(&log).unwrap();
+        assert_eq!(p.total_supply, U256::from(10_000u64));
+    }
+
+    #[test]
+    fn test_sync_burn_on_unavailable_supply_returns_resync() {
+        let mut p = supply_pool();
+        p.total_supply = U256::ZERO; // 旧快照未锚定的不可用状态
+        let action = p
+            .sync(&lp_transfer_log(HOLDER, Address::ZERO, U256::from(100u64)))
+            .unwrap();
+        // 不可应用：报警走 Resync 通道，绝不静默算错（R7）
+        assert_eq!(action, SyncAction::Resync);
+        assert_eq!(p.total_supply, U256::ZERO);
+    }
+
+    #[test]
+    fn test_sync_sync_event_does_not_touch_total_supply() {
+        let mut p = supply_pool();
+        p.sync(&sync_log(5_000_000, 6_000_000)).unwrap();
+        assert_eq!(p.total_supply, U256::from(10_000u64));
+        assert_eq!(p.reserve_0, 5_000_000);
+        assert_eq!(p.reserve_1, 6_000_000);
+    }
+
+    #[test]
+    fn test_sync_events_include_transfer() {
+        let p = supply_pool();
+        let events = p.sync_events();
+        assert!(events.contains(&IUniswapV2Pair::Sync::SIGNATURE_HASH));
+        assert!(events.contains(&IUniswapV2Pair::Transfer::SIGNATURE_HASH));
+    }
+
+    // ---------- 网络测试：初始化锚定 ----------
+
+    #[tokio::test]
+    async fn test_init_total_supply_matches_chain() -> eyre::Result<()> {
+        dotenv::dotenv().ok();
+        let rpc_endpoint = std::env::var("ETHEREUM_PROVIDER")?;
+        let client = alloy::rpc::client::ClientBuilder::default()
+            .layer(alloy::transports::layers::ThrottleLayer::new(250))
+            .layer(alloy::transports::layers::RetryBackoffLayer::new(5, 200, 330))
+            .http(rpc_endpoint.parse()?);
+        let provider = alloy::providers::ProviderBuilder::new().connect_client(client);
+
+        sol! {
+            #[sol(rpc)]
+            contract IERC20TotalSupply {
+                function totalSupply() external view returns (uint256);
+            }
+        }
+
+        let pool = UniswapV2Pool::new(POOL_ADDR)
+            .init(BlockId::latest(), provider.clone())
+            .await?;
+
+        let pair = IERC20TotalSupply::new(POOL_ADDR, provider);
+        let chain_supply = pair.totalSupply().call().await?;
+
+        assert!(pool.total_supply > U256::ZERO);
+        assert_eq!(pool.total_supply, chain_supply);
+        Ok(())
+    }
+
+    // ---------- 实时同步回归（验收 6.3）：真实链上事件区间回放 ----------
+    //
+    // 在 (head-N, head] 区间内回放 pair 的**真实** Sync + LP Transfer 日志，
+    // 要求回放后 reserves 与 total_supply 与链上最新状态逐 wei 一致，
+    // 且全程无不可应用事件（sync 不触发 Resync）。
+    // 运行：ETHEREUM_PROVIDER=<rpc> cargo test --lib \
+    //   uniswap_v2::tests_burn::test_realtime_event_replay_matches_chain
+    #[tokio::test]
+    async fn test_realtime_event_replay_matches_chain() -> eyre::Result<()> {
+        dotenv::dotenv().ok();
+        let rpc_endpoint = std::env::var("ETHEREUM_PROVIDER")?;
+        let client = alloy::rpc::client::ClientBuilder::default()
+            .layer(alloy::transports::layers::RetryBackoffLayer::new(10, 1000, 330))
+            .http(rpc_endpoint.parse()?);
+        let provider = alloy::providers::ProviderBuilder::new().connect_client(client);
+
+        sol! {
+            #[sol(rpc)]
+            contract IReservesSupply {
+                function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+                function totalSupply() external view returns (uint256);
+            }
+        }
+        let pair = IReservesSupply::new(POOL_ADDR, provider.clone());
+
+        let head = provider.get_block_number().await?;
+        // 部分供应商有 getLogs 块范围限制：跨度递减重试
+        let (anchor, logs) = {
+            let mut span = 2_000u64;
+            loop {
+                let anchor = head.saturating_sub(span);
+                let filter = alloy::rpc::types::Filter::new()
+                    .address(POOL_ADDR)
+                    .event_signature(vec![
+                        IUniswapV2Pair::Sync::SIGNATURE_HASH,
+                        IUniswapV2Pair::Transfer::SIGNATURE_HASH,
+                    ])
+                    .from_block(anchor + 1)
+                    .to_block(head);
+                match provider.get_logs(&filter).await {
+                    Ok(logs) => break (anchor, logs),
+                    Err(e) if span > 400 => {
+                        println!("get_logs span={span} failed, halving: {e}");
+                        span /= 2;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+
+        // 锚定块初始化（reserves + totalSupply 同块锚定）
+        let mut pool = UniswapV2Pool::new(POOL_ADDR)
+            .init(BlockId::from(anchor), provider.clone())
+            .await?;
+        assert!(pool.total_supply > U256::ZERO);
+
+        // 逐条回放真实事件
+        let mut sync_count = 0usize;
+        let mut transfer_count = 0usize;
+        for log in &logs {
+            let action = pool.sync(log)?;
+            assert_eq!(
+                action,
+                SyncAction::None,
+                "unexpected Resync during replay at block {:?}",
+                log.block_number
+            );
+            if log.topics()[0] == IUniswapV2Pair::Sync::SIGNATURE_HASH {
+                sync_count += 1;
+            } else {
+                transfer_count += 1;
+            }
+        }
+        println!(
+            "replayed {sync_count} Sync + {transfer_count} LP Transfer events over (block {anchor}, {head}]"
+        );
+        assert!(transfer_count > 0, "no LP Transfer events in range; pick an active pair");
+
+        // 回放结果与链上最新状态逐 wei 对比
+        let reserves = pair.getReserves().call().await?;
+        let chain_supply = pair.totalSupply().call().await?;
+        assert_eq!(
+            pool.reserve_0,
+            reserves.reserve0.to::<u128>(),
+            "reserve_0 drift after replay"
+        );
+        assert_eq!(
+            pool.reserve_1,
+            reserves.reserve1.to::<u128>(),
+            "reserve_1 drift after replay"
+        );
+        assert_eq!(pool.total_supply, chain_supply, "total_supply drift after replay");
+
+        // 回放后的状态上做一次 simulate_burn（0.1% 份额）验证可用性
+        let lp = pool.total_supply / U256::from(1_000u16);
+        let (a0, a1) = pool.simulate_burn(lp)?;
+        assert!(a0 > U256::ZERO && a1 > U256::ZERO);
+        println!("simulate_burn(0.1%) = ({a0}, {a1})");
+        Ok(())
+    }
+
+    // ---------- 主网 fork 对照测试（验收 6.2） ----------
+    //
+    // 需要 anvil + ETHEREUM_PROVIDER：
+    //   PATH=~/.foundry/bin:$PATH ETHEREUM_PROVIDER=<rpc> \
+    //     cargo test --lib uniswap_v2::tests_burn -- --ignored --nocapture
+
+    async fn anvil_rpc(
+        url: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> eyre::Result<serde_json::Value> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let response = reqwest::Client::new()
+            .post(url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        if let Some(error) = response.get("error") {
+            eyre::bail!("anvil {method} failed: {error}");
+        }
+        Ok(response
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    fn hex_addr(value: Address) -> String {
+        format!("0x{}", alloy::hex::encode(value.as_slice()))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires anvil and ETHEREUM_PROVIDER"]
+    async fn test_simulate_burn_matches_onchain_burn_on_fork() -> eyre::Result<()> {
+        dotenv::dotenv().ok();
+        let rpc = std::env::var("ETHEREUM_PROVIDER")?;
+
+        // 保证 anvil 可被找到（默认安装于 ~/.foundry/bin）
+        if let Ok(home) = std::env::var("HOME") {
+            if let Ok(cur) = std::env::var("PATH") {
+                let foundry_bin = format!("{home}/.foundry/bin");
+                if !cur.contains(&foundry_bin) {
+                    std::env::set_var("PATH", format!("{foundry_bin}:{cur}"));
+                }
+            }
+        }
+
+        let anvil = alloy_node_bindings::Anvil::new().fork(rpc).spawn();
+        let url = anvil.endpoint_url().to_string();
+        let provider = alloy::providers::ProviderBuilder::new().connect_http(anvil.endpoint_url());
+
+        sol! {
+            #[sol(rpc)]
+            contract IV2PairFork {
+                function transfer(address to, uint256 value) external returns (bool);
+                function burn(address to) external;
+                function balanceOf(address) external view returns (uint256);
+                function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+                function totalSupply() external view returns (uint256);
+                event Transfer(address indexed from, address indexed to, uint256 value);
+                // 真实 v2-core Burn 事件为 4 参数（topic0 = 0xdccd412f…）
+                event Burn(address indexed sender, uint256 amount0, uint256 amount1, address indexed to);
+            }
+        }
+
+        let pair = IV2PairFork::new(POOL_ADDR, provider.clone());
+        let fork_block = provider.get_block_number().await?;
+        println!("forked at block {fork_block}");
+
+        // 本地池子初始化（batch 合约 7 元组，与 reserves 同块锚定）
+        let pool = UniswapV2Pool::new(POOL_ADDR)
+            .init(BlockId::from(fork_block), provider.clone())
+            .await?;
+        assert!(pool.total_supply > U256::ZERO);
+        let init_supply = pool.total_supply;
+
+        // LP 持有人：向新地址直接注入 LP 余额。UniswapV2Pair 继承 UniswapV2ERC20，
+        // 存储布局：slot 0 = totalSupply，slot 1 = balanceOf 映射，slot 2 = allowance。
+        // 注入槽位：`keccak256(abi.encode(holder, 1))`。避免依赖历史 Transfer
+        // 日志寻找持有人——公共 fork RPC 通常没有 archive 权限。
+        // 注入不改变 totalSupply：burn 数学用真实 totalSupply，lp ≤ supply 仍成立。
+        let holder = address!("4444444444444444444444444444444444444444");
+        let granted = init_supply / U256::from(2u8);
+        let balance_slot = alloy::primitives::keccak256(<(
+            Address,
+            U256,
+        ) as SolValue>::abi_encode(&(holder, U256::from(1u8))));
+        anvil_rpc(
+            &url,
+            "anvil_setStorageAt",
+            serde_json::json!([
+                hex_addr(POOL_ADDR),
+                format!("0x{}", alloy::hex::encode(balance_slot)),
+                format!("0x{}", alloy::hex::encode(granted.to_be_bytes::<32>()))
+            ]),
+        )
+        .await?;
+
+        let holder_balance = pair.balanceOf(holder).call().await?;
+        assert_eq!(holder_balance, granted, "LP balance injection failed");
+
+        // impersonate + gas
+        anvil_rpc(
+            &url,
+            "anvil_impersonateAccount",
+            serde_json::json!([hex_addr(holder)]),
+        )
+        .await?;
+        anvil_rpc(
+            &url,
+            "anvil_setBalance",
+            serde_json::json!([hex_addr(holder), "0xde0b6b3a7640000"]),
+        )
+        .await?;
+
+        // 两个场景：小额、大额（持有人余额的 99%）
+        for lp_amount in [
+            U256::from(10u64).pow(U256::from(12)),
+            granted * U256::from(99u8) / U256::from(100u8),
+        ] {
+            if lp_amount.is_zero() || lp_amount > init_supply {
+                continue;
+            }
+
+            // 本地状态快照（fork 上无外部交易，transfer 前后 reserves/supply 不变）
+            let reserves = pair.getReserves().call().await?;
+            let supply_now = pair.totalSupply().call().await?;
+            let mut local = pool.clone();
+            local.reserve_0 = reserves.reserve0.to::<u128>();
+            local.reserve_1 = reserves.reserve1.to::<u128>();
+            local.total_supply = supply_now;
+
+            // 链上执行：LP.transfer(pair, lp) → pair.burn(holder)
+            let transfer_data =
+                IV2PairFork::transferCall { to: POOL_ADDR, value: lp_amount }.abi_encode();
+            let hash: String = anvil_rpc(
+                &url,
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": hex_addr(holder),
+                    "to": hex_addr(POOL_ADDR),
+                    "data": format!("0x{}", alloy::hex::encode(&transfer_data)),
+                    "gas": "0x1e8480",
+                }]),
+            )
+            .await?
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or(eyre::eyre!("eth_sendTransaction returned non-string"))?;
+            let hash: alloy::primitives::B256 = hash.parse()?;
+            // anvil 自动出块，但收据查询偶发竞态：轮询等待
+            let mut receipt = None;
+            for _ in 0..20 {
+                if let Some(r) = provider.get_transaction_receipt(hash).await? {
+                    receipt = Some(r);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            let transfer_receipt = receipt.ok_or(eyre::eyre!("transfer receipt missing"))?;
+            assert!(
+                transfer_receipt.status(),
+                "transfer tx reverted: {hash}"
+            );
+
+            // pair.burn() 销毁的是 pair 的**全部** LP 余额（含历史误转 dust），
+            // 对照口径以转账后 pair 实际持有的 LP 数量为准
+            let effective_lp = pair.balanceOf(POOL_ADDR).call().await?;
+            assert!(effective_lp >= lp_amount);
+
+            let burn_data = IV2PairFork::burnCall { to: holder }.abi_encode();
+            let hash: String = anvil_rpc(
+                &url,
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": hex_addr(holder),
+                    "to": hex_addr(POOL_ADDR),
+                    "data": format!("0x{}", alloy::hex::encode(&burn_data)),
+                    "gas": "0x1e8480",
+                }]),
+            )
+            .await?
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or(eyre::eyre!("eth_sendTransaction returned non-string"))?;
+            let hash: alloy::primitives::B256 = hash.parse()?;
+            let mut receipt = None;
+            for _ in 0..20 {
+                if let Some(r) = provider.get_transaction_receipt(hash).await? {
+                    receipt = Some(r);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            let receipt = receipt.ok_or(eyre::eyre!("burn receipt missing"))?;
+            assert!(receipt.status(), "burn tx reverted: {hash}");
+
+            // 链上真实 burn 输出来自 Burn 事件
+            let mut onchain = None;
+            let logs = receipt.inner.logs();
+            println!("burn receipt: status={} logs={}", receipt.status(), logs.len());
+            for log in logs {
+                match IV2PairFork::Burn::decode_log(&log.inner) {
+                    Ok(ev) => {
+                        onchain = Some((ev.amount0, ev.amount1));
+                        break;
+                    }
+                    Err(e) => println!("log decode: {e}"),
+                }
+            }
+            let (onchain0, onchain1) =
+                onchain.ok_or(eyre::eyre!("Burn event not found in receipt"))?;
+
+            // 对照口径：burn() 在计算份额前会先执行 _mintFee（k 增长的协议费
+            // LP 铸造，收据中的 LP Transfer(0, feeTo, x) 即它），且 _burn 在
+            // 计算之后才扣减 supply ⇒ 计算时 supply = burn 后 supply + effective_lp。
+            // reserves 在计算时与刷新值一致（fee mint 不动 token 余额，fork 上
+            // 无外部交易）。
+            let chain_supply_after = pair.totalSupply().call().await?;
+            local.total_supply = chain_supply_after + effective_lp;
+            let (local0, local1) = local.simulate_burn(effective_lp)?;
+
+            println!(
+                "lp={lp_amount} effective_lp={effective_lp} supply_at_compute={chain_supply_after}+{effective_lp} local=({local0},{local1}) onchain=({onchain0},{onchain1})"
+            );
+            assert_eq!(local0, onchain0, "amount0 mismatch for lp={effective_lp}");
+            assert_eq!(local1, onchain1, "amount1 mismatch for lp={effective_lp}");
+        }
 
         Ok(())
     }
