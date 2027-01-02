@@ -15,11 +15,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, instrument};
 
+use crate::core::{
+    error::AMMError,
+    Token,
+};
 use crate::amms::{
     amm::AMM,
-    error::AMMError,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    Token,
 };
 
 use super::{CaliberPropPool, ICaliberPropAMM};
@@ -417,14 +419,14 @@ where
 // 单槽读取 helper
 // ============================================================================
 
-/// 读取单个存储槽（经 [`crate::amms::evm_storage`] 的 `eth_call` bulk-SLOAD，
+/// 读取单个存储槽（经 [`crate::core::evm_storage`] 的 `eth_call` bulk-SLOAD，
 /// 官方 WS 网关可用；不依赖 `eth_getStorageAt`）。
 async fn get_storage_at<N, P>(provider: &P, address: Address, slot: B256) -> Result<B256, AMMError>
 where
     N: Network,
     P: Provider<N>,
 {
-    let values = crate::amms::evm_storage::storage_slots_at::<N, P>(
+    let values = crate::core::evm_storage::storage_slots_at::<N, P>(
         provider,
         address,
         &[slot],

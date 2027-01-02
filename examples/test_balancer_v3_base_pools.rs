@@ -7,8 +7,9 @@ use alloy::{
     rpc::client::ClientBuilder,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     balancer_v3::{BalancerV3Factory, BalancerV3Pool, BalancerV3PoolType},
 };
 

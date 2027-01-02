@@ -1,4 +1,4 @@
-//! 模拟走步观测（`amms::amms::sim_stats`）自证测试。
+//! 模拟走步观测（`amms::core::sim_stats`）自证测试。
 //!
 //! 构造两种形状的 V4 池，验证「per-sim 步数 / 跨空 word 数 / 耗时」在快照里可见：
 //!
@@ -24,11 +24,11 @@ use alloy::primitives::{
     aliases::{I24, U24},
     Address, U256,
 };
-use amms::amms::amm::AutomatedMarketMaker;
-use amms::amms::sim_stats::{self, PoolSimStat};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::core::sim_stats::{self, PoolSimStat};
 use amms::amms::uniswap_v4::IPoolManager::PoolKey;
 use amms::amms::uniswap_v4::UniswapV4Pool;
-use amms::amms::Token;
+use amms::core::Token;
 use uniswap_v3_math::tick_math::get_sqrt_ratio_at_tick;
 
 const MANAGER: Address = address!("0000000000000000000000000000000000000abc");

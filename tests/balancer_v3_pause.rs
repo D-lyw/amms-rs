@@ -1,8 +1,11 @@
 use alloy::{eips::BlockId, primitives::Address, providers::ProviderBuilder};
-use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
-    balancer_v3::{BalancerV3Error, BalancerV3Factory, BalancerV3Pool, BalancerV3PoolType},
+use amms::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
+};
+use amms::amms::{
+    amm::AMM,
+    balancer_v3::{BalancerV3Error, BalancerV3Factory, BalancerV3Pool, BalancerV3PoolType},
 };
 use std::str::FromStr;
 

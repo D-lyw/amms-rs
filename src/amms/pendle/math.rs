@@ -4,7 +4,7 @@
 //! ln/exp 使用 LogExpMath 定点多项式实现，保证 1 wei 精度。
 
 use super::log_exp;
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use alloy::primitives::{I256, U256};
 
 // ── 常量 ────────────────────────────────────────────────────────────────

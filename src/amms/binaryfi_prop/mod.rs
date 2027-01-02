@@ -242,11 +242,13 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     Token,
 };
+use crate::amms::amm::AMM;
 
 mod types;
 pub use types::*;
@@ -3415,7 +3417,7 @@ fn enrich_batch_update_log_data(input: &[u8], log_data: &LogData) -> Option<LogD
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amms::Token;
+    use crate::core::Token;
 
     fn u(v: u128) -> U256 {
         U256::from(v)

@@ -26,7 +26,7 @@
 //! # 使用方式
 //!
 //! ```ignore
-//! amms::amms::liquidity_gate::set_force_retain(dust_addresses);
+//! amms::core::liquidity_gate::set_force_retain(dust_addresses);
 //! // 之后才调用 StateSpaceBuilder::sync()
 //! ```
 
@@ -134,9 +134,9 @@ mod tests {
     fn force_retain_bypasses_v3_liquidity_threshold() {
         let _guard = TEST_LOCK.lock().unwrap();
 
-        use crate::amms::amm::AutomatedMarketMaker;
+        use crate::core::amm::AutomatedMarketMaker;
         use crate::amms::uniswap_v3::UniswapV3Pool;
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let pool_addr = addr(9);
         let mut pool = UniswapV3Pool::new(pool_addr);

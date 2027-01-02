@@ -17,12 +17,12 @@ use uniswap_v3_math::swap_math::compute_swap_step;
 use uniswap_v3_math::tick_bitmap::next_initialized_tick_within_one_word;
 use uniswap_v3_math::tick_math::{MAX_SQRT_RATIO, MAX_TICK, MIN_SQRT_RATIO, MIN_TICK};
 
-use crate::amms::amm::{AutomatedMarketMaker, SyncAction};
-use crate::amms::consts::{MPFR_T_PRECISION, U256_1};
-use crate::amms::error::AMMError;
+use crate::core::{amm::AutomatedMarketMaker, amm::SyncAction};
+use crate::core::consts::{MPFR_T_PRECISION, U256_1};
+use crate::core::error::AMMError;
 use crate::amms::uniswap_v3::{compress_tick, Info, UniswapV3Error};
 use crate::amms::uniswap_v4::lense::{get_liquidity_slot, get_pool_state_slot};
-use crate::amms::Token;
+use crate::core::Token;
 use ICLPoolManager::ICLPoolManagerInstance;
 
 use rug::ops::Pow;
@@ -160,7 +160,7 @@ impl AutomatedMarketMaker for PancakeInfinityPool {
     fn has_sufficient_liquidity(&self) -> bool {
         // 使用方注册的强制保留池（低流动性 dust 池）：直接放行，不走阈值判定。
         // PancakeInfinity 用 pool_id 前 20 字节作为虚拟地址（见本 impl 的 address()）。
-        if crate::amms::liquidity_gate::is_force_retained(&self.address()) {
+        if crate::core::liquidity_gate::is_force_retained(&self.address()) {
             return true;
         }
         // Dynamic liquidity threshold based on token decimals
@@ -298,7 +298,7 @@ impl AutomatedMarketMaker for PancakeInfinityPool {
         if amount_in.is_zero() {
             return Ok(U256::ZERO);
         }
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "pancake_infinity",
             self.token_a.chain_id,
             amount_in,
@@ -441,7 +441,7 @@ impl AutomatedMarketMaker for PancakeInfinityPool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_out(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_out(
             "pancake_infinity",
             self.token_a.chain_id,
             amount_out,

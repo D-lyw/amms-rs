@@ -17,12 +17,13 @@ use alloy::{
 use std::collections::HashMap;
 use tracing::warn;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
     evm_storage::storage_slots_at_chunked,
     IERC20,
 };
+use crate::amms::amm::AMM;
 
 use super::types::{
     decode_stelaxis_lane, stelaxis_lane_slot, IStelaxisOracle, IStelaxisVenue, StelaxisLaneState,

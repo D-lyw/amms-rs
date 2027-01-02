@@ -2,7 +2,7 @@ use super::{
     DexReservesResolver, FluidDexPool, FluidDexT1, LogOperate, FLUID_DEX_RESOLVER,
     FLUID_LIQUIDITY_LAYER,
 };
-use crate::amms::amm::AutomatedMarketMaker;
+use crate::core::amm::AutomatedMarketMaker;
 use alloy::{
     eips::BlockId,
     network::Ethereum,

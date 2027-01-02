@@ -4,7 +4,7 @@ use crate::amms::{
     uniswap_v4::UniswapV4Error,
 };
 
-use super::{erc_4626::ERC4626VaultError, uniswap_v2::UniswapV2Error, uniswap_v3::UniswapV3Error};
+use crate::amms::{erc_4626::ERC4626VaultError, uniswap_v2::UniswapV2Error, uniswap_v3::UniswapV3Error};
 use alloy::{
     primitives::{Address, FixedBytes},
     transports::TransportErrorKind,

@@ -17,14 +17,15 @@ use crate::amms::aerodrome_slipstream::pool::FEE_MODULE_GLOBALS;
 use crate::amms::aerodrome_slipstream::pool::{
     DynamicFeeConfig, FeeModuleGlobals, GetAerodromeSlipstreamFeeConfigBatchRequest,
 };
-use crate::amms::amm::{AutomatedMarketMaker, AMM};
+use crate::core::amm::AutomatedMarketMaker;
+use crate::amms::amm::AMM;
 use crate::amms::balancer_v2::BalancerV2Pool;
 use crate::amms::balancer_v3::BalancerV3Pool;
 use crate::amms::binaryfi_prop::{BinaryFiPropPool, Snapshot};
 use crate::amms::curve_ng::{CurveNGFactory, ICurveNGStableSwap};
 use crate::amms::elfomo_prop::types::OrderbookSnapshot;
 use crate::amms::elfomo_prop::ElfomoFiPropPool;
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use crate::amms::fluid_dex::{
     DexReservesResolver, FluidDexPeriodicSnapshot, FluidDexPool, FluidDexT1, FluidLiquidity,
     ICenterPrice, IFluidLiquidityResolver, PoolWithReserves, FLUID_DEX_RESOLVER,

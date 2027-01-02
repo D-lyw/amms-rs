@@ -1,10 +1,11 @@
 use std::{collections::HashMap, marker::PhantomData};
 
 use super::{AMMFilter, FilterStage};
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 use alloy::{
     network::Network,
     primitives::{Address, U256},
@@ -18,7 +19,7 @@ use WethValueInPools::{PoolInfo, PoolInfoReturn};
 sol! {
     #[sol(rpc)]
     WethValueInPoolsBatchRequest,
-    "src/amms/abi/WethValueInPoolsBatchRequest.json"
+    "src/core/abi/WethValueInPoolsBatchRequest.json"
 }
 
 pub struct ValueFilter<const CHUNK_SIZE: usize, N, P>

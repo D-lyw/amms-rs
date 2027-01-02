@@ -7,10 +7,11 @@
 use alloy::{eips::BlockId, network::Network, primitives::U256, providers::Provider};
 use tracing::warn;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 
 use super::types::{
     bopamm_lane_base, bopamm_slot_plus, decode_bopamm_book, IBopAmmErc20, IBopAmmPricing,

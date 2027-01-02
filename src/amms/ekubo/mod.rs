@@ -93,8 +93,8 @@ mod tests {
 
     #[test]
     fn test_simulate_swap_mut_advances_local_pool_state() {
-        use crate::amms::amm::AutomatedMarketMaker;
-        use crate::amms::Token;
+        use crate::core::amm::AutomatedMarketMaker;
+        use crate::core::Token;
 
         let token0 = alloy::primitives::address!("0000000000000000000000000000000000000001");
         let token1 = alloy::primitives::address!("0000000000000000000000000000000000000002");

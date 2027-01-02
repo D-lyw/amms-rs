@@ -10,9 +10,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::{address, Address, B256, U256};
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    metric_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::metric_prop::{
         provider::{MetricPriceProvider, MetricPriceProviderModel, MetricPriceProviderV1Config},
         quote::quote_for_pool,
         reconcile::advance_target_block_time,
@@ -22,8 +21,7 @@ use amms::amms::{
             METRIC_COMPRESSED_ORACLE,
         },
         MetricPropPool,
-    },
-};
+    };
 
 const POOL: Address = address!("0x2639728C2d03f382ef864CE8Af77A70A41956C6c");
 const TOKEN0: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");

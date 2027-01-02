@@ -14,18 +14,17 @@ use alloy::{
     providers::{Provider, ProviderBuilder, WsConnect},
     rpc::types::Block,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        erc_4626::ERC4626Vault,
-        fluid_dex::{FluidDexPool, FLUID_DEX_RESOLVER},
-        pancake_v3::PancakeV3Pool,
-        sushi_v2::SushiV2Pool,
-        uniswap_v2::UniswapV2Pool,
-        uniswap_v3::UniswapV3Pool,
-    },
-    state_space::{StateSpaceBuilder, StateSpaceManager},
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    erc_4626::ERC4626Vault,
+    fluid_dex::{FluidDexPool, FLUID_DEX_RESOLVER},
+    pancake_v3::PancakeV3Pool,
+    sushi_v2::SushiV2Pool,
+    uniswap_v2::UniswapV2Pool,
+    uniswap_v3::UniswapV3Pool,
 };
+use amms::state_space::{StateSpaceBuilder, StateSpaceManager};
 use futures::StreamExt;
 
 #[derive(serde::Deserialize)]

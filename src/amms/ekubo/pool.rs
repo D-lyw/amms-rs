@@ -5,8 +5,9 @@
 
 use super::math;
 use super::types::{parse_position_updated_log0, parse_swap_event_log0, EkuboPoolKey, TickInfo};
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::MPFR_T_PRECISION,
     error::AMMError,
     Token,

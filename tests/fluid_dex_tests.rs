@@ -4,10 +4,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    fluid_dex::{FluidDexPool, FLUID_DEX_RESOLVER},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::fluid_dex::{FluidDexPool, FLUID_DEX_RESOLVER};
 use eyre::Result;
 use std::env;
 

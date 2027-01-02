@@ -24,11 +24,13 @@
 //! `getTotalCollateral()` which may be unavailable after contract upgrades.
 //! The formulas exactly match the on-chain contract implementation.
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     float::q64_to_float,
 };
+use crate::amms::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,

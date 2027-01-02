@@ -6,10 +6,8 @@ use alloy::{
     sol,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    balancer_v3::{BalancerV3Pool, BalancerV3PoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::balancer_v3::{BalancerV3Pool, BalancerV3PoolType};
 use std::str::FromStr;
 
 sol! {

@@ -1,14 +1,18 @@
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_POOL_RESERVE, MPFR_T_PRECISION, U128_0X10000000000000000, U256_100000},
     error::AMMError,
-    factory::{AutomatedMarketMakerFactory, DiscoverySync},
     fot,
+    Token,
+};
+use crate::amms::{
+    amm::AMM,
+    factory::{AutomatedMarketMakerFactory, DiscoverySync},
     uniswap_v2::{
         div_uu, IGetUniswapV2PoolDataBatchRequestInstance, IUniswapV2Factory, IUniswapV2Pair,
         UniswapV2Factory,
     },
-    Token,
 };
 use alloy::{
     eips::BlockId,

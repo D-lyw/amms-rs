@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::amms::amm::{AutomatedMarketMaker, SyncAction};
-use crate::amms::error::AMMError;
+use crate::core::{amm::AutomatedMarketMaker, amm::SyncAction};
+use crate::core::error::AMMError;
 use crate::amms::uniswap_v3::{compress_tick, Info, UniswapV3Error};
 use crate::amms::uniswap_v4::IPoolManager::{swapCall, IPoolManagerCalls, PoolKey};
 use alloy::primitives::{keccak256, Bytes, I256, U160};
@@ -15,10 +15,10 @@ use alloy::{
     sol,
 };
 
-use crate::amms::consts::{
+use crate::core::consts::{
     MAX_LIQUIDITY_DISTANCE_WORDS, MAX_SIM_EMPTY_WORDS, MIN_V3_LIQUIDITY, MPFR_T_PRECISION, U256_1,
 };
-use crate::amms::Token;
+use crate::core::Token;
 use rug::ops::Pow;
 use rug::Float;
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,7 @@ sol! {
 sol! {
     #[sol(rpc)]
     GetV4LitePoolStateBatchRequest,
-    "src/amms/abi/GetV4LitePoolStateBatchRequest.json",
+    "src/core/abi/GetV4LitePoolStateBatchRequest.json",
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -357,7 +357,7 @@ impl AutomatedMarketMaker for UniswapV4Pool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_out(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_out(
             "uniswap_v4",
             self.token_a.chain_id,
             amount_out,
@@ -433,7 +433,7 @@ impl AutomatedMarketMaker for UniswapV4Pool {
 
             // Get the next sqrt price from the input amount
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV4Error::from)?;
 
             // Target spot price
@@ -548,7 +548,7 @@ impl AutomatedMarketMaker for UniswapV4Pool {
     fn has_sufficient_liquidity(&self) -> bool {
         // 使用方注册的强制保留池（低流动性 dust 池）：直接放行，不走阈值判定。
         // V4 用 pool_id 前 20 字节作为虚拟地址（见本 impl 的 address()）。
-        if crate::amms::liquidity_gate::is_force_retained(&self.address()) {
+        if crate::core::liquidity_gate::is_force_retained(&self.address()) {
             return true;
         }
         // Dynamic liquidity threshold based on token decimals
@@ -795,7 +795,7 @@ impl UniswapV4Pool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "uniswap_v4",
             self.token_a.chain_id,
             amount_in,
@@ -829,15 +829,15 @@ impl UniswapV4Pool {
         let mut crossed_empty_words: i32 = 0;
 
         // ---- tick 跨度表：逐 word 跳步（与原算术逐位等价，见 `tick_span_table` 模块文档）----
-        let span_enabled = crate::amms::tick_span_table::enabled();
-        let mut span_key = crate::amms::tick_span_table::RunKey::new(
+        let span_enabled = crate::core::tick_span_table::enabled();
+        let mut span_key = crate::core::tick_span_table::RunKey::new(
             &self.tick_bitmap,
             zero_for_one,
             self.tick_spacing,
             current_state.liquidity,
             fee_pips,
         );
-        let mut span_recorder = crate::amms::tick_span_table::Recorder::new(span_enabled);
+        let mut span_recorder = crate::core::tick_span_table::Recorder::new(span_enabled);
         let mut span_jump_checked = false;
 
         while current_state.amount_specified_remaining != I256::ZERO
@@ -880,7 +880,7 @@ impl UniswapV4Pool {
             }
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -970,7 +970,7 @@ impl UniswapV4Pool {
                     span_key,
                     tick_before,
                     sqrt_before,
-                    crate::amms::tick_span_table::SpanStep {
+                    crate::core::tick_span_table::SpanStep {
                         end_tick: current_state.tick,
                         end_sqrt: current_state.sqrt_price_x_96,
                         amount_in: step.amount_in,
@@ -982,11 +982,11 @@ impl UniswapV4Pool {
                 );
                 if span_chainable {
                     if !span_jump_checked
-                        && crossed_empty_words >= crate::amms::tick_span_table::GATE_EMPTY_WORDS
+                        && crossed_empty_words >= crate::core::tick_span_table::GATE_EMPTY_WORDS
                         && current_state.liquidity >= MIN_V3_LIQUIDITY
                     {
                         span_jump_checked = true;
-                        if let Some(span_jump) = crate::amms::tick_span_table::try_jump(
+                        if let Some(span_jump) = crate::core::tick_span_table::try_jump(
                             &self.tick_bitmap,
                             span_key,
                             current_state.tick,
@@ -1016,7 +1016,7 @@ impl UniswapV4Pool {
                     span_jump_checked = false;
                 }
                 if current_state.liquidity != span_key.liquidity {
-                    span_key = crate::amms::tick_span_table::RunKey::new(
+                    span_key = crate::core::tick_span_table::RunKey::new(
                         &self.tick_bitmap,
                         zero_for_one,
                         self.tick_spacing,
@@ -1127,7 +1127,7 @@ mod test {
     use super::*;
     use crate::amms::uniswap_v4::lense::{get_liquidity_slot, get_pool_state_slot};
     use crate::amms::uniswap_v4::IPoolManager::IPoolManagerInstance;
-    use crate::amms::Token;
+    use crate::core::Token;
     use dotenv::dotenv;
 
     use alloy::sol_types::SolValue;

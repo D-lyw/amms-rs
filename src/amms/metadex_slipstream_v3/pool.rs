@@ -36,15 +36,19 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, Duration};
 
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
+    error::AMMError,
+    fot,
+    Token,
+};
 use crate::amms::{
     aerodrome_slipstream::pool::{
         AerodromeSlipstreamPool, DynamicFeeConfig, Observation, TickInfo,
     },
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
-    error::AMMError,
-    fot,
+    amm::AMM,
     uniswap_v3::{tick_to_word, GetUniswapV3PoolTickBitmapBatchRequest},
-    Token,
 };
 use uniswap_v3_math::tick_math::{MAX_TICK, MIN_TICK};
 
@@ -70,14 +74,14 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetMetadexSlipstreamV3PoolDataBatchRequest,
-    "src/amms/abi/GetMetadexSlipstreamV3PoolDataBatchRequest.json"
+    "src/core/abi/GetMetadexSlipstreamV3PoolDataBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetMetadexSlipstreamV3PoolTickDataBatchRequest,
-    "src/amms/abi/GetMetadexSlipstreamV3PoolTickDataBatchRequest.json"
+    "src/core/abi/GetMetadexSlipstreamV3PoolTickDataBatchRequest.json"
 );
 
 sol! {

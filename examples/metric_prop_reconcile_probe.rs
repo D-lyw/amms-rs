@@ -16,8 +16,9 @@ use alloy::{
     primitives::{Address, U256},
     providers::{Provider, ProviderBuilder},
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     metric_prop::{quote::quote_for_pool, MetricPropPool},
 };
 use amms::state_space::{sync_services::reconcile_metric_pools_once, StateSpace};

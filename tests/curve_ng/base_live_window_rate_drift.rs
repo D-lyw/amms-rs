@@ -6,8 +6,9 @@ use alloy::{
     rpc::types::{Filter, Log},
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     curve_ng::{CurveNGPool, CurveNGPoolType, ICurveNGPool, ICurveNGStableSwap},
 };
 use eyre::{eyre, Result};

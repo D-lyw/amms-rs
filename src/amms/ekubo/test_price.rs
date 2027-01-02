@@ -1,9 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use crate::amms::{
-        amm::AutomatedMarketMaker,
-        ekubo::{EkuboPool, EkuboPoolKey},
-    };
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::ekubo::{EkuboPool, EkuboPoolKey};
     use alloy::{
         eips::BlockId,
         primitives::{address, Address, U256},

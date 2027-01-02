@@ -3,7 +3,8 @@
 //! These tests verify the exact-out simulation logic for ERC4626 vaults.
 
 use alloy::primitives::{Address, U256};
-use amms::amms::{amm::AutomatedMarketMaker, erc_4626::ERC4626Vault};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::erc_4626::ERC4626Vault;
 
 // Test vault addresses
 const SDAI_VAULT: Address = alloy::primitives::address!("83F20F44975D03b1b09e64809B757c47f942BEeA");

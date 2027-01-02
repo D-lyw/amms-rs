@@ -3,10 +3,8 @@ use alloy::{
     primitives::U256,
     providers::{Provider, ProviderBuilder},
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_ng::{CurveNGPool, CurveNGPoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType};
 use eyre::Result;
 
 use crate::common::{amounts::sample_amounts, rpc::provider_url};

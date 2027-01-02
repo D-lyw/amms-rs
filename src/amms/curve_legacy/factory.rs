@@ -7,8 +7,9 @@ use super::types::{
     CurveLegacyBatchInitContext, CurveLegacyBatchInitHints, CurveLegacyBatchPrefetch,
     CurveLegacyPool, CurveLegacyPoolType,
 };
-use crate::amms::amm::{AutomatedMarketMaker, AMM};
-use crate::amms::error::AMMError;
+use crate::core::amm::AutomatedMarketMaker;
+use crate::amms::amm::AMM;
+use crate::core::error::AMMError;
 use crate::amms::factory::{AutomatedMarketMakerFactory, DiscoverySync};
 use alloy::{
     eips::BlockId,
@@ -80,7 +81,7 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetCurveLegacyPoolDataBatchRequest,
-    "src/amms/abi/GetCurveLegacyPoolDataBatchRequest.json"
+    "src/core/abi/GetCurveLegacyPoolDataBatchRequest.json"
 );
 
 use GetCurveLegacyPoolDataBatchRequest::PoolInput;

@@ -32,13 +32,12 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        caliber_prop::{CaliberPropPool, ICaliberPropAMM},
-    },
-    state_space::StateSpaceBuilder,
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    caliber_prop::{CaliberPropPool, ICaliberPropAMM},
 };
+use amms::state_space::StateSpaceBuilder;
 use eyre::Result;
 use std::env;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -200,14 +199,14 @@ where
         token_y,
         created_block: 0,
         last_synced_block: 0,
-        token_a: amms::amms::Token {
+        token_a: amms::core::Token {
             address: token_a,
             decimals: decimals_a,
             symbol: symbol_a.clone(),
             chain_id,
             fot_tax: None,
         },
-        token_b: amms::amms::Token {
+        token_b: amms::core::Token {
             address: token_b,
             decimals: decimals_b,
             symbol: symbol_b.clone(),

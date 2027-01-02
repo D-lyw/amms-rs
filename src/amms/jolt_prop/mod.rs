@@ -19,10 +19,12 @@ use alloy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 
 pub mod batch;
 pub mod factory;

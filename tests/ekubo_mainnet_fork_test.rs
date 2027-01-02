@@ -13,10 +13,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    ekubo::{EkuboPool, EkuboPoolKey, PoolConfig},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::ekubo::{EkuboPool, EkuboPoolKey, PoolConfig};
 use eyre::Result;
 use std::env;
 

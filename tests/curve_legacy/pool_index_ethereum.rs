@@ -5,10 +5,8 @@ use alloy::{
     primitives::{address, Address},
     providers::{Provider, ProviderBuilder},
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_legacy::{CurveLegacyPool, CurveLegacyPoolType};
 use eyre::Result;
 
 #[derive(Clone, Copy)]

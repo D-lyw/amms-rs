@@ -22,15 +22,16 @@ use alloy::{
     sol_types::SolValue,
     transports::layers::RetryBackoffLayer,
 };
-use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
-    binaryfi_prop::{
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
+};
+use amms::amms::binaryfi_prop::{
         enrich_update_log_data, BinaryFiPropPool, GetBinaryFiPropStateBatchRequest, Snapshot,
         BINARYFI_ASSET_COUNT, BINARYFI_ENGINE_ADDRESS, BINARYFI_POOL_ADDRESS,
         BINARYFI_ROUTER_ADDRESS, BINARYFI_SWAP_EVENT, BINARYFI_UPDATE_EVENT,
         BINARYFI_VAULT_ADDRESS,
-    },
-};
+    };
 
 const TRANSFER_EVENT: B256 =
     b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");

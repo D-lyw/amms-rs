@@ -81,7 +81,7 @@ async fn load_pool_from_factory<P: alloy::providers::Provider<alloy::network::Et
 /// 导致模拟按 gross 记账，产出 20 笔必然 revert 的「虚假机会」。
 #[test]
 fn test_simulate_swap_fot_tax_in_out() {
-    use crate::amms::fot::{self, FotTaxType};
+    use crate::core::fot::{self, FotTaxType};
 
     let pool_addr = Address::repeat_byte(0x99);
     let base = Address::repeat_byte(0xaa); // 非税币（6 dp）

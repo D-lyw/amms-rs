@@ -12,12 +12,13 @@ use alloy::{
     providers::Provider,
 };
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
     evm_storage::storage_slots_at_chunked,
     IERC20,
 };
+use crate::amms::amm::AMM;
 
 use super::types::{
     decode_kipseli_lane, decode_kipseli_tier_config, kipseli_lane_slot, kipseli_tier_call,

@@ -163,7 +163,7 @@ where
                 slots.push(bopamm_slot_plus(base, i));
             }
         }
-        let words = match super::super::amms::evm_storage::storage_slots_at::<N, P>(
+        let words = match super::super::core::evm_storage::storage_slots_at::<N, P>(
             provider,
             registry,
             &slots,

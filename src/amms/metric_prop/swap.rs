@@ -10,7 +10,7 @@
 
 use alloy::primitives::{Address, U256};
 
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 
 use super::arith::{div_ceil, isqrt, mul_div_ceil, mul_div_floor, ONE_X128, ONE_X64};
 use super::quote::quote_for_pool;

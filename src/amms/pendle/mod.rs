@@ -8,8 +8,9 @@ mod math;
 
 use math::*;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
 };
 use alloy::primitives::{address, I256};
@@ -85,7 +86,7 @@ sol! {
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetPendlePoolDataBatchRequest,
-    "src/amms/abi/GetPendlePoolDataBatchRequest.json",
+    "src/core/abi/GetPendlePoolDataBatchRequest.json",
 }
 
 // ── Multicall3 调用函数签名 ───────────────────────────────────────

@@ -2,13 +2,11 @@
 mod tests {
     use std::sync::Arc;
 
-    use crate::amms::{
-        amm::AutomatedMarketMaker,
-        pancake_v3::{
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::pancake_v3::{
             IPancakeV3FactoryExt::IPancakeV3FactoryExtInstance, IQuoterV2,
             IQuoterV2::IQuoterV2Instance, PancakeV3Pool,
-        },
-    };
+        };
     use alloy::{
         eips::BlockId,
         primitives::{address, aliases::U24, Address, U160, U256},

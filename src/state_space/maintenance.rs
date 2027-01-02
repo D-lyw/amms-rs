@@ -1,11 +1,12 @@
 use super::{StateSpace, StateSpaceManager};
 use crate::amms::aerodrome_slipstream::pool::GetAerodromeSlipstreamProbeBatchRequest;
-use crate::amms::amm::{AutomatedMarketMaker, SyncAction, Variant, AMM};
+use crate::core::{amm::AutomatedMarketMaker, amm::SyncAction};
+use crate::amms::{amm::Variant, amm::AMM};
 use crate::amms::curve_ng::{
     CurveNGFactory, CurveNGPool, GetCurveNGTriCryptoRuntimeDataBatchRequest,
     GetCurveNGTwoCryptoRuntimeDataBatchRequest, TriCryptoRuntimeData, TwoCryptoRuntimeData,
 };
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use crate::amms::metadex_basic::MetadexBasicPool;
 use crate::amms::metadex_slipstream_v3::MetadexSlipstreamV3Pool;
 use crate::amms::pancake_v3::GetPancakeV3PoolSlot0BatchRequest;
@@ -3478,7 +3479,7 @@ mod tests {
     /// 发单后立即纠错与 maintenance 覆盖对账两条通道全部饿死。
     #[test]
     fn resync_skips_block_watermark_gate_for_rawtx_driven_props() {
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let contract = address!("0x154586b2479b9a11e3d4db90024dc0e26f097312");
         let pair_id = B256::from([0x11u8; 32]);

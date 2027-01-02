@@ -8,29 +8,28 @@ use alloy::{
     rpc::types::eth::Log,
     sol_types::SolEvent,
 };
-use amms::{
-    amms::{
-        aerodrome_slipstream::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    aerodrome_slipstream::{
             AerodromeSlipstreamPool, ICLPool, ICLPoolFactory, ICustomFeeModule,
         },
-        aerodrome_v2::AerodromeV2Pool,
-        amm::{AutomatedMarketMaker, AMM},
-        balancer_v2::{self, BalancerV2Pool, BalancerV2PoolType},
-        balancer_v3::{self, BalancerV3Pool, BalancerV3PoolType},
-        curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
-        curve_ng::{CurveNGPool, CurveNGPoolType},
-        ekubo::{self, EkuboPool, EkuboPoolKey},
-        fluid_dex::{get_liquidity_layer, FluidDexPool},
-        pancake_v2::PancakeV2Pool,
-        pancake_v3::PancakeV3Pool,
-        sky::{SkyConverter, SkyConverterType},
-        sushi_v2::SushiV2Pool,
-        uniswap_v2::UniswapV2Pool,
-        uniswap_v3::UniswapV3Pool,
-        uniswap_v4::{IPoolManager, UniswapV4Pool},
-    },
-    state_space::StateSpace,
+    aerodrome_v2::AerodromeV2Pool,
+    amm::AMM,
+    balancer_v2::{self, BalancerV2Pool, BalancerV2PoolType},
+    balancer_v3::{self, BalancerV3Pool, BalancerV3PoolType},
+    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
+    curve_ng::{CurveNGPool, CurveNGPoolType},
+    ekubo::{self, EkuboPool, EkuboPoolKey},
+    fluid_dex::{get_liquidity_layer, FluidDexPool},
+    pancake_v2::PancakeV2Pool,
+    pancake_v3::PancakeV3Pool,
+    sky::{SkyConverter, SkyConverterType},
+    sushi_v2::SushiV2Pool,
+    uniswap_v2::UniswapV2Pool,
+    uniswap_v3::UniswapV3Pool,
+    uniswap_v4::{IPoolManager, UniswapV4Pool},
 };
+use amms::state_space::StateSpace;
 use eyre::Context;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;

@@ -4,11 +4,12 @@
 //! It is not a next-block quote: `apply_snapshot` clears the Titan quote
 //! identity until a fresh stateOverride frame arrives.
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
     evm_storage::storage_slots_at_chunked,
 };
+use crate::amms::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,

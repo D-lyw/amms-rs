@@ -94,11 +94,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::instrument;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     Token,
 };
+use crate::amms::amm::AMM;
 
 use self::ledger::{to_i128, CaliberSwapLedger, LedgerApply};
 use self::types::{CaliberLadderState, LadderPoint};
@@ -1544,7 +1546,7 @@ where
 /// [`CaliberSwapLedger::rebase`] 用的 `S` 完全一致，储备/pos 才不会被事件
 /// 账本已推进的新值打回，也不会出现"储备读块 A / ladder 读块 B"的漂移。
 ///
-/// 存储读取本身走 [`crate::amms::evm_storage`] 的 `eth_call` bulk-SLOAD
+/// 存储读取本身走 [`crate::core::evm_storage`] 的 `eth_call` bulk-SLOAD
 /// （官方 WS 网关只放行 `eth_call`、不开放 `eth_getStorageAt`；见该模块文档），
 /// 因此这里用**同一个** provider 取头，保证"钉的块"与"读的块"同源。
 pub(crate) async fn caliber_storage_head<N, P>(provider: &P) -> Result<u64, AMMError>
@@ -1719,7 +1721,7 @@ fn build_snapshot_from_slots(
 /// 读取单个 pair 的储备 + 原始 ladder + 精确报价参数。
 ///
 /// 存储布局见 `build_snapshot_from_slots`。10 个固定槽位（含全局 slot2/slot3）
-/// 与 ladder 槽位都走 [`crate::amms::evm_storage`] 的 `eth_call` bulk-SLOAD
+/// 与 ladder 槽位都走 [`crate::core::evm_storage`] 的 `eth_call` bulk-SLOAD
 /// （一次调用读回任意多个槽；官方 WS 网关可用）。
 pub(crate) async fn fetch_exact_snapshot<N, P>(
     provider: &P,
@@ -1742,7 +1744,7 @@ where
     let cfg_base = pair_slot(pair_id, 6);
     let data_base = pair_slot(pair_id, 7);
 
-    let fixed = crate::amms::evm_storage::storage_slots_at::<N, P>(
+    let fixed = crate::core::evm_storage::storage_slots_at::<N, P>(
         provider,
         contract_address,
         &[
@@ -1802,7 +1804,7 @@ where
         let reads: Vec<B256> = (0..n_usize)
             .map(|i| b256_add(ladder_base, i as u64))
             .collect();
-        ladder_raw = crate::amms::evm_storage::storage_slots_at::<N, P>(
+        ladder_raw = crate::core::evm_storage::storage_slots_at::<N, P>(
             provider,
             contract_address,
             &reads,
@@ -1826,7 +1828,7 @@ where
 /// 批量读取多个 pair 的完整精确快照。
 ///
 /// 每个 pair 的固定槽位（cfg+1..+7、data+0）与全部 ladder 槽位都通过
-/// [`crate::amms::evm_storage`] 的 `eth_call` bulk-SLOAD 读取（一次调用读回
+/// [`crate::core::evm_storage`] 的 `eth_call` bulk-SLOAD 读取（一次调用读回
 /// 数百个槽），RPC 往返从每 pool ~10+n 次降到每个合约常数次。
 ///
 /// 返回与 `pairs` 对齐的逐 pair 结果；batch 本身失败返回外层 Err，
@@ -1852,7 +1854,7 @@ where
     let block = ensure_storage_block_available::<N, P>(provider, block).await?;
 
     // 全局槽位（每合约一次）+ 块头（整个 batch 一次）
-    let globals = crate::amms::evm_storage::storage_slots_at::<N, P>(
+    let globals = crate::core::evm_storage::storage_slots_at::<N, P>(
         provider,
         contract_address,
         &[
@@ -1888,7 +1890,7 @@ where
         }
         fixed_reads.push(data_base);
     }
-    let fixed = crate::amms::evm_storage::storage_slots_at_chunked::<N, P>(
+    let fixed = crate::core::evm_storage::storage_slots_at_chunked::<N, P>(
         provider,
         contract_address,
         &fixed_reads,
@@ -1928,7 +1930,7 @@ where
         }
     }
 
-    let ladder_vals = crate::amms::evm_storage::storage_slots_at_chunked::<N, P>(
+    let ladder_vals = crate::core::evm_storage::storage_slots_at_chunked::<N, P>(
         provider,
         contract_address,
         &ladder_reads,

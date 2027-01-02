@@ -1,7 +1,8 @@
 #[cfg(test)]
 mod tests {
+    use crate::core::amm::AutomatedMarketMaker;
     use crate::amms::{
-        amm::{AutomatedMarketMaker, AMM},
+        amm::AMM,
         erc_4626::ERC4626Vault,
     };
     use alloy::{

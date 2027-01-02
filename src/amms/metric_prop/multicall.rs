@@ -14,7 +14,7 @@ use alloy::{
 };
 use futures::StreamExt;
 
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 
 /// Ethereum 主网 Multicall3 地址。
 pub(crate) const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");

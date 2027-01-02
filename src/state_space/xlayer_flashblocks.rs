@@ -1684,7 +1684,7 @@ mod tests {
     #[test]
     fn xlayer_caliber_extract_to_apply_end_to_end() {
         use crate::amms::caliber_prop::CaliberPropPool;
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let caliber_contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
             .parse()
@@ -1812,7 +1812,7 @@ mod tests {
     #[test]
     fn xlayer_elfomo_update_extraction_to_apply_end_to_end() {
         use crate::amms::elfomo_prop::ElfomoFiPropPool;
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let pool = address!("02dcdf4171939ac0fe28e48e8758649311e9459a");
         let a: U256 = U256::from(0x143c60fu64);
@@ -1961,7 +1961,7 @@ mod tests {
     #[test]
     fn xlayer_elfomo_band_profile_extraction_to_apply_end_to_end() {
         use crate::amms::elfomo_prop::ElfomoFiPropPool;
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let pool = address!("02dcdf4171939ac0fe28e48e8758649311e9459a");
         let block = 70_352_700u64;

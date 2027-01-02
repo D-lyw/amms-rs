@@ -7,13 +7,14 @@ use alloy::{
     rpc::client::ClientBuilder,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
-use amms::{
-    amms::amm::{AutomatedMarketMaker, Variant},
-    amms::{
-        aerodrome_slipstream::AerodromeSlipstreamPool, aerodrome_v2::AerodromeV2Pool, amm::AMM,
-    },
-    state_space::StateSpaceBuilder,
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::Variant,
+    aerodrome_slipstream::AerodromeSlipstreamPool,
+    aerodrome_v2::AerodromeV2Pool,
+    amm::AMM,
 };
+use amms::state_space::StateSpaceBuilder;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {

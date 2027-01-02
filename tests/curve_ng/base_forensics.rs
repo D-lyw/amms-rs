@@ -17,10 +17,11 @@ use alloy::{
     sol,
     sol_types::SolEvent,
 };
-use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
-    curve_ng::{CurveNGPool, CurveNGPoolType, ICurveTwoCryptoEvent},
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
 };
+use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType, ICurveTwoCryptoEvent};
 use eyre::{eyre, Result};
 use std::env;
 

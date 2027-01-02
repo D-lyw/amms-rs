@@ -11,10 +11,8 @@ mod tests {
         sol_types::SolEvent,
     };
 
-    use crate::amms::{
-        aerodrome_slipstream::{AerodromeSlipstreamPool, ICLPool, ICustomFeeModule},
-        amm::AutomatedMarketMaker,
-    };
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::aerodrome_slipstream::{AerodromeSlipstreamPool, ICLPool, ICustomFeeModule};
 
     // Define Aerodrome Slipstream Pool events for sync
     sol! {

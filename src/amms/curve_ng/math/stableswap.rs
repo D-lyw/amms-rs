@@ -16,7 +16,7 @@
 //! - n: 代币数量
 //! - x_i: 各代币余额
 
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use alloy::primitives::U256;
 
 /// 精度常量: 1e18

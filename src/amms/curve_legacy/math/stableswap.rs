@@ -1,4 +1,4 @@
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use alloy::primitives::U256;
 
 pub const A_PRECISION: U256 = U256::from_limbs([100, 0, 0, 0]);

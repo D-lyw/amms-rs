@@ -30,7 +30,7 @@
 //! - 后续升级时优先逐项比对 `_calc_D_ramp` / `_fee` / `get_dy` 相关逻辑。
 
 use crate::amms::curve_ng::types::CurveNGTwoCryptoPolicyFee;
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use alloy::primitives::U256;
 
 const N_COINS: U256 = U256::from_limbs([2, 0, 0, 0]);

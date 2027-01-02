@@ -16,11 +16,11 @@ use alloy::primitives::{
     aliases::{I24, U24},
     Address, U256,
 };
-use amms::amms::amm::AutomatedMarketMaker;
-use amms::amms::tick_span_table;
+use amms::core::amm::AutomatedMarketMaker;
+use amms::core::tick_span_table;
 use amms::amms::uniswap_v4::IPoolManager::PoolKey;
 use amms::amms::uniswap_v4::UniswapV4Pool;
-use amms::amms::Token;
+use amms::core::Token;
 use uniswap_v3_math::tick_math::get_sqrt_ratio_at_tick;
 
 const MANAGER: Address = address!("0000000000000000000000000000000000000abc");
@@ -71,7 +71,7 @@ fn amounts() -> Vec<U256> {
 }
 
 /// 把 `Result` 拍平成可比较的形态（Err 的文案也参与比对）。
-fn call<F: FnOnce() -> Result<U256, amms::amms::error::AMMError>>(f: F) -> Result<U256, String> {
+fn call<F: FnOnce() -> Result<U256, amms::core::error::AMMError>>(f: F) -> Result<U256, String> {
     f().map_err(|e| format!("{e:?}"))
 }
 

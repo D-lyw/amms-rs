@@ -8,10 +8,11 @@ use alloy::{
     rpc::types::{Filter, Log},
     sol_types::SolEvent,
 };
-use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
-    pancake_v3::{IPancakeV3PoolEvents, IPancakeV3PoolState, IQuoterV2, PancakeV3Pool},
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
 };
+use amms::amms::pancake_v3::{IPancakeV3PoolEvents, IPancakeV3PoolState, IQuoterV2, PancakeV3Pool};
 use eyre::{eyre, Result};
 use tokio::time::sleep;
 

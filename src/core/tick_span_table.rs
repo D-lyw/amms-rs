@@ -635,7 +635,7 @@ pub fn stats() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amms::consts::U256_1;
+    use crate::core::consts::U256_1;
     use alloy::primitives::I256;
     use std::collections::HashMap as Map;
     use uniswap_v3_math::swap_math::compute_swap_step;

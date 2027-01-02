@@ -10,8 +10,9 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     metadex_basic::MetadexBasicPool,
 };
 use eyre::Result;

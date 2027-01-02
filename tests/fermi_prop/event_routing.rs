@@ -7,16 +7,15 @@
 
 use alloy::primitives::{address, Address, LogData, U256};
 use alloy::rpc::types::eth::Log;
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        fermi_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    fermi_prop::{
             FermiPropPool, ERC20_TRANSFER_EVENT, FERMI_ORACLE_ADDRESS, FERMI_PAIR_ACTIVE_SET_EVENT,
             FERMI_ROUTER_ADDRESS, FERMI_SWAPPED_EVENT, FERMI_VAULT_ADDRESS,
         },
-    },
-    state_space::StateSpace,
 };
+use amms::state_space::StateSpace;
 
 const WETH: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 const WBTC: Address = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");

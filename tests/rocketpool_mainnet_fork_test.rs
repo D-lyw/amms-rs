@@ -29,10 +29,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    rocketpool::{addresses, RocketPoolConverter, NATIVE_ETH_PLACEHOLDER},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::rocketpool::{addresses, RocketPoolConverter, NATIVE_ETH_PLACEHOLDER};
 use eyre::Result;
 
 // ── On-chain interfaces used for cross-referencing ────────────────────────

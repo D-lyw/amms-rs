@@ -8,11 +8,13 @@
 //! These converters use fixed exchange rates rather than AMM curves (x*y=k),
 //! providing zero slippage for DaiUsds and predictable fees for PSM variants.
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     float::q64_to_float,
 };
+use crate::amms::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,

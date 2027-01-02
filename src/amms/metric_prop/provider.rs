@@ -20,7 +20,7 @@ use alloy::primitives::{Address, B256, I256, U256};
 use alloy::providers::Provider;
 use serde::{Deserialize, Serialize};
 
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use crate::amms::metric_prop::types::{
     IMetricAnchoredPriceProvider, IMetricSourceProbe, MetricOracleFamily,
 };

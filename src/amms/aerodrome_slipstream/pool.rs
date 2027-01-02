@@ -44,13 +44,17 @@ use std::collections::HashMap;
 use thiserror::Error;
 use tokio::time::{sleep, Duration};
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_V3_LIQUIDITY, MPFR_T_PRECISION, U256_1},
     error::AMMError,
+    Token,
+};
+use crate::amms::{
+    amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
     uniswap_v3::{tick_to_word, GetUniswapV3PoolTickBitmapBatchRequest, UniswapV3Factory},
-    Token,
 };
 use rug::ops::Pow;
 use rug::Float;
@@ -180,25 +184,25 @@ sol! {
 sol! {
     #[sol(rpc)]
     GetAerodromeSlipstreamSlot0BatchRequest,
-    "src/amms/abi/GetAerodromeSlipstreamSlot0BatchRequest.json",
+    "src/core/abi/GetAerodromeSlipstreamSlot0BatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetAerodromeSlipstreamProbeBatchRequest,
-    "src/amms/abi/GetAerodromeSlipstreamProbeBatchRequest.json",
+    "src/core/abi/GetAerodromeSlipstreamProbeBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetAerodromeSlipstreamPoolTickDataBatchRequest,
-    "src/amms/abi/GetAerodromeSlipstreamPoolTickDataBatchRequest.json",
+    "src/core/abi/GetAerodromeSlipstreamPoolTickDataBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetAerodromeSlipstreamFeeConfigBatchRequest,
-    "src/amms/abi/GetAerodromeSlipstreamFeeConfigBatchRequest.json",
+    "src/core/abi/GetAerodromeSlipstreamFeeConfigBatchRequest.json",
 }
 
 /// Aerodrome Slipstream specific errors
@@ -241,9 +245,9 @@ pub struct AerodromeSlipstreamPool {
     #[serde(default)]
     pub last_synced_block: u64,
     /// Token A (token0)
-    pub token_a: crate::amms::Token,
+    pub token_a: crate::core::Token,
     /// Token B (token1)
-    pub token_b: crate::amms::Token,
+    pub token_b: crate::core::Token,
     /// Current liquidity
     pub liquidity: u128,
     /// Current square root price (sqrt(price) * 2^96)
@@ -711,7 +715,7 @@ impl AerodromeSlipstreamPool {
             return Err(AMMError::Msg("liquidity is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "aerodrome_slipstream",
             self.token_a.chain_id,
             amount_in,
@@ -757,7 +761,7 @@ impl AerodromeSlipstreamPool {
             step.tick_next = step.tick_next.clamp(MIN_TICK, MAX_TICK);
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(AerodromeSlipstreamError::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -862,7 +866,7 @@ impl AerodromeSlipstreamPool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "aerodrome_slipstream",
             self.token_a.chain_id,
             amount_in,
@@ -908,7 +912,7 @@ impl AerodromeSlipstreamPool {
             step.tick_next = step.tick_next.clamp(MIN_TICK, MAX_TICK);
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(AerodromeSlipstreamError::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -1030,7 +1034,7 @@ impl AerodromeSlipstreamPool {
             return Err(AMMError::Msg("liquidity is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_out(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_out(
             "aerodrome_slipstream",
             self.token_a.chain_id,
             amount_out,
@@ -1076,7 +1080,7 @@ impl AerodromeSlipstreamPool {
             step.tick_next = step.tick_next.clamp(MIN_TICK, MAX_TICK);
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(AerodromeSlipstreamError::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -1479,7 +1483,7 @@ impl AutomatedMarketMaker for AerodromeSlipstreamPool {
 
     fn has_sufficient_liquidity(&self) -> bool {
         // 使用方注册的强制保留池（低流动性 dust 池）：直接放行，不走阈值判定。
-        if crate::amms::liquidity_gate::is_force_retained(&self.address()) {
+        if crate::core::liquidity_gate::is_force_retained(&self.address()) {
             return true;
         }
         let d_a = self.token_a.decimals;
@@ -2008,7 +2012,7 @@ impl AerodromeSlipstreamFactory {
     pub async fn sync_token_decimals<N, P>(
         pools: &mut [AMM],
         provider: P,
-    ) -> Result<(), crate::amms::error::BatchContractError>
+    ) -> Result<(), crate::core::error::BatchContractError>
     where
         N: Network,
         P: Provider<N> + Clone,
@@ -2023,7 +2027,7 @@ impl AerodromeSlipstreamFactory {
         }
 
         let token_decimals =
-            crate::amms::get_token_decimals(tokens.into_iter().collect(), provider).await?;
+            crate::core::get_token_decimals(tokens.into_iter().collect(), provider).await?;
 
         for pool in pools.iter_mut() {
             let AMM::AerodromeSlipstreamPool(aerodrome_pool) = pool else {

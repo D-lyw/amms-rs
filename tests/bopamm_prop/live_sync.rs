@@ -32,22 +32,22 @@ use alloy::{
     },
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, Variant, AMM},
-        bopamm_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::Variant,
+    amm::AMM,
+    bopamm_prop::{
             bopamm_block_time, bopamm_lane_base, bopamm_slot_plus,
             factory::BopAmmPropFactory, titan::apply_titan_snapshot_with_parent_words,
             types::IBopAmmVenue, BopAmmPropPool, BOPAMM_MAKER_FILL_EVENT,
             BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS,
         },
-        factory::DiscoverySync,
-    },
-    state_space::titan_stream::{
+    factory::DiscoverySync,
+};
+use amms::state_space::titan_stream::{
         fetch_overrides_snapshot, subscribe_overrides_stream, TitanOverridesSnapshot,
         TitanQuoteStreamConfig, TitanVenue,
-    },
-};
+    };
 use futures::StreamExt;
 
 #[derive(Default)]

@@ -17,9 +17,9 @@ use alloy::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::core::error::AMMError;
 use crate::amms::{
     amm::AMM,
-    error::AMMError,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 

@@ -21,7 +21,8 @@ use alloy::{
 use futures::StreamExt;
 use tracing::warn;
 
-use crate::amms::{amm::AMM, error::AMMError};
+use crate::core::error::AMMError;
+use crate::amms::amm::AMM;
 
 use super::{
     multicall::{aggregate3_batch, BatchCall},
@@ -37,13 +38,13 @@ use super::{
 sol! {
     #[sol(rpc)]
     GetMetricPropPoolMetaBatchRequest,
-    "src/amms/abi/GetMetricPropPoolMetaBatchRequest.json",
+    "src/core/abi/GetMetricPropPoolMetaBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetMetricPropPoolBinsBatchRequest,
-    "src/amms/abi/GetMetricPropPoolBinsBatchRequest.json",
+    "src/core/abi/GetMetricPropPoolBinsBatchRequest.json",
 }
 
 /// Solidity `abi.encode(a, b, ...)`（多个顶层动态值）在开头只有各分量偏移；

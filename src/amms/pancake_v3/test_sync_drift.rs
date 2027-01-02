@@ -10,10 +10,8 @@ mod tests {
         sol_types::SolEvent,
     };
 
-    use crate::amms::{
-        amm::AutomatedMarketMaker,
-        pancake_v3::{IPancakeV3PoolEvents, IPancakeV3PoolState, PancakeV3Pool},
-    };
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::pancake_v3::{IPancakeV3PoolEvents, IPancakeV3PoolState, PancakeV3Pool};
 
     /// Helper: fetch all PancakeV3 pool events (Swap, Mint, Burn) in a block range
     async fn fetch_pool_events<P: Provider + Clone>(

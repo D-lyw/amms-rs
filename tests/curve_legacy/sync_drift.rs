@@ -9,10 +9,11 @@ use alloy::{
 
 use super::support::ICurveLegacyCryptoSwapUpdate;
 use crate::common::rpc::provider_url;
-use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
-    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
 };
+use amms::amms::curve_legacy::{CurveLegacyPool, CurveLegacyPoolType};
 
 /// Helper: fetch all pool events in a block range using sync_events()
 async fn fetch_pool_events<P: Provider + Clone>(

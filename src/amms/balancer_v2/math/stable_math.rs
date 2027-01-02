@@ -1,5 +1,5 @@
 use crate::amms::balancer_v2::BalancerV2Error;
-use crate::amms::consts::BONE;
+use crate::core::consts::BONE;
 use alloy::primitives::U256;
 
 /// Balancer V2 Stable Pool AMP_PRECISION constant

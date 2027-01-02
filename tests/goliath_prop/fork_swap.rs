@@ -28,8 +28,10 @@ use alloy::{
     },
     sol_types::SolCall,
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, Variant, AMM},
+    amm::Variant,
+    amm::AMM,
     factory::DiscoverySync,
     goliath_prop::{
         factory::GoliathPropFactory, IGoliathAmm, GOLIATH_AMM_ADDRESS, GOLIATH_USDC, GOLIATH_USDT,

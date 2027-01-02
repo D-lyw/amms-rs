@@ -30,11 +30,13 @@ use std::sync::{
 };
 use tracing::instrument;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     vault_delta_ledger::{VaultDeltaLedger, VaultLedgerApply},
 };
+use crate::amms::amm::AMM;
 
 mod batch;
 pub use batch::{fetch_reconcile_snapshot, FermiReconcileSnapshot};

@@ -1,8 +1,9 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub mod amms;
+pub mod core;
 pub mod state_space;
 
-pub use amms::sim_stats;
-pub use amms::tick_math_cache;
-pub use amms::tick_span_table;
+pub use core::sim_stats;
+pub use core::tick_math_cache;
+pub use core::tick_span_table;

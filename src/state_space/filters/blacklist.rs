@@ -1,10 +1,11 @@
 use alloy::primitives::Address;
 use async_trait::async_trait;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 
 use super::{AMMFilter, FilterStage};
 

@@ -4,7 +4,7 @@
 //! - 公开 getter：`GetFermiPropStateBatchRequest` 一次 `eth_call` 读取 Router/Oracle/vault、
 //!   PairParams、active、token decimals 与 vault 余额；
 //! - 无公开 getter 的 lane / maxOutput / last-trade 槽：走共享
-//!   [`crate::amms::evm_storage`] bulk-SLOAD，一次 `eth_call` 读回所有槽。
+//!   [`crate::core::evm_storage`] bulk-SLOAD，一次 `eth_call` 读回所有槽。
 
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
@@ -15,7 +15,8 @@ use alloy::{
 };
 use tracing::warn;
 
-use crate::amms::{amm::AMM, error::AMMError, evm_storage::storage_slots_at_chunked};
+use crate::core::{error::AMMError, evm_storage::storage_slots_at_chunked};
+use crate::amms::amm::AMM;
 
 use super::{
     types::{

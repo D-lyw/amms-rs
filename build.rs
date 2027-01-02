@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let forge_out_dir = manifest_dir.join("contracts/out");
-    let abi_out_dir = manifest_dir.join("src/amms/abi/");
+    let abi_out_dir = manifest_dir.join("src/core/abi/");
     fs::create_dir_all(&abi_out_dir)?;
 
     TARGET_CONTRACTS.par_iter().for_each(|contract| {

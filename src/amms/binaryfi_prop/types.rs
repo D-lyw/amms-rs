@@ -38,7 +38,7 @@ sol! {
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetBinaryFiPropStateBatchRequest,
-    "src/amms/abi/GetBinaryFiPropStateBatchRequest.json",
+    "src/core/abi/GetBinaryFiPropStateBatchRequest.json",
 }
 
 sol! {

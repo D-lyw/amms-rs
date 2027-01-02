@@ -26,10 +26,10 @@ use alloy::{
     primitives::{address, keccak256, Address, B256, U256},
     providers::{Provider, ProviderBuilder},
 };
+use amms::core::Token;
 use amms::amms::{
     amm::AMM,
     caliber_prop::{batch_refresh_snapshots, CaliberPropPool, ICaliberPropAMM},
-    Token,
 };
 use eyre::Result;
 use std::env;

@@ -12,10 +12,8 @@ mod tests {
     use std::collections::HashMap;
     use std::str::FromStr;
 
-    use crate::amms::{
-        amm::AutomatedMarketMaker,
-        balancer_v2::{abi::IVault, BalancerV2Pool, BalancerV2PoolType},
-    };
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::balancer_v2::{abi::IVault, BalancerV2Pool, BalancerV2PoolType};
 
     /// Helper: fetch all BalancerV2 pool events in a block range
     async fn fetch_pool_events<P: Provider + Clone>(

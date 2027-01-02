@@ -9,9 +9,10 @@ use alloy::{
 };
 
 use alloy::network::Ethereum;
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
     algebra_integral::{AlgebraIntegralFactory, AlgebraIntegralPool},
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
 };
 
 use super::support::{

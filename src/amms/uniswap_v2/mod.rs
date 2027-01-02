@@ -1,5 +1,6 @@
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{
         MIN_POOL_RESERVE, MPFR_T_PRECISION, U128_0X10000000000000000, U256_0X100, U256_0X10000,
         U256_0X100000000, U256_0XFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,
@@ -7,8 +8,12 @@ use super::{
         U256_16, U256_191, U256_192, U256_2, U256_255, U256_32, U256_4, U256_64, U256_8,
     },
     error::AMMError,
+    fot,
+    Token,
+};
+use crate::amms::{
+    amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    fot, Token,
 };
 use alloy::{
     eips::BlockId,
@@ -59,21 +64,21 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetUniswapV2PairsBatchRequest,
-    "src/amms/abi/GetUniswapV2PairsBatchRequest.json"
+    "src/core/abi/GetUniswapV2PairsBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetUniswapV2PoolDataBatchRequest,
-    "src/amms/abi/GetUniswapV2PoolDataBatchRequest.json"
+    "src/core/abi/GetUniswapV2PoolDataBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetV2LikeReservesProbeBatchRequest,
-    "src/amms/abi/GetV2LikeReservesProbeBatchRequest.json"
+    "src/core/abi/GetV2LikeReservesProbeBatchRequest.json"
 );
 
 #[derive(Error, Debug)]
@@ -1299,9 +1304,12 @@ impl DiscoverySync for UniswapV2Factory {
 
 #[cfg(test)]
 mod tests {
-    use crate::amms::{
-        amm::AutomatedMarketMaker, consts::U256_100000, uniswap_v2::UniswapV2Pool, Token,
+    use crate::core::{
+        amm::AutomatedMarketMaker,
+        consts::U256_100000,
+        Token,
     };
+    use crate::amms::uniswap_v2::UniswapV2Pool;
     use alloy::eips::BlockId;
     use alloy::primitives::{address, Address, U256};
     use alloy::providers::{Provider, ProviderBuilder};
@@ -1436,7 +1444,7 @@ mod tests {
             token_b: Token {
                 address: address!("64af27d32f7b6fabefefc128a365128df36bc1a5"),
                 decimals: 18,
-                fot_tax: Some(crate::amms::fot::FotTaxType::FlatRate { fee_bps: 300 }),
+                fot_tax: Some(crate::core::fot::FotTaxType::FlatRate { fee_bps: 300 }),
                 ..Default::default()
             }, // XLS (3% FoT)
             reserve_0: 5_000_000_000_000,          // 5M USDT
@@ -1576,7 +1584,7 @@ mod tests {
 
     fn fot_both_sides_pool() -> UniswapV2Pool {
         let mut pool = fot_pool();
-        pool.token_b.fot_tax = Some(crate::amms::fot::FotTaxType::BothSides { fee_bps: 300 });
+        pool.token_b.fot_tax = Some(crate::core::fot::FotTaxType::BothSides { fee_bps: 300 });
         pool
     }
 

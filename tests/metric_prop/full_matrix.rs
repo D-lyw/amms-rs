@@ -17,9 +17,12 @@ use alloy::{
     primitives::U256,
     providers::{Provider, ProviderBuilder},
 };
-use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use amms::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
+};
+use amms::amms::{
+    amm::AMM,
     factory::DiscoverySync,
     metric_prop::{
         factory::MetricPropFactory, quote::quote_for_pool, swap::swap_exact_out_mut,

@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use crate::amms::amm::{AutomatedMarketMaker, AMM};
-// use crate::amms::consts::U256_1; // keep consistency with crate imports
-use crate::amms::error::{AMMError, BatchContractError};
+use crate::core::amm::AutomatedMarketMaker;
+use crate::amms::amm::AMM;
+// use crate::core::consts::U256_1; // keep consistency with crate imports
+use crate::core::error::{AMMError, BatchContractError};
 use crate::amms::factory::{AutomatedMarketMakerFactory, DiscoverySync};
-use crate::amms::get_token_decimals;
+use crate::core::get_token_decimals;
 use crate::amms::uniswap_v3::{tick_to_word, Info};
 use crate::amms::uniswap_v4::lense::{
     decode_liquidity_gross_and_net, get_liquidity_slot, get_pool_state_slot, get_tick_bitmap_slot,
@@ -27,7 +28,7 @@ use crate::amms::uniswap_v4::lense::{
 };
 use crate::amms::uniswap_v4::IPoolManager::{IPoolManagerInstance, PoolKey};
 use crate::amms::uniswap_v4::{hooks::V4HookFee, IPoolManager, UniswapV4Pool};
-use crate::amms::Token;
+use crate::core::Token;
 use uniswap_v3_math::tick_math::{MAX_TICK, MIN_TICK};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, PartialEq, Eq)]

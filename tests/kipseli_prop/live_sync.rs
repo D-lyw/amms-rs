@@ -29,11 +29,12 @@ use alloy::{
     },
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, Variant, AMM},
-        factory::DiscoverySync,
-        kipseli_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::Variant,
+    amm::AMM,
+    factory::DiscoverySync,
+    kipseli_prop::{
             factory::KipseliPropFactory,
             kipseli_block_time,
             titan::apply_titan_snapshot,
@@ -42,9 +43,8 @@ use amms::{
             KIPSELI_QUOTE_WRAPPER_ADDRESS, KIPSELI_QUOTE_WRAPPER_SWAP_EVENT, KIPSELI_USDC,
             KIPSELI_VENUE_ADDRESS,
         },
-    },
-    state_space::titan_stream::{subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue},
 };
+use amms::state_space::titan_stream::{subscribe_overrides_stream, TitanQuoteStreamConfig, TitanVenue};
 use futures::StreamExt;
 
 use crate::common::rpc::provider_url;

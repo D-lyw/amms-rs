@@ -21,8 +21,8 @@ use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use tracing::warn;
 
-use crate::amms::error::AMMError;
-use crate::amms::evm_storage::storage_slots_at_chunked;
+use crate::core::error::AMMError;
+use crate::core::evm_storage::storage_slots_at_chunked;
 
 use super::provider::{MetricPriceProvider, MetricPriceProviderModel, MetricSourceModel};
 use super::types::{

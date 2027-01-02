@@ -8,10 +8,11 @@ use alloy::{
     rpc::types::eth::Log,
     sol_types::SolEvent,
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
     aerodrome_slipstream::{ICLPoolEvents, ICustomFeeModule},
     aerodrome_v2::IAerodromeV2Pool,
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
 };
 use amms::state_space::StateSpaceBuilder;
 use eyre::Context;

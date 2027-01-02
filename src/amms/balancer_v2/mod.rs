@@ -1,8 +1,10 @@
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::BONE,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 use alloy::primitives::address;
 use alloy::{
     eips::BlockId,
@@ -48,7 +50,7 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetBalancerV2RatesBatchRequest,
-    "src/amms/abi/GetBalancerV2RatesBatchRequest.json"
+    "src/core/abi/GetBalancerV2RatesBatchRequest.json"
 );
 use alloy::sol_types::SolType;
 

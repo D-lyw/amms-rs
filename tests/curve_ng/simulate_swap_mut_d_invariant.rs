@@ -5,7 +5,7 @@
 //! 失配价格（可放大为虚假套利）。
 
 use alloy::primitives::{address, Address, U256};
-use amms::amms::amm::AutomatedMarketMaker;
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType};
 use eyre::Result;
 

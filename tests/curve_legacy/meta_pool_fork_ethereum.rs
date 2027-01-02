@@ -6,8 +6,9 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
 };
 use amms::state_space::StateSpaceBuilder;

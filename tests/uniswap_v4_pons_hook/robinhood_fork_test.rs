@@ -43,7 +43,7 @@ use alloy::{
     },
     providers::{Provider, ProviderBuilder},
 };
-use amms::amms::amm::AutomatedMarketMaker;
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::uniswap_v4::{
     hooks::V4HookFee, IPoolManager::PoolKey, UniswapV4Factory, UniswapV4Pool,
 };

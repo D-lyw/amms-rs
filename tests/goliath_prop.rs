@@ -11,16 +11,15 @@ use alloy::{
     primitives::{address, Address, B256, U256},
     rpc::types::eth::Log,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        goliath_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    goliath_prop::{
             GoliathPropPool, GOLIATH_AMM_ADDRESS, GOLIATH_SWAPPED_EVENT, GOLIATH_USDC,
             GOLIATH_USDT, GOLIATH_WBTC, GOLIATH_WETH,
         },
-    },
-    state_space::StateSpace,
 };
+use amms::state_space::StateSpace;
 
 fn topic_address(address: Address) -> B256 {
     let mut word = [0u8; 32];

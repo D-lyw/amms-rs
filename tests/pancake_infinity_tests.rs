@@ -7,11 +7,13 @@
 //!   BNB_CHAIN_PROVIDER=https://bsc-dataseed1.binance.org cargo test --test pancake_infinity_tests
 
 use alloy::primitives::{Address, U256};
-use amms::amms::{
+use amms::core::{
     amm::AutomatedMarketMaker,
+    Token,
+};
+use amms::amms::{
     pancake_infinity::{ICLPoolManager::PoolKey, PancakeInfinityPool},
     uniswap_v3::Info,
-    Token,
 };
 use std::collections::HashMap;
 use std::sync::Arc;

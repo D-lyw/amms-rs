@@ -19,11 +19,11 @@ use alloy::{
     sol,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
-use amms::amms::{
+use amms::core::{
     amm::AutomatedMarketMaker,
-    binaryfi_prop::{BinaryFiPropPool, BINARYFI_POOL_ADDRESS, BINARYFI_ROUTER_ADDRESS},
     Token,
 };
+use amms::amms::binaryfi_prop::{BinaryFiPropPool, BINARYFI_POOL_ADDRESS, BINARYFI_ROUTER_ADDRESS};
 
 sol! {
     #[sol(rpc)]

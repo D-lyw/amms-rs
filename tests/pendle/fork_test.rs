@@ -13,7 +13,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{amm::AutomatedMarketMaker, pendle::PendlePool};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::pendle::PendlePool;
 use eyre::Result;
 
 /// 测试用例：多种底层资产类型的 Pendle Market

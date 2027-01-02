@@ -19,20 +19,21 @@ use alloy::{
     sol,
     sol_types::{SolCall, SolValue},
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        error::AMMError,
-        metric_prop::{
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    error::AMMError,
+};
+use amms::amms::{
+    amm::AMM,
+    metric_prop::{
             quote::quote_for_pool, swap::swap_exact_out_mut, titan::apply_titan_snapshot,
             types::METRIC_SWAP_QUOTER, MetricPropPool,
         },
-    },
-    state_space::{
+};
+use amms::state_space::{
         sync_services::reconcile_metric_pools_once, titan_stream::TitanOverridesSnapshot,
         StateSpace,
-    },
-};
+    };
 use eyre::{eyre, Result};
 use tokio::sync::RwLock;
 

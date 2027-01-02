@@ -14,8 +14,9 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     metadex_slipstream_v3::MetadexSlipstreamV3Pool,
 };
 use eyre::Result;

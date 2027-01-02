@@ -24,12 +24,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::time::{sleep, Duration};
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_POOL_RESERVE, MPFR_T_PRECISION},
     error::AMMError,
+    fot,
+    Token,
+};
+use crate::amms::{
+    amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    fot, Token,
 };
 use rug::ops::Pow;
 use rug::Float;
@@ -39,7 +44,7 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetAerodromeV2PoolDataBatchRequest,
-    "src/amms/abi/GetAerodromeV2PoolDataBatchRequest.json"
+    "src/core/abi/GetAerodromeV2PoolDataBatchRequest.json"
 );
 
 pub use IGetAerodromeV2PoolDataBatchRequest::IGetAerodromeV2PoolDataBatchRequestInstance;

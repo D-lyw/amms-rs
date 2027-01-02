@@ -15,16 +15,15 @@ use alloy::{
     sol,
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        stelaxis_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    stelaxis_prop::{
             StelaxisPropPool, STELAXIS_ORACLE_ADDRESS, STELAXIS_PAUSED_EVENT,
             STELAXIS_REGISTRY_ADDRESS, STELAXIS_VENUE_ADDRESS,
         },
-    },
-    state_space::StateSpace,
 };
+use amms::state_space::StateSpace;
 use serde_json::{json, Value};
 
 use crate::common::rpc::provider_url;

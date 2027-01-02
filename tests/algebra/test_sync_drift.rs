@@ -10,9 +10,13 @@ use alloy::{
     sol,
 };
 
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
+};
 use amms::amms::{
     algebra_integral::{AlgebraIntegralFactory, AlgebraIntegralPool, IAlgebraPool},
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+    amm::AMM,
 };
 
 sol! {

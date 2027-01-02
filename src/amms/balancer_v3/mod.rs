@@ -1,10 +1,13 @@
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
-    balancer_v2::BalancerV2Error,
-    balancer_v3::math::{stable_math, weighted_math},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::BONE,
     error::AMMError,
     float::u256_to_float,
+};
+use crate::amms::{
+    balancer_v2::BalancerV2Error,
+    balancer_v3::math::{stable_math, weighted_math},
 };
 use alloy::primitives::address;
 use alloy::{
@@ -125,14 +128,14 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetBalancerV3RatesBatchRequest,
-    "src/amms/abi/GetBalancerV3RatesBatchRequest.json"
+    "src/core/abi/GetBalancerV3RatesBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetBalancerV3PoolDataBatchRequest,
-    "src/amms/abi/GetBalancerV3PoolDataBatchRequest.json"
+    "src/core/abi/GetBalancerV3PoolDataBatchRequest.json"
 );
 
 sol!(
@@ -1432,7 +1435,7 @@ impl AutomatedMarketMaker for BalancerV3Pool {
 #[cfg(test)]
 mod pause_tests {
     use super::*;
-    use crate::amms::amm::AutomatedMarketMaker;
+    use crate::core::amm::AutomatedMarketMaker;
     use alloy::primitives::{address, Log as PrimitiveLog};
     use alloy::rpc::types::Log;
     use alloy::sol_types::SolEvent;

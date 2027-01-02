@@ -13,12 +13,13 @@ use alloy::{
 };
 use tracing::warn;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
     evm_storage::storage_slots_at_chunked,
     IERC20,
 };
+use crate::amms::amm::AMM;
 
 use super::types::{decode_tempest_lane, tempest_lane_slot, ITempestToken, ITempestVenue};
 use super::TempestPropPool;

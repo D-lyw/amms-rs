@@ -25,22 +25,22 @@ use alloy::{
     },
     sol_types::{SolCall, SolValue},
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, Variant, AMM},
-        bopamm_prop::factory::BopAmmPropFactory,
-        bopamm_prop::types::{IBopAmmPricing, IBopAmmVenue},
-        bopamm_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::Variant,
+    amm::AMM,
+    bopamm_prop::factory::BopAmmPropFactory,
+    bopamm_prop::types::{IBopAmmPricing, IBopAmmVenue},
+    bopamm_prop::{
             bopamm_block_time, bopamm_lane_base, bopamm_slot_plus, encode_bopamm_lane,
             BopAmmPropPool, BOPAMM_MAKER_FILL_EVENT, BOPAMM_PRICING_ADDRESS,
             BOPAMM_REGISTRY_ADDRESS, BOPAMM_USDC_ADDRESS, BOPAMM_VENUE_ADDRESS,
         },
-        factory::DiscoverySync,
-    },
-    state_space::titan_stream::{
-        TitanAccountOverride, TitanAssetPair, TitanOverridesSnapshot, TitanVenue,
-    },
+    factory::DiscoverySync,
 };
+use amms::state_space::titan_stream::{
+        TitanAccountOverride, TitanAssetPair, TitanOverridesSnapshot, TitanVenue,
+    };
 use eyre::Result;
 
 const BLOCK: u64 = 26_713_641;

@@ -10,10 +10,8 @@ use alloy::{
     primitives::{Address, U256},
     providers::{Provider, ProviderBuilder},
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_ng::{CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoVariant},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoVariant};
 use eyre::Result;
 use std::str::FromStr;
 

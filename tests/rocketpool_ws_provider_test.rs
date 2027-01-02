@@ -7,10 +7,8 @@
 mod common;
 
 use alloy::providers::{Provider, ProviderBuilder, WsConnect};
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    rocketpool::{addresses, RocketPoolConverter, NATIVE_ETH_PLACEHOLDER},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::rocketpool::{addresses, RocketPoolConverter, NATIVE_ETH_PLACEHOLDER};
 use eyre::{eyre, Result};
 
 fn websocket_url_required() -> Result<String> {

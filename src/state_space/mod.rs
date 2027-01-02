@@ -21,10 +21,11 @@ pub mod titan_stream;
 mod ws_logs;
 mod xlayer_flashblocks;
 
-use crate::amms::amm::AutomatedMarketMaker;
-use crate::amms::amm::{SyncAction, AMM};
+use crate::core::amm::AutomatedMarketMaker;
+use crate::core::amm::SyncAction;
+use crate::amms::amm::AMM;
 use crate::amms::caliber_prop::CaliberPropPool;
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use crate::amms::factory::Factory;
 use crate::amms::fluid_dex::get_liquidity_layer;
 use crate::amms::{
@@ -193,7 +194,7 @@ fn is_arc_chain(chain_id: u64) -> bool {
 
 /// Arc EIP-7708 系统 emitter：每条**原生** USDC 移动由它额外发一条 **18 位**
 /// `Transfer` 日志，其 topic0 与 ERC-20 USDC 的 **6 位** `Transfer` 完全相同
-/// （即 `crate::amms::fot::ERC20_TRANSFER_SIG`）。
+/// （即 `crate::core::fot::ERC20_TRANSFER_SIG`）。
 ///
 /// 本库今天的安全性建立在两个前提上：
 /// 1. 没有任何 chunk 含本地址（靠 `build_query_chunks` 的地址白名单 + 断言）；
@@ -1463,7 +1464,7 @@ impl<N, P> StateSpaceManager<N, P> {
         // 事件，避免污染 state.sync 的未知地址静默跳过路径。
         let mut fot_logs: Vec<alloy::rpc::types::Log> = Vec::new();
         logs.retain(|l| {
-            if crate::amms::fot::is_swap_back_transfer_log(l) {
+            if crate::core::fot::is_swap_back_transfer_log(l) {
                 fot_logs.push(l.clone());
                 false
             } else {
@@ -1471,7 +1472,7 @@ impl<N, P> StateSpaceManager<N, P> {
             }
         });
         for l in &fot_logs {
-            crate::amms::fot::apply_swap_back_transfer_log(l, block_num);
+            crate::core::fot::apply_swap_back_transfer_log(l, block_num);
         }
 
         // Caliber swap 事件断流回补（XLayer）：get_logs/backfill 拉回的
@@ -2182,7 +2183,7 @@ impl<N, P> StateSpaceManager<N, P> {
         // 签名污染全局 topic union）。RTX 等 token 合约只 emit Transfer，量小，
         // 对实时流/backfill 开销可忽略；不进 chunks 会被 Xlayer flashblocks
         // matcher 预筛丢弃（xlayer_flashblocks.rs），必须在此显式注册。
-        let swapback_tokens = crate::amms::fot::swap_back_monitored_tokens();
+        let swapback_tokens = crate::core::fot::swap_back_monitored_tokens();
         if !swapback_tokens.is_empty() {
             let mut swapback_tokens = swapback_tokens;
             swapback_tokens.sort();
@@ -2926,7 +2927,7 @@ where
         // =0 天然强制对齐点）。事件流初始 backfill 从 realtime_head+1 =
         // chain_tip+1 开始，与快照块精确对齐 → 增量无重叠无缺口。已移除
         // 原 1s 轮询任务（见 sync_services 删除记录）。
-        let fot_tokens = crate::amms::fot::swap_back_monitored_tokens();
+        let fot_tokens = crate::core::fot::swap_back_monitored_tokens();
         if !fot_tokens.is_empty() {
             for token in &fot_tokens {
                 match IERC20BalanceOfProbe::new(*token, self.provider.clone())
@@ -2936,7 +2937,7 @@ where
                     .await
                 {
                     Ok(balance) => {
-                        crate::amms::fot::init_swap_back_balance_snapshot(
+                        crate::core::fot::init_swap_back_balance_snapshot(
                             *token,
                             balance,
                             chain_tip_u64,
@@ -4710,7 +4711,7 @@ mod tests {
     fn arc_system_emitter_transfer_never_reaches_pools() {
         let usdc_pool = address!("1111111111111111111111111111111111111111");
         let user = address!("2222222222222222222222222222222222222222");
-        let transfer_topic = crate::amms::fot::ERC20_TRANSFER_SIG;
+        let transfer_topic = crate::core::fot::ERC20_TRANSFER_SIG;
 
         let chunks = vec![LogQueryChunk::new(
             vec![usdc_pool],
@@ -5080,7 +5081,7 @@ mod tests {
             ElfomoFiPropPool, ELFOMO_ROUTER_ADDRESS, ELFOMO_TRADE_EVENT, ELFOMO_UPDATE_EVENT,
             ELFOMO_USDT0_ADDRESS, ELFOMO_XETH_ADDRESS,
         };
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let other_router = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         let pool1 = address!("1111111111111111111111111111111111111111");
@@ -5264,7 +5265,7 @@ mod tests {
     #[test]
     fn binaryfi_swap_routes_to_instances_touching_shared_asset() {
         use crate::amms::binaryfi_prop::{BinaryFiPropPool, BINARYFI_SWAP_EVENT};
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let pool_addr = address!("1111111111111111111111111111111111111111");
         let v1 = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -5479,7 +5480,7 @@ mod tests {
     #[test]
     fn caliber_updates_route_apply_in_tx_order_and_skip_unknown() {
         use crate::amms::caliber_prop::{CaliberBatchUpdate, CaliberPropPool};
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
             .parse()
@@ -5554,7 +5555,7 @@ mod tests {
         // (block, tx_index) 新于最近一次已应用报价更新），同时旧事件不回卷、
         // 重复事件幂等跳过。
         use crate::amms::caliber_prop::{CaliberBatchUpdate, CaliberPropPool, CaliberSwapEvent};
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
             .parse()
@@ -5647,7 +5648,7 @@ mod tests {
     #[test]
     fn caliber_swaps_route_apply_in_tx_order_and_skip_unknown() {
         use crate::amms::caliber_prop::{CaliberPropPool, CaliberSwapEvent};
-        use crate::amms::Token;
+        use crate::core::Token;
 
         let contract: Address = "0x154586b2479b9a11e3d4db90024dc0e26f097312"
             .parse()
@@ -6247,7 +6248,7 @@ mod fluid_liquidity_routing_tests {
     use crate::amms::fluid_dex::{
         FluidDexPool, LiquidityTokenState, LogOperate, FLUID_DEX_RESOLVER, FLUID_LIQUIDITY_LAYER,
     };
-    use crate::amms::Token;
+    use crate::core::Token;
     use alloy::primitives::{address, I256, U256};
     use alloy::sol_types::SolEvent;
 

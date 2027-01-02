@@ -1,10 +1,14 @@
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::{AMMError, BatchContractError},
-    factory::{AutomatedMarketMakerFactory, DiscoverySync},
     get_token_decimals,
-    uniswap_v3::{Info, UniswapV3Pool},
     Token,
+};
+use crate::amms::{
+    amm::AMM,
+    factory::{AutomatedMarketMakerFactory, DiscoverySync},
+    uniswap_v3::{Info, UniswapV3Pool},
 };
 use alloy::{
     eips::BlockId,
@@ -174,25 +178,25 @@ sol! {
 sol! {
     #[sol(rpc)]
     GetAlgebraPoolStaticMetaBatchRequest,
-    "src/amms/abi/GetAlgebraPoolStaticMetaBatchRequest.json",
+    "src/core/abi/GetAlgebraPoolStaticMetaBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetAlgebraPoolStateBatchRequest,
-    "src/amms/abi/GetAlgebraPoolStateBatchRequest.json",
+    "src/core/abi/GetAlgebraPoolStateBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetAlgebraPoolTickTableBatchRequest,
-    "src/amms/abi/GetAlgebraPoolTickTableBatchRequest.json",
+    "src/core/abi/GetAlgebraPoolTickTableBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetAlgebraPoolTickDataBatchRequest,
-    "src/amms/abi/GetAlgebraPoolTickDataBatchRequest.json",
+    "src/core/abi/GetAlgebraPoolTickDataBatchRequest.json",
 }
 
 // Multicall3 interface for batch-reads (observations/timepoints).

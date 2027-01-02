@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use crate::amms::{amm::AutomatedMarketMaker, erc_4626::ERC4626Vault};
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::erc_4626::ERC4626Vault;
     use alloy::{eips::BlockId, primitives::address, providers::ProviderBuilder};
     use eyre::Result;
     use tracing_subscriber;

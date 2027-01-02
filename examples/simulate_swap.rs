@@ -5,7 +5,7 @@ use alloy::{
     primitives::address, providers::ProviderBuilder, rpc::client::ClientBuilder,
     transports::layers::RetryBackoffLayer,
 };
-use amms::amms::amm::AutomatedMarketMaker;
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::uniswap_v3::UniswapV3Pool;
 use std::sync::Arc;
 

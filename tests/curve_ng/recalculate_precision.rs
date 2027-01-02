@@ -4,10 +4,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_ng::types::{CurveNGPool, CurveNGPoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_ng::types::{CurveNGPool, CurveNGPoolType};
 
 sol! {
     #[sol(rpc)]

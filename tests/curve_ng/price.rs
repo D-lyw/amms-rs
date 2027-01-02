@@ -1,8 +1,6 @@
 use alloy::{eips::BlockId, primitives::address, providers::ProviderBuilder};
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_ng::{CurveNGPool, CurveNGPoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_ng::{CurveNGPool, CurveNGPoolType};
 use eyre::Result;
 
 use crate::common::rpc::provider_url_required;

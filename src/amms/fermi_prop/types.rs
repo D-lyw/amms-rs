@@ -200,7 +200,7 @@ sol! {
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetFermiPropStateBatchRequest,
-    "src/amms/abi/GetFermiPropStateBatchRequest.json",
+    "src/core/abi/GetFermiPropStateBatchRequest.json",
 }
 
 sol! {

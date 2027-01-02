@@ -120,7 +120,7 @@ pub fn apply_titan_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amms::amm::AutomatedMarketMaker;
+    use crate::core::amm::AutomatedMarketMaker;
     use crate::amms::goliath_prop::{
         GOLIATH_AMM_ADDRESS, GOLIATH_ENGINE_USDC_WETH, GOLIATH_USDC, GOLIATH_WETH,
     };

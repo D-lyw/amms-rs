@@ -10,11 +10,11 @@
 use std::time::Instant;
 
 use alloy::primitives::{address, Address, U256};
-use amms::amms::amm::AutomatedMarketMaker;
-use amms::amms::error::AMMError;
-use amms::amms::tick_span_table;
+use amms::core::amm::AutomatedMarketMaker;
+use amms::core::error::AMMError;
+use amms::core::tick_span_table;
 use amms::amms::uniswap_v3::UniswapV3Pool;
-use amms::amms::Token;
+use amms::core::Token;
 use uniswap_v3_math::tick_math::get_sqrt_ratio_at_tick;
 
 const TOKEN0: Address = address!("4ae46a509f6b1d9056937ba4500cb143933d2dc8");

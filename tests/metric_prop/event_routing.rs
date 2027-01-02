@@ -6,11 +6,11 @@
 
 use alloy::primitives::{address, keccak256, Address, LogData, B256};
 use alloy::rpc::types::eth::Log;
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        factory::AutomatedMarketMakerFactory,
-        metric_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    factory::AutomatedMarketMakerFactory,
+    metric_prop::{
             factory::MetricPropFactory,
             types::{
                 METRIC_ASYMMETRY_UPDATED_EVENT, METRIC_BIN_FEES_UPDATED_EVENT,
@@ -22,9 +22,8 @@ use amms::{
             },
             MetricPropPool,
         },
-    },
-    state_space::StateSpace,
 };
+use amms::state_space::StateSpace;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 

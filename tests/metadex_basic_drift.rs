@@ -13,8 +13,12 @@ use alloy::{
     rpc::types::{Filter, Log},
     sol_types::SolEvent,
 };
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
+};
 use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+    amm::AMM,
     metadex_basic::{
         ICustomFeeModule, IMetadexBasicFactory, IMetadexBasicMevTaxModule, IMetadexBasicPool,
         MetadexBasicPool,

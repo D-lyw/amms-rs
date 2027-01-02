@@ -21,8 +21,9 @@ use std::sync::{
     Arc,
 };
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     vault_delta_ledger::{signed_amount, VaultDeltaLedger, VaultLedgerApply},
 };

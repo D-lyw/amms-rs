@@ -9,9 +9,10 @@ use alloy::eips::BlockId;
 use alloy::primitives::Address;
 use alloy::providers::{Provider, ProviderBuilder, WsConnect};
 use alloy::rpc::types::Filter;
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
     aerodrome_slipstream::pool::{AerodromeSlipstreamPool, ICLPool},
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
 };
 use amms::state_space::StateSpaceBuilder;
 use std::str::FromStr;

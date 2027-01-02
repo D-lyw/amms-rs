@@ -23,20 +23,20 @@ use alloy::{
     sol,
     sol_types::SolCall,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, Variant, AMM},
-        stelaxis_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::Variant,
+    amm::AMM,
+    stelaxis_prop::{
             encode_stelaxis_lane, stelaxis_block_time, stelaxis_lane_slot, stelaxis_slot_deadline,
             titan::apply_titan_snapshot, types::StelaxisLaneState, StelaxisPropPool,
             STELAXIS_BLOCK_TAG_FLAG, STELAXIS_VENUE_ADDRESS,
         },
-    },
-    state_space::{
+};
+use amms::state_space::{
         titan_stream::{fetch_overrides_snapshot, DEFAULT_OVERRIDES_RPC_URL},
         StateSpaceBuilder,
-    },
-};
+    };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,

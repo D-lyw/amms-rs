@@ -54,7 +54,7 @@
 //! 3. **初始化**: 通过 `convertToAssets(1e18)` 探测每个代币是否为 ERC4626
 //!    （池合约的 immutable asset_types 无 public getter，无法直接读取）。
 
-use crate::amms::{amm::AutomatedMarketMaker, amm::SyncAction, error::AMMError};
+use crate::core::{amm::AutomatedMarketMaker, amm::SyncAction, error::AMMError};
 use alloy::{
     eips::BlockId,
     network::Network,
@@ -2681,7 +2681,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_curve_ng_cryptoswap_init() -> eyre::Result<()> {
-        use crate::amms::amm::AutomatedMarketMaker;
+        use crate::core::amm::AutomatedMarketMaker;
         use crate::amms::curve_ng::types::{CurveNGPool, CurveNGPoolType};
         use alloy::eips::BlockId;
         use alloy::primitives::{address, U256};
@@ -2780,7 +2780,7 @@ mod tests {
     /// 测试池: UwU/WETH (factory-twocrypto-19)
     #[tokio::test]
     async fn test_curve_ng_twocrypto_init() -> eyre::Result<()> {
-        use crate::amms::amm::AutomatedMarketMaker;
+        use crate::core::amm::AutomatedMarketMaker;
         use crate::amms::curve_ng::types::{CurveNGPool, CurveNGPoolType};
         use alloy::eips::BlockId;
         use alloy::primitives::{address, U256};
@@ -2863,7 +2863,7 @@ mod tests {
     /// 测试另一个 TriCrypto 池子确保实现稳定性
     #[tokio::test]
     async fn test_curve_ng_tricrypto_multiple() -> eyre::Result<()> {
-        use crate::amms::amm::AutomatedMarketMaker;
+        use crate::core::amm::AutomatedMarketMaker;
         use crate::amms::curve_ng::types::{CurveNGPool, CurveNGPoolType};
         use alloy::eips::BlockId;
         use alloy::primitives::{address, U256};
@@ -2939,7 +2939,7 @@ mod tests {
     }
     #[tokio::test]
     async fn test_curve_ng_recalculate_d_consistency() -> eyre::Result<()> {
-        use crate::amms::amm::AutomatedMarketMaker;
+        use crate::core::amm::AutomatedMarketMaker;
         use crate::amms::curve_ng::types::{CurveNGPool, CurveNGPoolType};
         use alloy::eips::BlockId;
         use alloy::primitives::address;

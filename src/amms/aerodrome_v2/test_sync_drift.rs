@@ -19,7 +19,8 @@ mod tests {
         sol_types::SolEvent,
     };
 
-    use crate::amms::{aerodrome_v2::AerodromeV2Pool, amm::AutomatedMarketMaker};
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::aerodrome_v2::AerodromeV2Pool;
 
     // ============================================================================
     // Contract Interfaces

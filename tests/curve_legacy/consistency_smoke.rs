@@ -3,10 +3,8 @@ use alloy::{
     primitives::{address, U256},
     providers::{Provider, ProviderBuilder},
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_legacy::types::{CurveLegacyPool, CurveLegacyPoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_legacy::types::{CurveLegacyPool, CurveLegacyPoolType};
 use eyre::Result;
 
 use crate::common::{quotes::assert_diff_within_ppm, rpc::provider_url_required};

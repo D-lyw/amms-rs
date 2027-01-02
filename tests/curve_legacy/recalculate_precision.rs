@@ -4,10 +4,8 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType},
-};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::curve_legacy::{CurveLegacyPool, CurveLegacyPoolType};
 
 sol! {
     #[sol(rpc)]

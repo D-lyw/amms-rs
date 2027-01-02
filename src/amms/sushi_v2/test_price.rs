@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::amms::amm::AutomatedMarketMaker;
+    use crate::core::amm::AutomatedMarketMaker;
     use crate::amms::sushi_v2::SushiV2Pool;
     use alloy::{
         eips::BlockId,
@@ -34,7 +34,7 @@ mod tests {
         }
     }
 
-    use crate::amms::Token;
+    use crate::core::Token;
 
     #[tokio::test]
     async fn test_calculate_price() -> Result<()> {

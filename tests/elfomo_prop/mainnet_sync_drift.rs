@@ -64,7 +64,7 @@ use amms::amms::elfomo_prop::{
     ElfomoFiPropPool, ELFOMO_FACTORY_ADDRESS, ELFOMO_POOL_ADDRESS, ELFOMO_ROUTER_ADDRESS,
     ELFOMO_TRADE_EVENT, ELFOMO_USDT0_ADDRESS, ELFOMO_VAULT_ADDRESS, ELFOMO_XETH_ADDRESS,
 };
-use amms::amms::Token;
+use amms::core::Token;
 use amms::state_space::{RealtimeSyncSource, StateSpaceBuilder};
 use eyre::Result;
 use tracing::{info, warn};

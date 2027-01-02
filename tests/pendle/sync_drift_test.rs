@@ -19,7 +19,8 @@ use alloy::{
     rpc::types::{Filter, Log},
     sol,
 };
-use amms::amms::{amm::AutomatedMarketMaker, pendle::PendlePool};
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::pendle::PendlePool;
 use eyre::Result;
 use std::{
     process::{Child, Command, Stdio},

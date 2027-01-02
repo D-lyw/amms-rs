@@ -6,7 +6,7 @@
 //! - 修复后必须仍是 410（与链上一致）。
 
 use alloy::primitives::{address, Address, U256};
-use amms::amms::amm::AutomatedMarketMaker;
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::curve_legacy::{CurveLegacyPool, CurveLegacyPoolType};
 use eyre::Result;
 

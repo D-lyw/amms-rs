@@ -16,9 +16,12 @@ use tokio::time::sleep;
 
 use super::abi::IVault;
 use super::{AmpState, BalancerV2Factory, BalancerV2Pool, BalancerV2PoolType, TokenState};
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
+};
+use crate::amms::{
+    amm::AMM,
     factory::DiscoverySync,
 };
 
@@ -49,7 +52,7 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetBalancerV2PoolDataBatchRequest,
-    "src/amms/abi/GetBalancerV2PoolDataBatchRequest.json"
+    "src/core/abi/GetBalancerV2PoolDataBatchRequest.json"
 );
 
 impl DiscoverySync for BalancerV2Factory {

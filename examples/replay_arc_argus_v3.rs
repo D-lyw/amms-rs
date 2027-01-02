@@ -14,9 +14,13 @@
 use std::str::FromStr;
 
 use alloy::primitives::{Address, U256};
-use amms::amms::{
-    amm::AutomatedMarketMaker, fot, fot::FotTaxType, uniswap_v3::UniswapV3Pool, Token,
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    fot,
+    fot::FotTaxType,
+    Token,
 };
+use amms::amms::uniswap_v3::UniswapV3Pool;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

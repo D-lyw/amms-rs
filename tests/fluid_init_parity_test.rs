@@ -11,8 +11,9 @@ use alloy::{
     primitives::Address,
     providers::{Provider, ProviderBuilder},
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     fluid_dex::{FluidDexFactory, FluidDexPool, FLUID_DEX_RESOLVER},
 };
 use std::str::FromStr;

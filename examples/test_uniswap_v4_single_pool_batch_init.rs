@@ -10,13 +10,12 @@ use alloy::{
     rpc::client::ClientBuilder,
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        uniswap_v4::{IPoolManager::PoolKey, UniswapV4Pool},
-    },
-    state_space::StateSpaceBuilder,
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    uniswap_v4::{IPoolManager::PoolKey, UniswapV4Pool},
 };
+use amms::state_space::StateSpaceBuilder;
 
 fn parse_env_address(key: &str, default: Address) -> Address {
     std::env::var(key)

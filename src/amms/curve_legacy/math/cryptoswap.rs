@@ -1,4 +1,4 @@
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 use alloy::primitives::U256;
 
 /// Legacy wrapper - kept for API compatibility

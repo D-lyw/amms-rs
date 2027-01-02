@@ -35,10 +35,12 @@ use crate::amms::uniswap_v4::UniswapV4Factory;
 use crate::amms::{balancer_v2::BalancerV2Factory, balancer_v3::BalancerV3Factory};
 
 use super::{amm::Variant, uniswap_v2::UniswapV2Factory, uniswap_v3::UniswapV3Factory};
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,

@@ -5,12 +5,13 @@ use alloy::{
     rpc::types::{Filter, Log},
     sol_types::SolEvent,
 };
-use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
-    curve_ng::{
-        CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoVariant, ICurveNGPool, ICurveTwoCryptoEvent,
-    },
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
 };
+use amms::amms::curve_ng::{
+        CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoVariant, ICurveNGPool, ICurveTwoCryptoEvent,
+    };
 use eyre::Result;
 use std::{env, str::FromStr};
 

@@ -5,9 +5,10 @@ use alloy::{
     rpc::{client::ClientBuilder, types::Filter},
     transports::layers::{RetryBackoffLayer, ThrottleLayer},
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
     aerodrome_slipstream::pool::{AerodromeSlipstreamPool, ICLPool},
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
 };
 use std::{env, str::FromStr, sync::Arc};
 

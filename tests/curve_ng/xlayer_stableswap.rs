@@ -5,8 +5,12 @@ use alloy::{
     rpc::types::{Filter, Log},
     sol_types::SolValue,
 };
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
+};
 use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+    amm::AMM,
     curve_ng::{
         CurveNGFactory, CurveNGPool, CurveNGPoolType, GetCurveNGStableSwapRuntimeDataBatchRequest,
         StableSwapRuntimeData,

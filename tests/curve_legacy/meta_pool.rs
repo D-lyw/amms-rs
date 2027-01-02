@@ -1,11 +1,10 @@
 use alloy::primitives::{address, U256};
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        curve_legacy::{CurveLegacyPool, CurveLegacyPoolType, LegacyStableSwapType},
-    },
-    state_space::StateSpace,
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    curve_legacy::{CurveLegacyPool, CurveLegacyPoolType, LegacyStableSwapType},
 };
+use amms::state_space::StateSpace;
 
 fn wad(n: u64) -> U256 {
     U256::from(n) * U256::from(10).pow(U256::from(18))

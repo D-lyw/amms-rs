@@ -19,13 +19,11 @@
 use std::time::{Duration, Instant};
 
 use alloy::{eips::BlockId, primitives::U256, providers::ProviderBuilder};
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    metric_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::metric_prop::{
         quote::quote_for_pool, swap::swap_exact_out_mut, titan::apply_titan_snapshot,
         MetricPropPool,
-    },
-};
+    };
 use eyre::{eyre, Result};
 
 use crate::mainnet_fork::{

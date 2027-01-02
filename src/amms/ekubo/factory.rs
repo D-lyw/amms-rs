@@ -4,9 +4,9 @@
 
 use super::pool::EkuboPool;
 use super::types::EkuboPoolKey;
+use crate::core::error::AMMError;
 use crate::amms::{
     amm::AMM,
-    error::AMMError,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 use alloy::{
@@ -26,19 +26,19 @@ use std::future::Future;
 sol! {
     #[sol(rpc)]
     GetEkuboTickBitmapBatchRequest,
-    "src/amms/abi/GetEkuboTickBitmapBatchRequest.json",
+    "src/core/abi/GetEkuboTickBitmapBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetEkuboTickDataBatchRequest,
-    "src/amms/abi/GetEkuboTickDataBatchRequest.json",
+    "src/core/abi/GetEkuboTickDataBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetEkuboPoolStateBatchRequest,
-    "src/amms/abi/GetEkuboPoolStateBatchRequest.json",
+    "src/core/abi/GetEkuboPoolStateBatchRequest.json",
 }
 
 sol! {

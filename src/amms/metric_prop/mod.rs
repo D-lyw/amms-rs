@@ -59,8 +59,8 @@ use alloy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::amms::amm::{AutomatedMarketMaker, SyncAction};
-use crate::amms::error::AMMError;
+use crate::core::{amm::AutomatedMarketMaker, amm::SyncAction};
+use crate::core::error::AMMError;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()

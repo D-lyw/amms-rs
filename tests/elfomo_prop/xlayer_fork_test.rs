@@ -38,14 +38,12 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     sol,
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    elfomo_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::elfomo_prop::{
         types::{ElfomoLadderConfig, IElfomoFiFactory},
         ElfomoFiPropPool, ELFOMO_FACTORY_ADDRESS, ELFOMO_POOL_ADDRESS, ELFOMO_ROUTER_ADDRESS,
         ELFOMO_USDT0_ADDRESS, ELFOMO_VAULT_ADDRESS, ELFOMO_XETH_ADDRESS,
-    },
-};
+    };
 use eyre::Result;
 
 /// 读取某块的完整 ladder（生产同路径：`getSupportedPairs()` 定位 profile 存储键

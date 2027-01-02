@@ -20,17 +20,16 @@ use alloy::{
     rpc::types::Filter,
     sol_types::SolValue,
 };
-use amms::{
-    amms::{
-        amm::{AutomatedMarketMaker, AMM},
-        binaryfi_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::{
+    amm::AMM,
+    binaryfi_prop::{
             BinaryFiPropPool, GetBinaryFiPropStateBatchRequest, IBinaryFiPropPool, Snapshot,
             BINARYFI_ASSET_COUNT, BINARYFI_ENGINE_ADDRESS, BINARYFI_POOL_ADDRESS,
             BINARYFI_ROUTER_ADDRESS, BINARYFI_UPDATE_EVENT,
         },
-    },
-    state_space::StateSpaceBuilder,
 };
+use amms::state_space::StateSpaceBuilder;
 use eyre::Result;
 
 // ============================================================

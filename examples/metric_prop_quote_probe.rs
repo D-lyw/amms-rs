@@ -16,15 +16,13 @@ use alloy::{
     sol,
     sol_types::{SolCall, SolValue},
 };
-use amms::amms::{
-    amm::AutomatedMarketMaker,
-    metric_prop::{
+use amms::core::amm::AutomatedMarketMaker;
+use amms::amms::metric_prop::{
         quote::quote_for_pool,
         titan::{apply_titan_snapshot, metric_venue_quote_addresses},
         types::METRIC_SWAP_QUOTER,
         MetricPropPool,
-    },
-};
+    };
 use amms::state_space::titan_stream::TitanOverridesSnapshot;
 
 sol! {

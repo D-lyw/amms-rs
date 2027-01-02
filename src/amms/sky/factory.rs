@@ -4,9 +4,13 @@
 //! This module provides a placeholder factory implementation for API consistency
 //! with other AMM types in the framework.
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
+};
+use crate::amms::{
+    amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
     sky::SkyConverter,
 };

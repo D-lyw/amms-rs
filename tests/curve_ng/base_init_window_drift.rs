@@ -4,8 +4,9 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     rpc::types::{Filter, Log},
 };
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+    amm::AMM,
     curve_ng::{CurveNGPool, CurveNGPoolType, ICurveNGPool},
 };
 use eyre::{eyre, Result};

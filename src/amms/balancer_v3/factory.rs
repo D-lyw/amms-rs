@@ -12,9 +12,12 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use super::{BalancerV3Pool, BalancerV3PoolType, IVaultV3, V3TokenState};
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
+};
+use crate::amms::{
+    amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 
@@ -41,7 +44,7 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetBalancerV3PoolDataBatchRequest,
-    "src/amms/abi/GetBalancerV3PoolDataBatchRequest.json"
+    "src/core/abi/GetBalancerV3PoolDataBatchRequest.json"
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

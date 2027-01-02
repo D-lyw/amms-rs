@@ -16,8 +16,10 @@ use alloy::{
     sol_types::SolCall,
 };
 
+use amms::core::amm::AutomatedMarketMaker;
 use amms::amms::{
-    amm::{AutomatedMarketMaker, Variant, AMM},
+    amm::Variant,
+    amm::AMM,
     factory::DiscoverySync,
     jolt_prop::{
         encode_jolt_lane_word, factory::JoltPropFactory, jolt_lane_base, types::IJoltVenue,

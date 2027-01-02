@@ -22,8 +22,12 @@ use alloy::{
     sol,
     sol_types::SolEvent,
 };
+use amms::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
+};
 use amms::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+    amm::AMM,
     metadex_slipstream_v3::{IMetadexSlipstreamV3PoolEvents, MetadexSlipstreamV3Pool},
 };
 use eyre::Result;

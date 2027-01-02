@@ -1,10 +1,16 @@
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_POOL_RESERVE, MPFR_T_PRECISION},
     error::AMMError,
-    factory::{AutomatedMarketMakerFactory, DiscoverySync},
     float::u256_to_float,
-    get_token_decimals, Token, IERC20,
+    get_token_decimals,
+    Token,
+    IERC20,
+};
+use crate::amms::{
+    amm::AMM,
+    factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 use alloy::{
     consensus::BlockHeader,
@@ -4014,8 +4020,9 @@ mod tests {
     };
     use std::str::FromStr;
 
+    use crate::core::amm::AutomatedMarketMaker;
     use crate::amms::{
-        amm::{AutomatedMarketMaker, AMM},
+        amm::AMM,
         factory::DiscoverySync,
         fluid_dex::{
             DexReservesResolver, FluidDexFactory, FluidDexPool, FluidDexT1, FLUID_DEX_RESOLVER,

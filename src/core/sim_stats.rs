@@ -14,7 +14,7 @@
 //! # 用法
 //!
 //! ```no_run
-//! use amms::amms::sim_stats;
+//! use amms::core::sim_stats;
 //!
 //! // 生产：按批开启/关闭，取快照后打印最贵的池
 //! sim_stats::set_enabled(true);

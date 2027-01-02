@@ -45,8 +45,9 @@ use alloy::{
 use eyre::Result;
 use std::sync::Arc;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
 };
 pub use types::{
@@ -1029,7 +1030,7 @@ impl AutomatedMarketMaker for CurveLegacyPool {
         let amount_in = U256::from(10).pow(U256::from(in_decimals));
         let amount_out = self.simulate_swap(base_token, quote_token, amount_in)?;
 
-        use crate::amms::float::u256_to_float;
+        use crate::core::float::u256_to_float;
         let amount_out_f = u256_to_float(amount_out)?;
         let precision_out = 10u64.pow(out_decimals as u32) as f64;
         // precision_out 是 f64，amount_out_f 是 rug::Float，需要先将 Float 转为 f64
@@ -1390,7 +1391,7 @@ impl AutomatedMarketMaker for CurveLegacyPool {
                 let decimals = if coin == Address::repeat_byte(0xee) {
                     18
                 } else {
-                    let token = crate::amms::IERC20::new(coin, provider.clone());
+                    let token = crate::core::IERC20::new(coin, provider.clone());
                     token
                         .decimals()
                         .block(block_number)

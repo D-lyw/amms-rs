@@ -1,5 +1,5 @@
 use super::{price_diff_check, unscale_from_1e12, FluidDexPool, FLUID_DEX_RESOLVER};
-use crate::amms::amm::AutomatedMarketMaker;
+use crate::core::amm::AutomatedMarketMaker;
 use alloy::{
     eips::BlockId,
     primitives::{address, Address, U256},
@@ -246,14 +246,14 @@ async fn test_fluid_dex_boundary_revert() -> Result<()> {
     // This test verifies that if the range is 100% (upper_range_1e27 is zero),
     // the simulation returns 0 instead of skipping the check.
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),
@@ -296,14 +296,14 @@ fn test_price_diff_check_matches_contract_formula() {
 #[test]
 fn test_pool_not_initialized_returns_zero() {
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),
@@ -329,14 +329,14 @@ fn test_pool_not_initialized_returns_zero() {
 #[test]
 fn test_amount_limits_return_zero() {
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),
@@ -372,14 +372,14 @@ fn test_amount_limits_return_zero() {
 #[tokio::test]
 async fn test_fluid_dex_dust_protection() -> eyre::Result<()> {
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),
@@ -421,14 +421,14 @@ async fn test_fluid_dex_dust_protection() -> eyre::Result<()> {
 #[tokio::test]
 async fn test_fluid_dex_utilization_limit() -> eyre::Result<()> {
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),
@@ -466,14 +466,14 @@ async fn test_fluid_dex_utilization_limit() -> eyre::Result<()> {
 #[test]
 fn test_fluid_dex_swap_in_limiting_amounts() {
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),
@@ -503,7 +503,7 @@ fn test_fluid_dex_swap_in_limiting_amounts() {
     let result = pool.simulate_swap(pool.token_a.address, pool.token_b.address, just_over);
     let err = result.expect_err("input above 50% of imaginary reserves must revert like the contract");
     assert!(
-        matches!(err, crate::amms::error::AMMError::ArithmeticError),
+        matches!(err, crate::core::error::AMMError::ArithmeticError),
         "unexpected error kind: {err:?}"
     );
 
@@ -526,14 +526,14 @@ async fn test_fluid_dex_oseth_eth_panic_repro() -> Result<()> {
     // This should result in an error or 0 instead of success.
 
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: ETH_ADDRESS,
         decimals: 18,
         symbol: "ETH".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: OSETH_TOKEN,
         decimals: 18,
         symbol: "osETH".to_string(),
@@ -590,14 +590,14 @@ async fn test_reproduce_0xc065_panic() -> Result<()> {
     let oseth = address!("f1C9acDc66974dFB6dEcB12aA385b9cD01190E38");
     let eth = address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
 
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: oseth,
         decimals: 18,
         symbol: "osETH".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: eth,
         decimals: 18,
         symbol: "ETH".to_string(),
@@ -663,14 +663,14 @@ async fn test_reproduce_0xc065_panic() -> Result<()> {
 #[tokio::test]
 async fn test_fluid_dex_exact_out_zero_amount() -> Result<()> {
     let mut pool = FluidDexPool::default();
-    pool.token_a = crate::amms::Token {
+    pool.token_a = crate::core::Token {
         address: address!("0000000000000000000000000000000000000001"),
         decimals: 18,
         symbol: "T0".to_string(),
         chain_id: 1,
         fot_tax: None,
     };
-    pool.token_b = crate::amms::Token {
+    pool.token_b = crate::core::Token {
         address: address!("0000000000000000000000000000000000000002"),
         decimals: 18,
         symbol: "T1".to_string(),

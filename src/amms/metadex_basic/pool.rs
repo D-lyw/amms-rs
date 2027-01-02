@@ -25,12 +25,17 @@ use rug::{ops::Pow, Float};
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, Duration};
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_POOL_RESERVE, MPFR_T_PRECISION},
-    ekubo::math::muldiv,
     error::AMMError,
-    fot, Token,
+    fot,
+    Token,
+};
+use crate::amms::{
+    amm::AMM,
+    ekubo::math::muldiv,
 };
 
 // ---------------------------------------------------------------------------
@@ -41,7 +46,7 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     IGetMetadexBasicPoolDataBatchRequest,
-    "src/amms/abi/GetMetadexBasicPoolDataBatchRequest.json"
+    "src/core/abi/GetMetadexBasicPoolDataBatchRequest.json"
 );
 pub use IGetMetadexBasicPoolDataBatchRequest::IGetMetadexBasicPoolDataBatchRequestInstance;
 

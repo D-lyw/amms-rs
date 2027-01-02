@@ -9,11 +9,12 @@
 //! `fetch_snapshot_at` 不持任何 state 锁；写回由调用方在短写锁里对 current
 //! existing 做 merge。
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
     evm_storage::storage_slots_at_chunked,
 };
+use crate::amms::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,

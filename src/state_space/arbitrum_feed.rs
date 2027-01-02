@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn invalid_block_range_is_treated_as_temporarily_unreadable() {
-        let err = StateSpaceError::AMMError(crate::amms::error::AMMError::Msg(
+        let err = StateSpaceError::AMMError(crate::core::error::AMMError::Msg(
             "server returned an error response: error code -32000: invalid block range params"
                 .to_string(),
         ));
@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn rpc_internal_error_is_treated_as_temporarily_unreadable() {
-        let err = StateSpaceError::AMMError(crate::amms::error::AMMError::Msg(
+        let err = StateSpaceError::AMMError(crate::core::error::AMMError::Msg(
             "server returned an error response: error code -32603: Internal error".to_string(),
         ));
         assert!(

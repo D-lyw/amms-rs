@@ -26,7 +26,8 @@ use alloy::providers::Provider;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
-use crate::amms::amm::{AutomatedMarketMaker, Variant, AMM};
+use crate::core::amm::AutomatedMarketMaker;
+use crate::amms::{amm::Variant, amm::AMM};
 use crate::amms::stelaxis_prop::types::IStelaxisVenue;
 
 use super::hooks::HookRegistry;

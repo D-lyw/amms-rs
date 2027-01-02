@@ -1,18 +1,22 @@
 use std::sync::Arc;
 
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_V3_LIQUIDITY, MPFR_T_PRECISION},
     error::AMMError,
-    factory::{AutomatedMarketMakerFactory, DiscoverySync},
     get_token_decimals,
+    Token,
+};
+use crate::amms::{
+    amm::AMM,
+    factory::{AutomatedMarketMakerFactory, DiscoverySync},
     uniswap_v3::{
         GetUniswapV3PoolStaticMetaBatchRequest, GetUniswapV3PoolTickBitmapBatchRequest,
         GetUniswapV3PoolTickDataBatchRequest, UniswapV3Factory,
     },
-    Token,
 };
-use crate::amms::consts::{MAX_LIQUIDITY_DISTANCE_WORDS, U256_1};
+use crate::core::consts::{MAX_LIQUIDITY_DISTANCE_WORDS, U256_1};
 use crate::amms::uniswap_v3::{
     GetUniswapV3PoolTickBitmapBatchRequest::TickBitmapInfo,
     GetUniswapV3PoolTickDataBatchRequest::TickDataInfo, UniswapV3Error,
@@ -314,7 +318,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
 
     fn has_sufficient_liquidity(&self) -> bool {
         // 使用方注册的强制保留池（低流动性 dust 池）：直接放行，不走阈值判定。
-        if crate::amms::liquidity_gate::is_force_retained(&self.address()) {
+        if crate::core::liquidity_gate::is_force_retained(&self.address()) {
             return true;
         }
         // Dynamic liquidity threshold based on token decimals
@@ -485,7 +489,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
             return Err(AMMError::Msg("liquidity is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "pancake_v3",
             self.token_a.chain_id,
             amount_in,
@@ -531,7 +535,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
             step.tick_next = step.tick_next.clamp(MIN_TICK, MAX_TICK);
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -634,7 +638,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
             return Err(AMMError::Msg("liquidity is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "pancake_v3",
             self.token_a.chain_id,
             amount_in,
@@ -680,7 +684,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
             step.tick_next = step.tick_next.clamp(MIN_TICK, MAX_TICK);
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -801,7 +805,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
             return Err(AMMError::Msg("liquidity is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_out(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_out(
             "pancake_v3",
             self.token_a.chain_id,
             amount_out,
@@ -847,7 +851,7 @@ impl AutomatedMarketMaker for PancakeV3Pool {
             step.tick_next = step.tick_next.clamp(MIN_TICK, MAX_TICK);
 
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             let swap_target_sqrt_ratio = if zero_for_one {
@@ -1100,7 +1104,7 @@ contract IQuoterV2 {
 sol!(
     #[sol(rpc)]
     GetPancakeV3PoolSlot0BatchRequest,
-    "src/amms/abi/GetPancakeV3PoolSlot0BatchRequest.json",
+    "src/core/abi/GetPancakeV3PoolSlot0BatchRequest.json",
 );
 
 sol! {
@@ -1892,13 +1896,11 @@ mod tests {
         providers::{Provider, ProviderBuilder},
     };
 
-    use crate::amms::{
-        amm::AutomatedMarketMaker,
-        pancake_v3::{
+    use crate::core::amm::AutomatedMarketMaker;
+    use crate::amms::pancake_v3::{
             IPancakeV3FactoryExt::IPancakeV3FactoryExtInstance, IQuoterV2,
             IQuoterV2::IQuoterV2Instance, PancakeV3Pool,
-        },
-    };
+        };
 
     #[tokio::test]
     pub async fn test_pancake_v3_eth_simulate_swap_matches_quoter() -> eyre::Result<()> {

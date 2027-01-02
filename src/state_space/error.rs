@@ -1,7 +1,7 @@
 use alloy::transports::TransportErrorKind;
 use thiserror::Error;
 
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 
 #[derive(Error, Debug)]
 pub enum StateSpaceError {

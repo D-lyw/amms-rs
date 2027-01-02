@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use alloy::primitives::{B256, U256};
 use serde::{Deserialize, Serialize};
 
-use crate::amms::error::AMMError;
+use crate::core::error::AMMError;
 
 use super::arith::{mul_div_ceil, mul_div_floor, ONE_X64};
 use super::provider::{

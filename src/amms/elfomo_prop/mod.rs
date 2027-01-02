@@ -100,11 +100,13 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, instrument, warn};
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     error::AMMError,
     Token,
 };
+use crate::amms::amm::AMM;
 
 use crate::amms::elfomo_prop::types::{
     ElfomoBandProfile, ElfomoLadderConfig, OrderbookLevel, OrderbookSnapshot, ELFOMO_SEED_SLOT,
@@ -177,7 +179,7 @@ pub const ELFOMO_PROFILE_KEY_SCAN: u64 = 8;
 /// 存储读取块高校验（与 `caliber_prop::ensure_storage_block_available` 同一逻辑）。
 ///
 /// elfomo 的 storage 读取（Pool 种子槽价格种子）经 `eth_call` bulk-SLOAD 走
-/// 调用方注入的 provider（见 [`crate::amms::evm_storage`]）；该节点头部可能落后于
+/// 调用方注入的 provider（见 [`crate::core::evm_storage`]）；该节点头部可能落后于
 /// 调用方传入的块高（如 maintenance Resync / coverage 传入的 canonical 头），
 /// 直接查询会触发 `-32019 block is out of range`。超前块**不降级读取**，返回
 /// `BlockNotAvailable`，由 maintenance 层把任务留在队列重试，直到节点收录该块后
@@ -1211,12 +1213,12 @@ impl ElfomoFiPropPool {
         // profile word（slot0 mapping，key = 本 pair 在 `getSupportedPairs()` 中的
         // 下标，见 `fetch_ladder`）。两条槽一次 bulk-SLOAD 读完，经 `eth_call` 走
         // 调用方注入的 provider（官方 WS 网关不开放 eth_getStorageAt，见
-        // `amms::evm_storage`）。
+        // `core::evm_storage`）。
         let slots = [
             B256::from(U256::from(ELFOMO_SEED_SLOT).to_be_bytes::<32>()),
             Self::band_profile_slot(self.ladder.profile_key),
         ];
-        let words = crate::amms::evm_storage::storage_slots_at::<N, P>(
+        let words = crate::core::evm_storage::storage_slots_at::<N, P>(
             &provider,
             self.pool_address,
             &slots,
@@ -1428,7 +1430,7 @@ impl ElfomoFiPropPool {
             }
         }
         let slots: Vec<B256> = keys.iter().map(|k| Self::band_profile_slot(*k)).collect();
-        let words = crate::amms::evm_storage::storage_slots_at::<N, P>(
+        let words = crate::core::evm_storage::storage_slots_at::<N, P>(
             provider,
             self.pool_address,
             &slots,

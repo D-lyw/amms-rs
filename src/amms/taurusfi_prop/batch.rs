@@ -19,10 +19,11 @@ use alloy::{
 };
 use tracing::warn;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
 };
+use crate::amms::amm::AMM;
 
 use super::types::{
     decode_taurusfi_lane, taurusfi_lane_slot, ITaurusFiPricingEngine, ITaurusFiToken,

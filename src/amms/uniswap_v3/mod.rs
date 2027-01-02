@@ -1,13 +1,18 @@
-use super::{
-    amm::{AutomatedMarketMaker, SyncAction, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
+    amm::SyncAction,
     consts::{MIN_V3_LIQUIDITY, MPFR_T_PRECISION},
     error::{AMMError, BatchContractError},
-    factory::{AutomatedMarketMakerFactory, DiscoverySync},
-    fot, get_token_decimals, Token,
+    fot,
+    get_token_decimals,
+    Token,
 };
 use crate::amms::{
-    consts::U256_1, uniswap_v3::GetUniswapV3PoolTickBitmapBatchRequest::TickBitmapInfo,
+    amm::AMM,
+    factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
+use crate::core::consts::U256_1;
+use crate::amms::uniswap_v3::GetUniswapV3PoolTickBitmapBatchRequest::TickBitmapInfo;
 use alloy::{
     eips::BlockId,
     network::Network,
@@ -104,25 +109,25 @@ sol! {
 sol! {
     #[sol(rpc)]
     GetUniswapV3PoolSlot0BatchRequest,
-    "src/amms/abi/GetUniswapV3PoolSlot0BatchRequest.json",
+    "src/core/abi/GetUniswapV3PoolSlot0BatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetUniswapV3PoolTickBitmapBatchRequest,
-    "src/amms/abi/GetUniswapV3PoolTickBitmapBatchRequest.json",
+    "src/core/abi/GetUniswapV3PoolTickBitmapBatchRequest.json",
 }
 
 sol! {
     #[sol(rpc)]
     GetUniswapV3PoolTickDataBatchRequest,
-    "src/amms/abi/GetUniswapV3PoolTickDataBatchRequest.json"
+    "src/core/abi/GetUniswapV3PoolTickDataBatchRequest.json"
 }
 
 sol! {
     #[sol(rpc)]
     GetUniswapV3PoolStaticMetaBatchRequest,
-    "src/amms/abi/GetUniswapV3PoolStaticMetaBatchRequest.json",
+    "src/core/abi/GetUniswapV3PoolStaticMetaBatchRequest.json",
 }
 
 #[derive(Error, Debug)]
@@ -396,7 +401,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "uniswap_v3",
             self.token_a.chain_id,
             amount_in,
@@ -449,15 +454,15 @@ impl AutomatedMarketMaker for UniswapV3Pool {
         };
 
         // ---- tick 跨度表：逐 word 跳步（与原算术逐位等价，见 `tick_span_table` 模块文档）----
-        let span_enabled = crate::amms::tick_span_table::enabled();
-        let mut span_key = crate::amms::tick_span_table::RunKey::new(
+        let span_enabled = crate::core::tick_span_table::enabled();
+        let mut span_key = crate::core::tick_span_table::RunKey::new(
             &self.tick_bitmap,
             zero_for_one,
             self.tick_spacing,
             current_state.liquidity,
             self.fee,
         );
-        let mut span_recorder = crate::amms::tick_span_table::Recorder::new(span_enabled);
+        let mut span_recorder = crate::core::tick_span_table::Recorder::new(span_enabled);
         let mut span_empty_words: i32 = 0;
         let mut span_jump_checked = false;
 
@@ -493,7 +498,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
 
             // Get the next sqrt price from the input amount
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             // Target spot price
@@ -594,7 +599,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
                     span_key,
                     tick_before,
                     sqrt_before,
-                    crate::amms::tick_span_table::SpanStep {
+                    crate::core::tick_span_table::SpanStep {
                         end_tick: current_state.tick,
                         end_sqrt: current_state.sqrt_price_x_96,
                         amount_in: step.amount_in,
@@ -607,10 +612,10 @@ impl AutomatedMarketMaker for UniswapV3Pool {
                 if span_chainable {
                     span_empty_words += 1;
                     if !span_jump_checked
-                        && span_empty_words >= crate::amms::tick_span_table::GATE_EMPTY_WORDS
+                        && span_empty_words >= crate::core::tick_span_table::GATE_EMPTY_WORDS
                     {
                         span_jump_checked = true;
-                        if let Some(span_jump) = crate::amms::tick_span_table::try_jump(
+                        if let Some(span_jump) = crate::core::tick_span_table::try_jump(
                             &self.tick_bitmap,
                             span_key,
                             current_state.tick,
@@ -641,7 +646,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
                     span_jump_checked = false;
                 }
                 if current_state.liquidity != span_key.liquidity {
-                    span_key = crate::amms::tick_span_table::RunKey::new(
+                    span_key = crate::core::tick_span_table::RunKey::new(
                         &self.tick_bitmap,
                         zero_for_one,
                         self.tick_spacing,
@@ -681,7 +686,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_in(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_in(
             "uniswap_v3",
             self.token_a.chain_id,
             amount_in,
@@ -732,15 +737,15 @@ impl AutomatedMarketMaker for UniswapV3Pool {
         };
 
         // ---- tick 跨度表：逐 word 跳步（与原算术逐位等价，见 `tick_span_table` 模块文档）----
-        let span_enabled = crate::amms::tick_span_table::enabled();
-        let mut span_key = crate::amms::tick_span_table::RunKey::new(
+        let span_enabled = crate::core::tick_span_table::enabled();
+        let mut span_key = crate::core::tick_span_table::RunKey::new(
             &self.tick_bitmap,
             zero_for_one,
             self.tick_spacing,
             current_state.liquidity,
             self.fee,
         );
-        let mut span_recorder = crate::amms::tick_span_table::Recorder::new(span_enabled);
+        let mut span_recorder = crate::core::tick_span_table::Recorder::new(span_enabled);
         let mut span_empty_words: i32 = 0;
         let mut span_jump_checked = false;
 
@@ -776,7 +781,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
 
             // Get the next sqrt price from the input amount
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             // Target spot price
@@ -876,7 +881,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
                     span_key,
                     tick_before,
                     sqrt_before,
-                    crate::amms::tick_span_table::SpanStep {
+                    crate::core::tick_span_table::SpanStep {
                         end_tick: current_state.tick,
                         end_sqrt: current_state.sqrt_price_x_96,
                         amount_in: step.amount_in,
@@ -889,10 +894,10 @@ impl AutomatedMarketMaker for UniswapV3Pool {
                 if span_chainable {
                     span_empty_words += 1;
                     if !span_jump_checked
-                        && span_empty_words >= crate::amms::tick_span_table::GATE_EMPTY_WORDS
+                        && span_empty_words >= crate::core::tick_span_table::GATE_EMPTY_WORDS
                     {
                         span_jump_checked = true;
-                        if let Some(span_jump) = crate::amms::tick_span_table::try_jump(
+                        if let Some(span_jump) = crate::core::tick_span_table::try_jump(
                             &self.tick_bitmap,
                             span_key,
                             current_state.tick,
@@ -923,7 +928,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
                     span_jump_checked = false;
                 }
                 if current_state.liquidity != span_key.liquidity {
-                    span_key = crate::amms::tick_span_table::RunKey::new(
+                    span_key = crate::core::tick_span_table::RunKey::new(
                         &self.tick_bitmap,
                         zero_for_one,
                         self.tick_spacing,
@@ -977,7 +982,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
             return Err(AMMError::Msg("sqrt_price is zero".into()));
         }
 
-        let mut probe = crate::amms::sim_stats::SimProbe::exact_out(
+        let mut probe = crate::core::sim_stats::SimProbe::exact_out(
             "uniswap_v3",
             self.token_a.chain_id,
             amount_out,
@@ -1042,7 +1047,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
 
             // Get the next sqrt price from the input amount
             step.sqrt_price_next_x96 =
-                crate::amms::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
+                crate::core::tick_math_cache::sqrt_ratio_at_tick_cached_or_compute(step.tick_next)
                     .map_err(UniswapV3Error::from)?;
 
             // Target spot price
@@ -1228,7 +1233,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
 
     fn has_sufficient_liquidity(&self) -> bool {
         // 使用方注册的强制保留池（低流动性 dust 池）：直接放行，不走阈值判定。
-        if crate::amms::liquidity_gate::is_force_retained(&self.address()) {
+        if crate::core::liquidity_gate::is_force_retained(&self.address()) {
             return true;
         }
         // Dynamic liquidity threshold based on token decimals
@@ -1280,7 +1285,7 @@ impl AutomatedMarketMaker for UniswapV3Pool {
         // 距离约束：命中 tick 必须靠近当前价格，避免远距大额流动性（死池/空洞）误放行。
         let max_dist = self.tick_spacing as i64
             * 256
-            * crate::amms::consts::MAX_LIQUIDITY_DISTANCE_WORDS as i64;
+            * crate::core::consts::MAX_LIQUIDITY_DISTANCE_WORDS as i64;
         self.ticks.iter().any(|(&tick, info)| {
             info.liquidity_gross >= l_thresh && (tick as i64 - self.tick as i64).abs() <= max_dist
         })

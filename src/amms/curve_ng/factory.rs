@@ -6,7 +6,8 @@ use super::{
     types::{CurveIndexSignature, CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoVariant},
     AMMError,
 };
-use crate::amms::amm::{AutomatedMarketMaker, AMM};
+use crate::core::amm::AutomatedMarketMaker;
+use crate::amms::amm::AMM;
 use alloy::{
     eips::BlockId,
     network::Network,
@@ -60,28 +61,28 @@ sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetCurveNGPoolDataBatchRequest,
-    "src/amms/abi/GetCurveNGPoolDataBatchRequest.json"
+    "src/core/abi/GetCurveNGPoolDataBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetCurveNGStableSwapRuntimeDataBatchRequest,
-    "src/amms/abi/GetCurveNGStableSwapRuntimeDataBatchRequest.json"
+    "src/core/abi/GetCurveNGStableSwapRuntimeDataBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetCurveNGTwoCryptoRuntimeDataBatchRequest,
-    "src/amms/abi/GetCurveNGTwoCryptoRuntimeDataBatchRequest.json"
+    "src/core/abi/GetCurveNGTwoCryptoRuntimeDataBatchRequest.json"
 );
 
 sol!(
     #[allow(missing_docs)]
     #[sol(rpc)]
     GetCurveNGTriCryptoRuntimeDataBatchRequest,
-    "src/amms/abi/GetCurveNGTriCryptoRuntimeDataBatchRequest.json"
+    "src/core/abi/GetCurveNGTriCryptoRuntimeDataBatchRequest.json"
 );
 
 sol! {

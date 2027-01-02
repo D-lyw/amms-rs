@@ -16,9 +16,12 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::amms::{
-    amm::{AutomatedMarketMaker, AMM},
+use crate::core::{
+    amm::AutomatedMarketMaker,
     error::AMMError,
+};
+use crate::amms::{
+    amm::AMM,
     factory::{AutomatedMarketMakerFactory, DiscoverySync},
 };
 
