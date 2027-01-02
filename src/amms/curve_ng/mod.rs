@@ -74,7 +74,23 @@ pub use factory::{
     GetCurveNGTriCryptoRuntimeDataBatchRequest, GetCurveNGTwoCryptoRuntimeDataBatchRequest,
     StableSwapRuntimeData, TriCryptoRuntimeData, TwoCryptoRuntimeData,
 };
-pub use types::{CurveIndexSignature, CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoVariant};
+pub use types::{
+    CurveIndexSignature, CurveNGPool, CurveNGPoolType, CurveNGTwoCryptoPolicyFee,
+    CurveNGTwoCryptoVariant,
+};
+
+/// Multicall3（同地址部署于主流 EVM 链）
+pub(crate) const MULTICALL3_ADDRESS: Address =
+    alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11");
+
+sol! {
+    #[allow(missing_docs)]
+    #[sol(rpc)]
+    interface IMulticall3Timestamp {
+        /// 返回 EVM 的 `block.timestamp`；在历史块上 `eth_call` 即得该块时间戳
+        function getCurrentBlockTimestamp() external view returns (uint256);
+    }
+}
 
 struct StableSwapExchangeComponents {
     dy: U256,
@@ -318,9 +334,66 @@ sol! {
         function version() external view returns (string);
         function VIEW() external view returns (address);
         function MATH() external view returns (address);
+        // v3.x 起存在：费用/价格尺度策略合约；v2.1.0 / v2.1.0d 上调用会 revert
+        function POLICY() external view returns (address);
         function precisions() external view returns (uint256[2]);
         function future_A_gamma_time() external view returns (uint256);
         function last_timestamp() external view returns (uint256);
+    }
+
+    /// `YBOraclizedPolicy` 的费率配置（`config().fee`）
+    #[allow(missing_docs)]
+    struct TwoCryptoPolicyFeeConfig {
+        uint256 base_fee;
+        uint256 capture;
+        uint256 fallback_fee;
+        uint256 relax_time;
+    }
+
+    /// `YBOraclizedPolicy` 的 driver 配置（`config().driver`），本地 quote 不使用，随 `config()` 一起解码
+    #[allow(missing_docs)]
+    struct TwoCryptoPolicyDriverConfig {
+        uint256 fast_half_life;
+        uint256 slow_half_life;
+        uint256 trend_gate;
+        uint256 step_cap;
+        uint256 report_lifetime;
+    }
+
+    /// `YBOraclizedPolicy.config()`：`(fee, driver)`
+    #[allow(missing_docs)]
+    struct TwoCryptoPolicyConfig {
+        TwoCryptoPolicyFeeConfig fee;
+        TwoCryptoPolicyDriverConfig driver;
+    }
+
+    /// `YBOraclizedPolicy.state()`：上次回调/同步时的快照
+    #[allow(missing_docs)]
+    struct TwoCryptoPolicySnapshot {
+        uint256 last_update_ts;
+        uint256 fast_ema;
+        uint256 slow_ema;
+        uint256 price_scale;
+        uint256[2] xp;
+        uint256 d;
+        uint256 last_prices;
+    }
+
+    /// TwoCrypto `POLICY` 策略合约的费率视图接口（v3.x `YBOraclizedPolicy`）。
+    ///
+    /// 池的 `_fee(xp)` 调 `get_fee(xp)`；本地复刻还需要 policy 的快照状态
+    /// （`state()`/`cached_A()`/`config()`）与 Pyth 报告（`get_report()`）。
+    /// 详见 `types::CurveNGTwoCryptoPolicyFee`。
+    #[allow(missing_docs)]
+    #[sol(rpc)]
+    interface ICurveTwoCryptoPolicy {
+        function get_fee(uint256[2] xp) external view returns (uint256);
+        /// `(asset_price, coin0_price, observation_us)`：coin0_price 是已含 basis/汇率的报告价
+        function get_report() external view returns (uint256, uint256, uint256);
+        function state() external view returns (TwoCryptoPolicySnapshot);
+        function config() external view returns (TwoCryptoPolicyConfig);
+        function cached_A() external view returns (uint256);
+        function is_killed() external view returns (bool);
     }
 
     #[allow(missing_docs)]
@@ -1153,10 +1226,6 @@ impl AutomatedMarketMaker for CurveNGPool {
     {
         use alloy::sol_types::SolCall;
 
-        // Multicall3 contract (deployed at same address on all major chains)
-        const MULTICALL3_ADDRESS: Address =
-            alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11");
-
         // Define Multicall3 interface
         alloy::sol! {
             #[sol(rpc)]
@@ -1180,6 +1249,8 @@ impl AutomatedMarketMaker for CurveNGPool {
             function stored_rates() external view returns (uint256[] memory);
             function future_A_gamma_time() external view returns (uint256);
             function last_timestamp() external view returns (uint256);
+            // v3.x 池的有效费率（policy 覆盖值非零时即其值，否则回退到原生曲线）
+            function fee() external view returns (uint256);
         }
 
         // Define price_scale functions separately to avoid name collision in sol! macro
@@ -1204,8 +1275,8 @@ impl AutomatedMarketMaker for CurveNGPool {
                 .await?;
             }
             CurveNGPoolType::TwoCrypto => {
-                // TwoCrypto: 2 balances + 1 price_scale + 1 D + 2 ramp timestamps = 6 calls
-                let mut calls = Vec::with_capacity(6);
+                // TwoCrypto: 2 balances + 1 price_scale + 1 D + 2 ramp timestamps + fee = 7 calls
+                let mut calls = Vec::with_capacity(7);
 
                 // balance(0), balance(1)
                 for i in 0..2u8 {
@@ -1238,6 +1309,51 @@ impl AutomatedMarketMaker for CurveNGPool {
                     target: self.address,
                     allowFailure: true,
                     callData: last_timestampCall {}.abi_encode().into(),
+                });
+                // fee()
+                calls.push(IMulticall3::Call3 {
+                    target: self.address,
+                    allowFailure: true,
+                    callData: feeCall {}.abi_encode().into(),
+                });
+
+                // v3.x policy 费率模型：报告 / 快照 / A / 配置 / kill 开关
+                let policy_base = calls.len();
+                if let Some(policy) = self.twocrypto_policy {
+                    calls.push(IMulticall3::Call3 {
+                        target: policy,
+                        allowFailure: true,
+                        callData: ICurveTwoCryptoPolicy::get_reportCall {}.abi_encode().into(),
+                    });
+                    calls.push(IMulticall3::Call3 {
+                        target: policy,
+                        allowFailure: true,
+                        callData: ICurveTwoCryptoPolicy::stateCall {}.abi_encode().into(),
+                    });
+                    calls.push(IMulticall3::Call3 {
+                        target: policy,
+                        allowFailure: true,
+                        callData: ICurveTwoCryptoPolicy::cached_ACall {}.abi_encode().into(),
+                    });
+                    calls.push(IMulticall3::Call3 {
+                        target: policy,
+                        allowFailure: true,
+                        callData: ICurveTwoCryptoPolicy::configCall {}.abi_encode().into(),
+                    });
+                    calls.push(IMulticall3::Call3 {
+                        target: policy,
+                        allowFailure: true,
+                        callData: ICurveTwoCryptoPolicy::is_killedCall {}.abi_encode().into(),
+                    });
+                }
+                // 快照区块的 block.timestamp（给 policy 报告算年龄）
+                let ts_idx = calls.len();
+                calls.push(IMulticall3::Call3 {
+                    target: MULTICALL3_ADDRESS,
+                    allowFailure: true,
+                    callData: IMulticall3Timestamp::getCurrentBlockTimestampCall {}
+                        .abi_encode()
+                        .into(),
                 });
 
                 if let Ok(results) = multicall.aggregate3(calls).call().await {
@@ -1298,6 +1414,77 @@ impl AutomatedMarketMaker for CurveNGPool {
                             &results[5].returnData,
                         ) {
                             self.twocrypto_last_timestamp = Some(t);
+                        }
+                    }
+
+                    // Parse fee (index 6)
+                    if let Some(fee_result) = results.get(6) {
+                        if fee_result.success {
+                            if let Ok(f) =
+                                <feeCall as SolCall>::abi_decode_returns(&fee_result.returnData)
+                            {
+                                self.fee = f;
+                            }
+                        }
+                    }
+
+                    // Parse 快照时间戳
+                    let synced_at_ts = results
+                        .get(ts_idx)
+                        .filter(|r| r.success)
+                        .and_then(|r| {
+                            IMulticall3Timestamp::getCurrentBlockTimestampCall::abi_decode_returns(
+                                &r.returnData,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(U256::ZERO);
+
+                    // Parse v3.x policy 费率模型（顺序与压栈一致）
+                    if self.twocrypto_policy.is_some() {
+                        let field = |k: usize| {
+                            results
+                                .get(policy_base + k)
+                                .filter(|r| r.success)
+                                .map(|r| &r.returnData)
+                        };
+                        let cfg = field(3).and_then(|d| {
+                            ICurveTwoCryptoPolicy::configCall::abi_decode_returns(d).ok()
+                        });
+                        let st = field(1).and_then(|d| {
+                            ICurveTwoCryptoPolicy::stateCall::abi_decode_returns(d).ok()
+                        });
+                        let cached_a = field(2).and_then(|d| {
+                            ICurveTwoCryptoPolicy::cached_ACall::abi_decode_returns(d).ok()
+                        });
+                        let killed = field(4)
+                            .and_then(|d| {
+                                ICurveTwoCryptoPolicy::is_killedCall::abi_decode_returns(d).ok()
+                            })
+                            .unwrap_or(false);
+                        let report = field(0).and_then(|d| {
+                            ICurveTwoCryptoPolicy::get_reportCall::abi_decode_returns(d).ok()
+                        });
+
+                        if let (Some(cfg), Some(st), Some(cached_a)) = (cfg, st, cached_a) {
+                            let (report_price, report_obs_us) = match report {
+                                Some(r) => (if r._0.is_zero() { U256::ZERO } else { r._1 }, r._2),
+                                None => (U256::ZERO, U256::ZERO),
+                            };
+                            self.twocrypto_policy_fee = Some(CurveNGTwoCryptoPolicyFee {
+                                base_fee: cfg.fee.base_fee,
+                                capture: cfg.fee.capture,
+                                fallback_fee: cfg.fee.fallback_fee,
+                                relax_time: cfg.fee.relax_time,
+                                cached_a,
+                                state_xp: [st.xp[0], st.xp[1]],
+                                state_d: st.d,
+                                state_price_scale: st.price_scale,
+                                report_price,
+                                report_obs_us,
+                                killed,
+                                synced_at_ts,
+                            });
                         }
                     }
                 }
@@ -1403,22 +1590,26 @@ impl CurveNGPool {
         P: Provider<N> + Clone,
     {
         // 判定策略：
-        // 1) `version() == "v2.1.0d"` 直接判定 periphery；
-        // 2) 即使 version 不可用，只要 `VIEW() != 0x0` 也判定 periphery。
+        // 1) `version()` 主版本 >= 3（如 `v3.0.0`）→ StableswapV300；`v2.1.0d` → PeripheryV210d；
+        // 2) 版本无法识别时，只要 `VIEW() != 0x0` 也判定 periphery v2.1.0d；
+        // 3) `POLICY() != 0` 时探测 `policy.get_fee(xp)`，非零表示费率被 policy 覆盖（v3.x）。
         // 详见 `math/twocrypto_v210d.rs` 顶部文档。
-        let meta = ICurveTwoCryptoMeta::new(self.address, provider);
+        let meta = ICurveTwoCryptoMeta::new(self.address, provider.clone());
 
         if let Ok(v) = meta.version().block(block_number).call().await {
             self.twocrypto_version = Some(v.clone());
-            if v.trim() == "v2.1.0d" {
-                self.twocrypto_variant = CurveNGTwoCryptoVariant::PeripheryV210d;
+            if let Some(variant) = CurveNGTwoCryptoVariant::from_version(&v) {
+                self.twocrypto_variant = variant;
             }
         }
 
         if let Ok(view_addr) = meta.VIEW().block(block_number).call().await {
             if view_addr != Address::ZERO {
                 self.twocrypto_view = Some(view_addr);
-                self.twocrypto_variant = CurveNGTwoCryptoVariant::PeripheryV210d;
+                // 版本已识别（v3.x）时不降级为 periphery v2.1.0d
+                if self.twocrypto_variant == CurveNGTwoCryptoVariant::StandardV210 {
+                    self.twocrypto_variant = CurveNGTwoCryptoVariant::PeripheryV210d;
+                }
             }
         }
 
@@ -1439,6 +1630,92 @@ impl CurveNGPool {
         if let Ok(v) = meta.last_timestamp().block(block_number).call().await {
             self.twocrypto_last_timestamp = Some(v);
         }
+
+        // v3.x：POLICY 非零时建立费率模型快照（老版本无此函数，调用 revert 即忽略）
+        if let Ok(policy) = meta.POLICY().block(block_number).call().await {
+            if policy != Address::ZERO {
+                self.twocrypto_policy = Some(policy);
+                let synced_at_ts = Self::block_timestamp_at(block_number, provider.clone())
+                    .await
+                    .unwrap_or(U256::ZERO);
+                self.twocrypto_policy_fee =
+                    Self::fetch_twocrypto_policy_fee(policy, block_number, provider, synced_at_ts)
+                        .await;
+            }
+        }
+    }
+
+    /// 读取 v3.x `POLICY` 的费率模型快照（`YBOraclizedPolicy` 语义）。
+    ///
+    /// `synced_at_ts` 为快照区块的 `block.timestamp`（秒），用于计算 Pyth 报告年龄。
+    /// 需要在本地逐 wei 复刻 `policy.get_fee(xp)`，仅凭某个 xp 下的返回值是不够的
+    /// （费率随 swap 方向的 edge 与报告年龄变化），因此这里一次性把 `config()` /
+    /// `state()` / `cached_A()` / `get_report()` / `is_killed()` 全部取回。
+    pub(crate) async fn fetch_twocrypto_policy_fee<N, P>(
+        policy: Address,
+        block_number: BlockId,
+        provider: P,
+        synced_at_ts: U256,
+    ) -> Option<CurveNGTwoCryptoPolicyFee>
+    where
+        N: Network,
+        P: Provider<N> + Clone,
+    {
+        let c = ICurveTwoCryptoPolicy::new(policy, provider);
+        let cfg = c.config().block(block_number).call().await.ok()?;
+        let st = c.state().block(block_number).call().await.ok()?;
+        let cached_a = c.cached_A().block(block_number).call().await.ok()?;
+        let killed = c
+            .is_killed()
+            .block(block_number)
+            .call()
+            .await
+            .unwrap_or(false);
+        // 报告缺失时 get_report() 仍会成功（返回 0），调用失败按"不可用"处理
+        let (report_price, report_obs_us) = match c.get_report().block(block_number).call().await {
+            Ok(r) => {
+                let price = if r._0.is_zero() { U256::ZERO } else { r._1 };
+                (price, r._2)
+            }
+            Err(_) => (U256::ZERO, U256::ZERO),
+        };
+        Some(CurveNGTwoCryptoPolicyFee {
+            base_fee: cfg.fee.base_fee,
+            capture: cfg.fee.capture,
+            fallback_fee: cfg.fee.fallback_fee,
+            relax_time: cfg.fee.relax_time,
+            cached_a,
+            state_xp: [st.xp[0], st.xp[1]],
+            state_d: st.d,
+            state_price_scale: st.price_scale,
+            report_price,
+            report_obs_us,
+            killed,
+            synced_at_ts,
+        })
+    }
+
+    /// 设置 quote 时刻的区块时间戳（秒），用于 v3.x policy 的报告年龄。
+    ///
+    /// 报告折扣窗口内（`age_us < relax_time`）费率随年龄单调上升：用快照块时间
+    /// 估值等价于"假设交易在快照块执行"，对更晚执行的交易会偏乐观。
+    /// 传入即将执行的块时间即可消除这段时间偏差。
+    pub fn set_twocrypto_quote_timestamp(&mut self, ts: U256) {
+        self.twocrypto_quote_ts = Some(ts);
+    }
+
+    /// 指定块的 `block.timestamp`（秒）。
+    pub(crate) async fn block_timestamp_at<N, P>(block: BlockId, provider: P) -> Option<U256>
+    where
+        N: Network,
+        P: Provider<N> + Clone,
+    {
+        IMulticall3Timestamp::new(MULTICALL3_ADDRESS, provider)
+            .getCurrentBlockTimestamp()
+            .block(block)
+            .call()
+            .await
+            .ok()
     }
 
     /// Update cached spot prices
@@ -1488,9 +1765,9 @@ impl CurveNGPool {
         let n_coins = self.n_coins as usize;
         let precision = U256::from(10).pow(U256::from(18));
 
-        // v2.1.0d periphery 优先使用链上 precisions()。
+        // 走 StableswapMath 的 TwoCrypto 变体（v2.1.0d / v3.x）优先使用链上 precisions()。
         let precisions: Vec<U256> = if self.pool_type == CurveNGPoolType::TwoCrypto
-            && self.twocrypto_variant == CurveNGTwoCryptoVariant::PeripheryV210d
+            && self.twocrypto_variant.uses_stableswap_math()
         {
             self.twocrypto_precisions.clone().unwrap_or_else(|| {
                 self.decimals
@@ -1525,7 +1802,7 @@ impl CurveNGPool {
                 return Err("compute_cryptoswap_d: xp length < 2");
             }
 
-            if self.twocrypto_variant == CurveNGTwoCryptoVariant::PeripheryV210d {
+            if self.twocrypto_variant.uses_stableswap_math() {
                 math::twocrypto_v210d::stableswap_newton_d(amp, [xp[0], xp[1]])
                     .map_err(|_| "compute_cryptoswap_d: twocrypto_v210d newton_d failed")
             } else {
@@ -1606,9 +1883,9 @@ impl CurveNGPool {
         let fee_gamma = self.fee_gamma.unwrap_or(U256::ZERO);
 
         if self.pool_type == CurveNGPoolType::TwoCrypto
-            && self.twocrypto_variant == CurveNGTwoCryptoVariant::PeripheryV210d
+            && self.twocrypto_variant.uses_stableswap_math()
         {
-            // v2.1.0d periphery 本地模拟分支；详见 twocrypto_v210d 模块文档。
+            // v2.1.0d periphery / v3.x 本地模拟分支；详见 twocrypto_v210d 模块文档。
             return self.simulate_twocrypto_v210d(i, j, dx, amp, mid_fee, out_fee, fee_gamma);
         }
 
@@ -1789,6 +2066,13 @@ impl CurveNGPool {
 
         let future_a_gamma_time = self.twocrypto_future_a_gamma_time.unwrap_or(U256::ZERO);
         let last_timestamp = self.twocrypto_last_timestamp.unwrap_or(U256::ZERO);
+        let policy = self.twocrypto_policy_fee.as_ref();
+        // policy 费率是报告年龄的函数：优先用调用方注入的 quote 时间，
+        // 否则退化为快照块时间（= 恰好在该块上精确）
+        let now_ts = self
+            .twocrypto_quote_ts
+            .or_else(|| policy.map(|p| p.synced_at_ts))
+            .unwrap_or(U256::ZERO);
 
         math::twocrypto_v210d::get_dy(
             i,
@@ -1804,6 +2088,8 @@ impl CurveNGPool {
             fee_gamma,
             future_a_gamma_time,
             last_timestamp,
+            policy,
+            now_ts,
         )
     }
 

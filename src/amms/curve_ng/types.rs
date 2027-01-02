@@ -39,6 +39,108 @@ pub enum CurveNGTwoCryptoVariant {
     /// v2.1.0d periphery 路径 (TwocryptoView + StableswapMath)
     /// 典型于 YieldBasis 这组特殊池（见 docs.yieldbasis.com）
     PeripheryV210d,
+    /// twocrypto-ng v3.x 路径（`version()` 主版本 >= 3）
+    ///
+    /// 不变量几何与 v2.1.0d 相同（StableswapMath，不再使用 crypto 不变量），
+    /// 但 `_fee` 优先取 `POLICY.get_fee(xp)`；pool 存在 `POLICY` 且其返回值非零时，
+    /// 用其覆盖原生 mid_fee/out_fee/fee_gamma 曲线。
+    /// 详见 `math/twocrypto_v210d.rs` 顶部文档。
+    StableswapV300,
+}
+
+impl CurveNGTwoCryptoVariant {
+    /// 按链上 `version()` 字符串判定 TwoCrypto 变体。
+    ///
+    /// - `v2.1.0d` → `PeripheryV210d`
+    /// - 主版本号 >= 3（如 `v3.0.0`、`v3.1.0`）→ `StableswapV300`
+    /// - 其它版本（含 `v2.1.0`）返回 `None`，由调用方回退到 `VIEW()` 探测/默认标准路径
+    pub fn from_version(version: &str) -> Option<Self> {
+        let v = version.trim();
+        if v == "v2.1.0d" {
+            return Some(Self::PeripheryV210d);
+        }
+        let major = v
+            .strip_prefix('v')?
+            .split('.')
+            .next()?
+            .parse::<u32>()
+            .ok()?;
+        if major >= 3 {
+            Some(Self::StableswapV300)
+        } else {
+            None
+        }
+    }
+
+    /// 是否使用 StableswapMath 不变量（区别于标准 v2.1.0 的 crypto 不变量）
+    pub fn uses_stableswap_math(self) -> bool {
+        matches!(self, Self::PeripheryV210d | Self::StableswapV300)
+    }
+}
+
+/// v3.x 池 `POLICY` 的费率模型快照（`YBOraclizedPolicy` 语义）。
+///
+/// 池的 `_fee(xp)` 在存在 `POLICY` 时优先取 `policy.get_fee(xp)`（非 0 即覆盖，
+/// 并对返回值做 `[MIN_FEE, MAX_FEE]` 截断）。它**不是**一个标量，而是如下确定性函数：
+///
+/// ```text
+/// get_fee(xp_post):
+///   非 swap / 报告不可用(age >= relax_time) / D 失配 / 边际价不朝报告价移动
+///        -> fallback_fee                       （2% 那种"无折扣"档）
+///   否则 -> base_fee + capture * (edge - base_fee)，再按 sqrt(age / relax_time)
+///           混合回 fallback_fee                （有生息 Pyth 报告时的折扣档）
+/// ```
+///
+/// 因此本地必须在 **swap 之后的 xp** 上求值，并且需要 policy 的快照状态
+/// （`state.xp` / `state.D` / `cached_A`）、Pyth 报告价与其年龄。
+/// 这里的字段即该函数所需的全部输入，全部来自链上 view（`config()` / `state()` /
+/// `cached_A()` / `get_report()` / `is_killed()`），逐项复刻在
+/// `math::twocrypto_v210d::policy_fee_rate`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurveNGTwoCryptoPolicyFee {
+    /// 折扣档下限费率（1e10 = 100%）
+    pub base_fee: U256,
+    /// 相对报告价 `edge` 的捕获系数（1e18 = 100%）
+    pub capture: U256,
+    /// 无折扣费率，同时是费率上限
+    pub fallback_fee: U256,
+    /// 折扣完全衰减到 `fallback_fee` 的报告年龄（秒）
+    pub relax_time: U256,
+    /// policy 缓存的 A（`cached_A()`，用于边际价 `get_p`）
+    pub cached_a: U256,
+    /// policy 上次回调/同步时的缩放余额 `state.xp`
+    pub state_xp: [U256; 2],
+    /// policy 快照的 `state.D`（与执行时池的 `D()` 不等则无折扣）
+    pub state_d: U256,
+    /// policy 快照的 `state.price_scale`
+    pub state_price_scale: U256,
+    /// 报告价：coin1 以 coin0 计价（已含 basis pool 与 crvUSD 汇率）；0 表示不可用
+    pub report_price: U256,
+    /// 报告观测时间（微秒，Pyth Lazer 时间轴）
+    pub report_obs_us: U256,
+    /// policy 被 kill 时 `get_fee` 返回 0 → 池回退到原生曲线
+    pub killed: bool,
+    /// 该快照对应区块的时间戳（秒）；报告年龄从此处起算
+    pub synced_at_ts: U256,
+}
+
+impl Default for CurveNGTwoCryptoPolicyFee {
+    fn default() -> Self {
+        Self {
+            base_fee: U256::ZERO,
+            capture: U256::ZERO,
+            fallback_fee: U256::ZERO,
+            relax_time: U256::ZERO,
+            cached_a: U256::ZERO,
+            state_xp: [U256::ZERO, U256::ZERO],
+            state_d: U256::ZERO,
+            state_price_scale: U256::ZERO,
+            report_price: U256::ZERO,
+            report_obs_us: U256::ZERO,
+            killed: false,
+            synced_at_ts: U256::ZERO,
+        }
+    }
 }
 
 /// Curve NG 索引参数签名类型（用于 coins/balances/get_dy）
@@ -158,6 +260,18 @@ pub struct CurveNGPool {
     pub twocrypto_last_timestamp: Option<U256>,
     /// TwoCrypto future_A_gamma_time（用于 _calc_D_ramp 判定）
     pub twocrypto_future_a_gamma_time: Option<U256>,
+    /// TwoCrypto POLICY 合约地址（v3.x 起存在；非零表示费用可能由 policy 覆盖）
+    #[serde(default)]
+    pub twocrypto_policy: Option<Address>,
+    /// POLICY 生效时的费率模型快照（v3.x）。`Some` 表示池的 `_fee` 由 policy 决定。
+    /// 见 [`CurveNGTwoCryptoPolicyFee`]。
+    #[serde(default)]
+    pub twocrypto_policy_fee: Option<CurveNGTwoCryptoPolicyFee>,
+    /// quote 时刻的区块时间戳（秒）。`None` → 用 policy 快照的 `synced_at_ts`
+    /// （即"恰好在快照块上估值"）。报告折扣窗口（`relax_time` 内）费率随年龄单调上升，
+    /// 若调用方知道即将执行的块时间，应注入它以避免把折扣档估得偏乐观。
+    #[serde(default)]
+    pub twocrypto_quote_ts: Option<U256>,
 
     /// 缓存的现货价格 (base_token, quote_token) -> price
     #[serde(skip)]
@@ -211,6 +325,9 @@ impl CurveNGPool {
             twocrypto_precisions: None,
             twocrypto_last_timestamp: None,
             twocrypto_future_a_gamma_time: None,
+            twocrypto_policy: None,
+            twocrypto_policy_fee: None,
+            twocrypto_quote_ts: None,
             spot_prices: std::collections::HashMap::new(),
         }
     }
@@ -220,6 +337,32 @@ impl CurveNGPool {
 mod tests {
     use super::*;
     use alloy::primitives::address;
+
+    #[test]
+    fn test_twocrypto_variant_from_version() {
+        assert_eq!(
+            CurveNGTwoCryptoVariant::from_version("v2.1.0d"),
+            Some(CurveNGTwoCryptoVariant::PeripheryV210d)
+        );
+        assert_eq!(
+            CurveNGTwoCryptoVariant::from_version("v3.0.0"),
+            Some(CurveNGTwoCryptoVariant::StableswapV300)
+        );
+        assert_eq!(
+            CurveNGTwoCryptoVariant::from_version(" v3.1.0 "),
+            Some(CurveNGTwoCryptoVariant::StableswapV300)
+        );
+        // 标准 v2.1.0 不由版本识别（回退 VIEW 探测 / 默认标准路径）
+        assert_eq!(CurveNGTwoCryptoVariant::from_version("v2.1.0"), None);
+        assert_eq!(CurveNGTwoCryptoVariant::from_version("garbage"), None);
+    }
+
+    #[test]
+    fn test_twocrypto_variant_math_paths() {
+        assert!(!CurveNGTwoCryptoVariant::StandardV210.uses_stableswap_math());
+        assert!(CurveNGTwoCryptoVariant::PeripheryV210d.uses_stableswap_math());
+        assert!(CurveNGTwoCryptoVariant::StableswapV300.uses_stableswap_math());
+    }
 
     #[test]
     fn test_new_pool_capability_defaults() {

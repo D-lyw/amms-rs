@@ -546,10 +546,12 @@ impl CurveNGFactory {
         }
 
         // ---------------------------------------------------------
-        // TwoCrypto 变体识别: 标准 v2.1.0 vs periphery v2.1.0d
+        // TwoCrypto 变体识别: 标准 v2.1.0 vs periphery v2.1.0d vs v3.x
         // 判定规则（与单池 detect_twocrypto_variant 保持一致）：
+        // - version() 主版本 >= 3  => StableswapV300
         // - version() == "v2.1.0d" => PeripheryV210d
-        // - VIEW() != 0x0         => PeripheryV210d
+        // - 版本无法识别且 VIEW() != 0x0 => PeripheryV210d
+        // - POLICY() != 0 时探测 policy.get_fee(xp) => 费率覆盖（v3.x）
         // 详细背景见 `math/twocrypto_v210d.rs` 顶部文档。
         // ---------------------------------------------------------
         let mut twocrypto_pools = Vec::new();
@@ -562,25 +564,49 @@ impl CurveNGFactory {
         }
 
         if !twocrypto_pools.is_empty() {
+            // 快照区块时间戳：v3.x policy 的报告年龄以它为基准
+            let block_ts = CurveNGPool::block_timestamp_at(block, provider.clone())
+                .await
+                .unwrap_or(U256::ZERO);
             let mut tasks = FuturesUnordered::new();
             for pool_addr in twocrypto_pools {
                 let provider = provider.clone();
                 tasks.push(async move {
-                    let c = crate::amms::curve_ng::ICurveTwoCryptoMeta::new(pool_addr, provider);
+                    let c = crate::amms::curve_ng::ICurveTwoCryptoMeta::new(
+                        pool_addr,
+                        provider.clone(),
+                    );
 
                     let version = c.version().block(block).call().await.ok();
                     let view = c.VIEW().block(block).call().await.ok();
                     let math = c.MATH().block(block).call().await.ok();
+                    let policy = c.POLICY().block(block).call().await.ok();
                     let precisions = c.precisions().block(block).call().await.ok();
                     let future_a_gamma_time =
                         c.future_A_gamma_time().block(block).call().await.ok();
                     let last_timestamp = c.last_timestamp().block(block).call().await.ok();
+
+                    // v3.x policy 费率模型（费率是 swap 后 xp 与报告年龄的函数，需整份快照）
+                    let mut policy_fee = None;
+                    if let Some(policy_addr) = policy {
+                        if policy_addr != Address::ZERO {
+                            policy_fee = CurveNGPool::fetch_twocrypto_policy_fee(
+                                policy_addr,
+                                block,
+                                provider.clone(),
+                                block_ts,
+                            )
+                            .await;
+                        }
+                    }
 
                     (
                         pool_addr,
                         version,
                         view,
                         math,
+                        policy,
+                        policy_fee,
                         precisions,
                         future_a_gamma_time,
                         last_timestamp,
@@ -588,25 +614,43 @@ impl CurveNGFactory {
                 });
             }
 
-            while let Some((pool_addr, version, view, math, precisions, future_t, last_t)) =
-                tasks.next().await
+            while let Some((
+                pool_addr,
+                version,
+                view,
+                math,
+                policy,
+                policy_fee,
+                precisions,
+                future_t,
+                last_t,
+            )) = tasks.next().await
             {
                 if let Some(AMM::CurveNGPool(pool)) = amms_map.get_mut(&pool_addr) {
                     if let Some(v) = version {
                         pool.twocrypto_version = Some(v.clone());
-                        if v.trim() == "v2.1.0d" {
-                            pool.twocrypto_variant = CurveNGTwoCryptoVariant::PeripheryV210d;
+                        if let Some(variant) = CurveNGTwoCryptoVariant::from_version(&v) {
+                            pool.twocrypto_variant = variant;
                         }
                     }
                     if let Some(view_addr) = view {
                         if view_addr != Address::ZERO {
                             pool.twocrypto_view = Some(view_addr);
-                            pool.twocrypto_variant = CurveNGTwoCryptoVariant::PeripheryV210d;
+                            // 版本已识别（v3.x）时不降级为 periphery v2.1.0d
+                            if pool.twocrypto_variant == CurveNGTwoCryptoVariant::StandardV210 {
+                                pool.twocrypto_variant = CurveNGTwoCryptoVariant::PeripheryV210d;
+                            }
                         }
                     }
                     if let Some(math_addr) = math {
                         if math_addr != Address::ZERO {
                             pool.twocrypto_math = Some(math_addr);
+                        }
+                    }
+                    if let Some(policy_addr) = policy {
+                        if policy_addr != Address::ZERO {
+                            pool.twocrypto_policy = Some(policy_addr);
+                            pool.twocrypto_policy_fee = policy_fee;
                         }
                     }
                     if let Some(p) = precisions {

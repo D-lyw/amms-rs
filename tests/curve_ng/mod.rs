@@ -11,5 +11,6 @@ mod recalculate_precision;
 mod simulate_swap_mut_d_invariant;
 mod support;
 mod sync_drift;
+mod twocrypto_v3_policy_fee;
 mod xlayer_stableswap;
 mod yieldbasis_special_twocrypto;
