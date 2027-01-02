@@ -181,6 +181,6 @@ cargo test --test metadex_basic_drift
 真实池 exact-in/out 对拍和至少短范围 drift。
 
 更完整的建模结论见：
-[2026-12-19_metadex03_modeling_notes.md](../../../docs/2026-12-19_metadex03_modeling_notes.md)，
+[2026-12-19_metadex03_modeling_notes.md](../../../docs/metadex03/2026-12-19_metadex03_modeling_notes.md)，
 事件覆盖/非事件审计见：
-[2026-12-20_metadex03_sync_audit_and_drift_tests.md](../../../docs/2026-12-20_metadex03_sync_audit_and_drift_tests.md)。
+[2026-12-20_metadex03_sync_audit_and_drift_tests.md](../../../docs/metadex03/2026-12-20_metadex03_sync_audit_and_drift_tests.md)。

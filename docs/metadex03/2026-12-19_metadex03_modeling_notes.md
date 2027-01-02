@@ -1,7 +1,7 @@
 # MetaDEX03（Basic / Slipstream V3）建模结论与实现口径
 
 > 日期：2026-12-19
-> 对应需求：`docs/2026-12-02_metadex03_basic_slipstream_v3_requirements.md`
+> 对应需求：`docs/metadex03/2026-12-02_metadex03_basic_slipstream_v3_requirements.md`
 > 参考源码（本地）：`.metadex-public/`、`.metadex-slipstream-public/`
 > 状态：Basic 与 Slipstream V3 均已实现并通过链上对拍
 
@@ -291,7 +291,7 @@ first swap in block（`blockFee[pool][block] == 0`）：
   trait 行为不变，仅新增显式 fee 参数入口。
   dynamic fee 的 TWAP 目标随区块时间移动，事件只能把 fee 重算到事件所在块；
   时间静默变化不属于事件，需要区块头/报价前显式刷新。详见
-  `docs/2026-12-20_metadex03_sync_audit_and_drift_tests.md`。
+  `docs/metadex03/2026-12-20_metadex03_sync_audit_and_drift_tests.md`。
 - 修复 observation 初始化截断：原来只拉最近 1500 个 observation；
   当 `cardinality > 1500` 时新建/Resync 快照会缺最老槽位，而 `secondsAgo`
   可治理到 `uint16::MAX`。现在按 `cardinality` 拉完整 active ring。

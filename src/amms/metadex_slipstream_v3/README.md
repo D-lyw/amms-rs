@@ -252,5 +252,5 @@ cargo test --test metadex_slipstream_v3_drift
 - 若是新链/新 hook 类型（含 Arbitrum blockNumber 扩展），补真实交易与 drift 测试。
 
 相关文档：
-[2026-12-19_metadex03_modeling_notes.md](../../../docs/2026-12-19_metadex03_modeling_notes.md)，
-[2026-12-20_metadex03_sync_audit_and_drift_tests.md](../../../docs/2026-12-20_metadex03_sync_audit_and_drift_tests.md)。
+[2026-12-19_metadex03_modeling_notes.md](../../../docs/metadex03/2026-12-19_metadex03_modeling_notes.md)，
+[2026-12-20_metadex03_sync_audit_and_drift_tests.md](../../../docs/metadex03/2026-12-20_metadex03_sync_audit_and_drift_tests.md)。
