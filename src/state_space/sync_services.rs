@@ -27,7 +27,8 @@ use crate::amms::elfomo_prop::ElfomoFiPropPool;
 use crate::amms::error::AMMError;
 use crate::amms::fluid_dex::{
     DexReservesResolver, FluidDexPeriodicSnapshot, FluidDexPool, FluidDexT1, FluidLiquidity,
-    ICenterPrice, PoolWithReserves, FLUID_DEX_RESOLVER,
+    ICenterPrice, IFluidLiquidityResolver, PoolWithReserves, FLUID_DEX_RESOLVER,
+    FLUID_LIQUIDITY_RESOLVER,
 };
 use crate::amms::metric_prop::provider::{
     fetch_anchored_source, fetch_source_paused, MetricPriceProvider, MetricPriceProviderModel,
@@ -856,6 +857,44 @@ sol! {
     }
 }
 
+/// Fetches the latest block's timestamp, falling back to the wall clock if the
+/// header request fails or does not carry a parsable timestamp.
+async fn latest_block_timestamp<N, P>(provider: &P) -> u64
+where
+    N: Network,
+    P: Provider<N>,
+{
+    let header: Result<serde_json::Value, _> = provider
+        .raw_request(
+            "eth_getBlockByNumber".into(),
+            (alloy::eips::BlockNumberOrTag::Latest, false),
+        )
+        .await;
+    match header {
+        Ok(header) => header
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .unwrap_or_else(|| {
+                warn!("latest block header missing timestamp; using wall clock");
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            }),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "failed to fetch latest block header timestamp; using wall clock"
+            );
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        }
+    }
+}
+
 /// Decode a `uint256` from a Multicall3 sub-call. A failed/empty sub-call
 /// degrades to zero, matching the legacy per-call `.unwrap_or(U256::ZERO)`.
 fn fluid_sync_u256(result: &IMulticall3::Result) -> U256 {
@@ -939,10 +978,24 @@ pub async fn start_fluid_dex_limits_sync_task<N, P>(
             continue;
         }
 
-        let block_timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        // Snapshot timestamp: use the chain's latest block header timestamp, not
+        // the wall clock, so limit expansion and Liquidity Layer interest accrual
+        // are evaluated at the block the state was read from.
+        let block_timestamp = latest_block_timestamp(&provider).await;
+
+        #[derive(Clone, Copy)]
+        struct LiquiditySlotIndex {
+            exchange0: usize,
+            exchange1: usize,
+            total0: usize,
+            user_supply0: usize,
+            user_borrow0: usize,
+            configs2_0: usize,
+            total1: usize,
+            user_supply1: usize,
+            user_borrow1: usize,
+            configs2_1: usize,
+        }
 
         struct FluidSlotIndex {
             vars: usize,
@@ -950,11 +1003,10 @@ pub async fn start_fluid_dex_limits_sync_task<N, P>(
             range_shift: usize,
             threshold_shift: usize,
             center_shift: usize,
-            utilization0: Option<usize>,
-            utilization1: Option<usize>,
+            liquidity: Option<LiquiditySlotIndex>,
         }
 
-        let mut mc_calls: Vec<IMulticall3::Call3> = Vec::with_capacity(target_indexes.len() * 7);
+        let mut mc_calls: Vec<IMulticall3::Call3> = Vec::with_capacity(target_indexes.len() * 15);
         let mut slot_indexes: Vec<FluidSlotIndex> = Vec::with_capacity(target_indexes.len());
         for &i in &target_indexes {
             let pool = &baselines[i];
@@ -970,30 +1022,81 @@ pub async fn start_fluid_dex_limits_sync_task<N, P>(
                     .into(),
                 });
             }
-            let (utilization0, utilization1) = if pool.liquidity_address.is_zero() {
-                (None, None)
+            let liquidity = if pool.liquidity_address.is_zero() {
+                None
             } else {
-                let utilization0 = mc_calls.len();
-                mc_calls.push(IMulticall3::Call3 {
-                    target: pool.liquidity_address,
-                    allowFailure: true,
-                    callData: FluidLiquidity::readFromStorageCall {
+                let mut push_call = |target: Address, data: Vec<u8>| -> usize {
+                    let idx = mc_calls.len();
+                    mc_calls.push(IMulticall3::Call3 {
+                        target,
+                        allowFailure: true,
+                        callData: data.into(),
+                    });
+                    idx
+                };
+                let exchange0 = push_call(
+                    pool.liquidity_address,
+                    FluidLiquidity::readFromStorageCall {
                         slot_: pool.exchange_price_token0_slot,
                     }
-                    .abi_encode()
-                    .into(),
-                });
-                let utilization1 = mc_calls.len();
-                mc_calls.push(IMulticall3::Call3 {
-                    target: pool.liquidity_address,
-                    allowFailure: true,
-                    callData: FluidLiquidity::readFromStorageCall {
+                    .abi_encode(),
+                );
+                let exchange1 = push_call(
+                    pool.liquidity_address,
+                    FluidLiquidity::readFromStorageCall {
                         slot_: pool.exchange_price_token1_slot,
                     }
+                    .abi_encode(),
+                );
+                // Layout-agnostic reads through the official Liquidity resolver.
+                let read_total = |token: Address| {
+                    IFluidLiquidityResolver::getTotalAmountsCall { token_: token }.abi_encode()
+                };
+                let read_supply = |token: Address| {
+                    IFluidLiquidityResolver::getUserSupplyCall {
+                        user_: pool.address,
+                        token_: token,
+                    }
                     .abi_encode()
-                    .into(),
-                });
-                (Some(utilization0), Some(utilization1))
+                };
+                let read_borrow = |token: Address| {
+                    IFluidLiquidityResolver::getUserBorrowCall {
+                        user_: pool.address,
+                        token_: token,
+                    }
+                    .abi_encode()
+                };
+                let read_configs2 = |token: Address| {
+                    IFluidLiquidityResolver::getConfigs2Call { token_: token }.abi_encode()
+                };
+                let total0 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_total(pool.token_a.address));
+                let user_supply0 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_supply(pool.token_a.address));
+                let user_borrow0 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_borrow(pool.token_a.address));
+                let configs2_0 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_configs2(pool.token_a.address));
+                let total1 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_total(pool.token_b.address));
+                let user_supply1 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_supply(pool.token_b.address));
+                let user_borrow1 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_borrow(pool.token_b.address));
+                let configs2_1 =
+                    push_call(FLUID_LIQUIDITY_RESOLVER, read_configs2(pool.token_b.address));
+                Some(LiquiditySlotIndex {
+                    exchange0,
+                    exchange1,
+                    total0,
+                    user_supply0,
+                    user_borrow0,
+                    configs2_0,
+                    total1,
+                    user_supply1,
+                    user_borrow1,
+                    configs2_1,
+                })
             };
             slot_indexes.push(FluidSlotIndex {
                 vars: base,
@@ -1001,8 +1104,7 @@ pub async fn start_fluid_dex_limits_sync_task<N, P>(
                 range_shift: base + 2,
                 threshold_shift: base + 3,
                 center_shift: base + 4,
-                utilization0,
-                utilization1,
+                liquidity,
             });
         }
 
@@ -1066,25 +1168,40 @@ pub async fn start_fluid_dex_limits_sync_task<N, P>(
                 continue;
             };
             let idx = &slot_indexes[pos];
+            let word = |j: usize| fluid_sync_u256(&slot_results[j]);
             let snap = FluidDexPeriodicSnapshot {
                 center_price: pr.centerPrice,
                 collateral_reserves: pr.collateralReserves.clone(),
                 debt_reserves: pr.debtReserves.clone(),
                 limits: pr.limits.clone(),
-                dex_variables: fluid_sync_u256(&slot_results[idx.vars]),
-                dex_variables2: fluid_sync_u256(&slot_results[idx.vars2]),
-                range_shift: fluid_sync_u256(&slot_results[idx.range_shift]),
-                threshold_shift: fluid_sync_u256(&slot_results[idx.threshold_shift]),
-                center_price_shift: fluid_sync_u256(&slot_results[idx.center_shift]),
+                dex_variables: word(idx.vars),
+                dex_variables2: word(idx.vars2),
+                range_shift: word(idx.range_shift),
+                threshold_shift: word(idx.threshold_shift),
+                center_price_shift: word(idx.center_shift),
                 external_center_price: external_prices[pos],
-                exchange_price_token0: idx
-                    .utilization0
-                    .map(|j| fluid_sync_u256(&slot_results[j]))
+                exchange_price_token0: idx.liquidity.map(|l| word(l.exchange0)).unwrap_or(U256::ZERO),
+                exchange_price_token1: idx.liquidity.map(|l| word(l.exchange1)).unwrap_or(U256::ZERO),
+                total_amounts_token0: idx.liquidity.map(|l| word(l.total0)).unwrap_or(U256::ZERO),
+                total_amounts_token1: idx.liquidity.map(|l| word(l.total1)).unwrap_or(U256::ZERO),
+                user_supply_token0: idx
+                    .liquidity
+                    .map(|l| word(l.user_supply0))
                     .unwrap_or(U256::ZERO),
-                exchange_price_token1: idx
-                    .utilization1
-                    .map(|j| fluid_sync_u256(&slot_results[j]))
+                user_supply_token1: idx
+                    .liquidity
+                    .map(|l| word(l.user_supply1))
                     .unwrap_or(U256::ZERO),
+                user_borrow_token0: idx
+                    .liquidity
+                    .map(|l| word(l.user_borrow0))
+                    .unwrap_or(U256::ZERO),
+                user_borrow_token1: idx
+                    .liquidity
+                    .map(|l| word(l.user_borrow1))
+                    .unwrap_or(U256::ZERO),
+                configs2_token0: idx.liquidity.map(|l| word(l.configs2_0)).unwrap_or(U256::ZERO),
+                configs2_token1: idx.liquidity.map(|l| word(l.configs2_1)).unwrap_or(U256::ZERO),
             };
             let mut candidate = baseline.clone();
             candidate.apply_periodic_snapshot(&snap, block_timestamp);

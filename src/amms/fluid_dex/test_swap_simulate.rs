@@ -1,4 +1,4 @@
-use super::{price_diff_check, FluidDexPool, FLUID_DEX_RESOLVER};
+use super::{price_diff_check, unscale_from_1e12, FluidDexPool, FLUID_DEX_RESOLVER};
 use crate::amms::amm::AutomatedMarketMaker;
 use alloy::{
     eips::BlockId,
@@ -10,6 +10,39 @@ use eyre::Result;
 const OSETH_ETH_POOL: Address = address!("c0652bddcff7739dadf0c9567584b35ca63eb8e1");
 const OSETH_TOKEN: Address = address!("f1c9acdc66974dfb6decb12aa385b9cd01190e38");
 const ETH_ADDRESS: Address = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+
+/// Pick a probe amount for a live pool: a small fraction of the output side's
+/// real reserves, expressed in input-token wei (this file's tokens are all
+/// 18-decimal, near-1:1 assets).
+///
+/// Live pools change depth over time: a hardcoded trade size that was a
+/// "normal swap" when the test was written eventually exceeds the real
+/// reserves or `DexT1__SwapInLimitingAmounts` (50% of the input-side imaginary
+/// reserves), at which point the model *correctly* returns
+/// `Err(ArithmeticError)` (mirroring the on-chain revert). Self-sizing keeps
+/// these integration tests about the model, not about the pool snapshot on the
+/// day they were added. A defensive halving loop covers price/guard drift.
+fn executable_probe(pool: &FluidDexPool, token_in: Address, token_out: Address) -> U256 {
+    let (out_real_1e12, out_decimals) = if pool.token_a.address == token_out {
+        (pool.token0_real_reserves_1e12, pool.token_a.decimals)
+    } else {
+        (pool.token1_real_reserves_1e12, pool.token_b.decimals)
+    };
+    let mut probe = unscale_from_1e12(out_real_1e12 / U256::from(20u64), out_decimals);
+    for _ in 0..12 {
+        if probe.is_zero() {
+            break;
+        }
+        if matches!(pool.simulate_swap(token_in, token_out, probe), Ok(out) if !out.is_zero()) {
+            return probe;
+        }
+        probe /= U256::from(2u64);
+    }
+    panic!(
+        "no executable probe amount for {token_in:?} -> {token_out:?} (real reserves {}/{} in 1e12 units)",
+        pool.token0_real_reserves_1e12, pool.token1_real_reserves_1e12
+    );
+}
 
 #[tokio::test]
 async fn test_fluid_dex_oseth_eth_swap_simulate() -> Result<()> {
@@ -54,47 +87,40 @@ async fn test_fluid_dex_oseth_eth_swap_simulate() -> Result<()> {
     println!("Token0 Imag: {}", pool.token0_imag_reserves_1e12);
     println!("Token1 Imag: {}", pool.token1_imag_reserves_1e12);
 
-    let amount_in = U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64));
-    // 2026-12-25: the old 849.85e18 expectation was a stale snapshot. The
-    // current quote (540.57e18) was verified against the last 3 on-chain
-    // swaps of this pool (sim vs actual deviation = 0 bps).
-    let expected_amount_out = U256::from(540567860428118000000u128);
+    // Self-sized probe: the old hardcoded 500 osETH / 540.57e18 snapshot
+    // expectation rotted once the pool's ETH side got thin (500 osETH now
+    // exceeds `DexT1__SwapInLimitingAmounts` and correctly errors). The
+    // pool-independent properties below are what this test is really after;
+    // an absolute quote check needs a recorded (block, tx) reference instead.
+    let amount_in = executable_probe(&pool, OSETH_TOKEN, ETH_ADDRESS);
 
     println!("\n=== Swap Simulation ===");
-    println!("Amount In: 500 osETH");
-    println!("Expected Amount Out: {} wei", expected_amount_out);
+    println!("Amount In: {} wei osETH", amount_in);
 
     let result = pool.simulate_swap(OSETH_TOKEN, ETH_ADDRESS, amount_in)?;
-
-    println!("Simulated Amount Out: {} wei", result);
-
-    if result.is_zero() {
-        println!("Warning: Simulated output is zero - may indicate liquidity constraints");
-        return Ok(());
-    }
-
-    let diff = if result > expected_amount_out {
-        result - expected_amount_out
-    } else {
-        expected_amount_out - result
-    };
-
-    let diff_pct = if !expected_amount_out.is_zero() {
-        let diff_f64 = diff.as_limbs()[0] as f64;
-        let expected_f64 = expected_amount_out.as_limbs()[0] as f64;
-        (diff_f64 / expected_f64) * 100.0
-    } else {
-        0.0
-    };
-
-    println!("\nDifference: {} wei", diff);
-    println!("Difference %: {:.6}%", diff_pct);
+    println!("Simulated Amount Out: {} wei ETH", result);
 
     assert!(
-        diff_pct < 5.0,
-        "Simulated swap output differs by more than 5% from expected. Got {}, expected {}",
-        result,
-        expected_amount_out
+        !result.is_zero(),
+        "self-sized probe must quote a non-zero output"
+    );
+
+    // 1) Monotonicity: half the input produces strictly less output.
+    let half_out = pool.simulate_swap(OSETH_TOKEN, ETH_ADDRESS, amount_in / U256::from(2u64))?;
+    assert!(
+        !half_out.is_zero() && half_out < result,
+        "output must increase with input: half={} full={}",
+        half_out,
+        result
+    );
+
+    // 2) Sanity band on the implied price (both tokens are 18-decimal and worth
+    //    roughly the same; a decimals/routing bug would blow far outside this).
+    assert!(
+        result > amount_in / U256::from(2u64) && result < amount_in * U256::from(2u64),
+        "implied price out of sane band: in={} out={}",
+        amount_in,
+        result
     );
 
     println!("\n✅ Swap simulation test PASSED");
@@ -125,7 +151,9 @@ async fn test_fluid_dex_oseth_eth_swap_mut() -> Result<()> {
     let mut pool = FluidDexPool::new(OSETH_ETH_POOL, FLUID_DEX_RESOLVER);
     pool = pool.init(block_id, provider.clone()).await?;
 
-    let amount_in = U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64));
+    // Only the direction of the reserve mutation matters here; size it against
+    // current depth so the probe stays executable as the pool shrinks/grows.
+    let amount_in = executable_probe(&pool, OSETH_TOKEN, ETH_ADDRESS);
 
     let reserves_before_0 = pool.token0_real_reserves_1e12;
     let reserves_before_1 = pool.token1_real_reserves_1e12;
@@ -139,28 +167,31 @@ async fn test_fluid_dex_oseth_eth_swap_mut() -> Result<()> {
     println!("Token0 Real: {} -> {}", reserves_before_0, reserves_after_0);
     println!("Token1 Real: {} -> {}", reserves_before_1, reserves_after_1);
 
-    if !result.is_zero() {
-        // This pool is token0 = ETH, token1 = osETH. Test the direction by the
-        // actual token ordering instead of assuming osETH is token0.
-        if pool.token_a.address == OSETH_TOKEN {
-            assert!(
-                reserves_after_0 > reserves_before_0,
-                "Token0 reserves should increase after swap (osETH in)"
-            );
-            assert!(
-                reserves_after_1 < reserves_before_1,
-                "Token1 reserves should decrease after swap (ETH out)"
-            );
-        } else {
-            assert!(
-                reserves_after_1 > reserves_before_1,
-                "Token1 reserves should increase after swap (osETH in)"
-            );
-            assert!(
-                reserves_after_0 < reserves_before_0,
-                "Token0 reserves should decrease after swap (ETH out)"
-            );
-        }
+    assert!(
+        !result.is_zero(),
+        "self-sized probe must quote a non-zero amount and mutate reserves"
+    );
+
+    // This pool is token0 = ETH, token1 = osETH. Test the direction by the
+    // actual token ordering instead of assuming osETH is token0.
+    if pool.token_a.address == OSETH_TOKEN {
+        assert!(
+            reserves_after_0 > reserves_before_0,
+            "Token0 reserves should increase after swap (osETH in)"
+        );
+        assert!(
+            reserves_after_1 < reserves_before_1,
+            "Token1 reserves should decrease after swap (ETH out)"
+        );
+    } else {
+        assert!(
+            reserves_after_1 > reserves_before_1,
+            "Token1 reserves should increase after swap (osETH in)"
+        );
+        assert!(
+            reserves_after_0 < reserves_before_0,
+            "Token0 reserves should decrease after swap (ETH out)"
+        );
     }
 
     println!("\n✅ simulate_swap_mut test PASSED");
@@ -428,6 +459,66 @@ async fn test_fluid_dex_utilization_limit() -> eyre::Result<()> {
     Ok(())
 }
 
+/// `DexT1__SwapInLimitingAmounts` (51045): `amtInAdjusted` must stay within 50%
+/// of the input-side imaginary reserves, otherwise the contract reverts. This
+/// deterministic counterpart lives next to the live-pool tests, which now
+/// self-size their probes and therefore no longer exercise this guard.
+#[test]
+fn test_fluid_dex_swap_in_limiting_amounts() {
+    let mut pool = FluidDexPool::default();
+    pool.token_a = crate::amms::Token {
+        address: address!("0000000000000000000000000000000000000001"),
+        decimals: 18,
+        symbol: "T0".to_string(),
+        chain_id: 1,
+        fot_tax: None,
+    };
+    pool.token_b = crate::amms::Token {
+        address: address!("0000000000000000000000000000000000000002"),
+        decimals: 18,
+        symbol: "T1".to_string(),
+        chain_id: 1,
+        fot_tax: None,
+    };
+
+    // 1e18 in 1e12-scale units == 1e6 tokens per side.
+    let reserve = U256::from(10u64).pow(U256::from(18u64));
+    pool.is_smart_collateral_enabled = true;
+    pool.col_token0_real_1e12 = reserve;
+    pool.col_token1_real_1e12 = reserve;
+    pool.col_token0_imag_1e12 = reserve;
+    pool.col_token1_imag_1e12 = reserve;
+    pool.token0_real_reserves_1e12 = reserve;
+    pool.token1_real_reserves_1e12 = reserve;
+    pool.token0_imag_reserves_1e12 = reserve;
+    pool.token1_imag_reserves_1e12 = reserve;
+    pool.fee_1e6 = 3000;
+    pool.center_price_1e27 = U256::from(10u64).pow(U256::from(27u64));
+    pool.lower_range_1e27 = U256::from(10u64).pow(U256::from(26u64));
+    pool.upper_range_1e27 = U256::from(200u64) * U256::from(10u64).pow(U256::from(26u64));
+
+    // Cap = 50% of the single enabled input-side imaginary reserve.
+    let cap_1e12 = reserve / U256::from(2u64);
+    let just_over = unscale_from_1e12(cap_1e12 + U256::from(1u64), 18);
+    let result = pool.simulate_swap(pool.token_a.address, pool.token_b.address, just_over);
+    let err = result.expect_err("input above 50% of imaginary reserves must revert like the contract");
+    assert!(
+        matches!(err, crate::amms::error::AMMError::ArithmeticError),
+        "unexpected error kind: {err:?}"
+    );
+
+    // At/below the cap the limiter branch is not taken (the pool has no
+    // withdrawable limits/liquidity state configured, so Ok(0) is expected).
+    let just_under = unscale_from_1e12(cap_1e12 - U256::from(1u64), 18);
+    let under = pool.simulate_swap(pool.token_a.address, pool.token_b.address, just_under);
+    assert!(
+        under.is_ok(),
+        "at/below the cap the limiter must not error: {under:?}"
+    );
+
+    println!("✅ SwapInLimitingAmounts test PASSED");
+}
+
 #[tokio::test]
 async fn test_fluid_dex_oseth_eth_panic_repro() -> Result<()> {
     // reproduction of the case: 195 osETH -> ETH
@@ -635,22 +726,28 @@ async fn test_fluid_dex_exact_out_roundtrip() -> Result<()> {
     let pool = FluidDexPool::new(OSETH_ETH_POOL, FLUID_DEX_RESOLVER);
     let pool = pool.init(block_id, provider.clone()).await?;
 
-    // First simulate a normal swap to get a reasonable amount_out
-    let amount_in = U256::from(10u64) * U256::from(10u64).pow(U256::from(18u64)); // 10 osETH
+    // Self-sized probe: the fixed 10 osETH probe became larger than the pool's
+    // ETH-side real reserves, where the model correctly returns
+    // `Err(ArithmeticError)` (matching the on-chain revert). The roundtrip
+    // property holds for any executable size.
+    let amount_in = executable_probe(&pool, OSETH_TOKEN, ETH_ADDRESS);
     let amount_out = pool.simulate_swap(OSETH_TOKEN, ETH_ADDRESS, amount_in)?;
-
-    if amount_out.is_zero() {
-        println!("Skipping test: simulate_swap returned zero (liquidity constraints)");
-        return Ok(());
-    }
+    assert!(
+        !amount_out.is_zero(),
+        "self-sized probe must quote a non-zero output"
+    );
 
     println!("\n=== Exact-Out Roundtrip Test ===");
-    println!("Original amount_in: 10 osETH");
+    println!("Original amount_in: {} wei osETH", amount_in);
     println!("Simulated amount_out: {} wei ETH", amount_out);
 
     // Now use exact-out to find the input needed for this output
     let exact_in = pool.simulate_swap_exact_out(OSETH_TOKEN, ETH_ADDRESS, amount_out)?;
     println!("Exact-out calculated amount_in: {} wei osETH", exact_in);
+    assert!(
+        !exact_in.is_zero(),
+        "exact-out must return a non-zero input for a non-zero target output"
+    );
 
     // Verify: simulate_swap(exact_in) should be >= amount_out
     let verify_out = pool.simulate_swap(OSETH_TOKEN, ETH_ADDRESS, exact_in)?;
@@ -666,8 +763,8 @@ async fn test_fluid_dex_exact_out_roundtrip() -> Result<()> {
         amount_out
     );
 
-    // Also verify that exact_in - 1 would give less than amount_out (if exact_in > 0)
-    if exact_in > U256::ZERO {
+    // Also verify that exact_in - 1 would give less than amount_out
+    {
         let smaller_in = exact_in - U256::from(1u8);
         let smaller_out = pool.simulate_swap(OSETH_TOKEN, ETH_ADDRESS, smaller_in)?;
         println!(

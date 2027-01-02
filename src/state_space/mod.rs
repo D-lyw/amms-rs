@@ -3143,11 +3143,84 @@ pub struct StateSpace {
     pub realtime_head: Arc<AtomicU64>,
     pub canonical_head: Arc<AtomicU64>,
     pub chain_id: u64,
+    /// 实时事件扇出索引：`(Liquidity Layer 地址, token)` → 在该 token 上持有
+    /// Fluid DEX 仓位的 pool 地址集合。Liquidity Layer 的全局总量 / utilization
+    /// 被所有用户共享，外部 `LogOperate` 必须扇出给每个引用该 token 的池子；
+    /// 用索引避免逐条事件扫描整个 `state`。随 `insert_amm` / `insert_shared`
+    /// 维护，快照恢复后整表重建。
+    fluid_liquidity_pools: HashMap<(Address, Address), Vec<Address>>,
 }
 
 impl StateSpace {
     pub fn get(&self, address: &Address) -> Option<&AMM> {
         self.state.get(address).map(Arc::as_ref)
+    }
+
+    /// 取共享同一 `(liquidity layer, token)` 的 Fluid DEX pool 地址列表。
+    fn fluid_liquidity_pools_for(&self, liquidity: Address, token: Address) -> &[Address] {
+        self.fluid_liquidity_pools
+            .get(&(liquidity, token))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn unindex_fluid_liquidity_pool(&mut self, address: Address, amm: &AMM) {
+        let AMM::FluidDexPool(pool) = amm else {
+            return;
+        };
+        if pool.liquidity_address.is_zero() {
+            return;
+        }
+        for token in [pool.token_a.address, pool.token_b.address] {
+            if let Some(list) = self
+                .fluid_liquidity_pools
+                .get_mut(&(pool.liquidity_address, token))
+            {
+                list.retain(|candidate| *candidate != address);
+                if list.is_empty() {
+                    self.fluid_liquidity_pools
+                        .remove(&(pool.liquidity_address, token));
+                }
+            }
+        }
+    }
+
+    fn index_fluid_liquidity_pool(&mut self, address: Address, amm: &AMM) {
+        let AMM::FluidDexPool(pool) = amm else {
+            return;
+        };
+        if pool.liquidity_address.is_zero() {
+            return;
+        }
+        for token in [pool.token_a.address, pool.token_b.address] {
+            let list = self
+                .fluid_liquidity_pools
+                .entry((pool.liquidity_address, token))
+                .or_default();
+            if !list.contains(&address) {
+                list.push(address);
+            }
+        }
+    }
+
+    /// 从 `state` 重建 Fluid DEX ↔ Liquidity Layer token 扇出索引。
+    fn rebuild_fluid_liquidity_index(&mut self) {
+        let mut index: HashMap<(Address, Address), Vec<Address>> = HashMap::new();
+        for (address, amm) in &self.state {
+            let AMM::FluidDexPool(pool) = amm.as_ref() else {
+                continue;
+            };
+            if pool.liquidity_address.is_zero() {
+                continue;
+            }
+            for token in [pool.token_a.address, pool.token_b.address] {
+                index
+                    .entry((pool.liquidity_address, token))
+                    .or_default()
+                    .push(*address);
+            }
+        }
+        self.fluid_liquidity_pools = index;
     }
 
     pub fn get_shared(&self, address: &Address) -> Option<&Arc<AMM>> {
@@ -3193,7 +3266,12 @@ impl StateSpace {
             pool.attach_processed_head(self.realtime_head.clone());
         }
         let is_curve_legacy = matches!(amm, AMM::CurveLegacyPool(_));
-        self.state.insert(amm.address(), Arc::new(amm));
+        let address = amm.address();
+        if let Some(previous) = self.state.get(&address).cloned() {
+            self.unindex_fluid_liquidity_pool(address, previous.as_ref());
+        }
+        self.index_fluid_liquidity_pool(address, &amm);
+        self.state.insert(address, Arc::new(amm));
         if is_curve_legacy {
             self.rebuild_curve_legacy_meta_views();
         }
@@ -3233,6 +3311,10 @@ impl StateSpace {
     }
 
     pub fn insert_shared(&mut self, address: Address, amm: Arc<AMM>) {
+        if let Some(previous) = self.state.get(&address).cloned() {
+            self.unindex_fluid_liquidity_pool(address, previous.as_ref());
+        }
+        self.index_fluid_liquidity_pool(address, amm.as_ref());
         self.state.insert(address, amm);
     }
 
@@ -4158,6 +4240,24 @@ impl StateSpace {
                         Some(AMM::FluidDexPool(_))
                     ) {
                         target_addresses.push(pool_address);
+                    }
+                    // Liquidity Layer is shared by every Fluid protocol: an
+                    // operate() by any user on a token held by Fluid DEX pools
+                    // changes the token-global totals / utilization, which the
+                    // pools model in real time. Broadcast the event to every
+                    // pool referencing the token via the reversed index (the
+                    // operating pool itself is already routed above via
+                    // topics[1]).
+                    if log.topics().len() >= 3
+                        && log.topics()[0]
+                            == crate::amms::fluid_dex::liquidity_log_operate_signature()
+                    {
+                        let token = Address::from_word(log.topics()[2]);
+                        for candidate in self.fluid_liquidity_pools_for(address, token) {
+                            if *candidate != pool_address {
+                                target_addresses.push(*candidate);
+                            }
+                        }
                     }
                 } else if Some(address) == balancer_v2::get_vault_address(self.chain_id) {
                     // Balancer V2: poolId is in topics[1]
@@ -5722,7 +5822,9 @@ impl From<SerializableStateSpace> for StateSpace {
             realtime_head: Arc::new(AtomicU64::new(realtime_head)),
             canonical_head: Arc::new(AtomicU64::new(canonical_head)),
             chain_id: 0,
+            fluid_liquidity_pools: HashMap::new(),
         };
+        state_space.rebuild_fluid_liquidity_index();
         let head = state_space.realtime_head.clone();
         state_space.attach_fermi_processed_head(head);
         state_space
@@ -6136,5 +6238,181 @@ mod taurusfi_event_routing_tests {
             panic!("not TaurusFi");
         };
         assert_eq!(pool.vault_balance_base, U256::from(877u64));
+    }
+}
+
+#[cfg(test)]
+mod fluid_liquidity_routing_tests {
+    use super::*;
+    use crate::amms::fluid_dex::{
+        FluidDexPool, LiquidityTokenState, LogOperate, FLUID_DEX_RESOLVER, FLUID_LIQUIDITY_LAYER,
+    };
+    use crate::amms::Token;
+    use alloy::primitives::{address, I256, U256};
+    use alloy::sol_types::SolEvent;
+
+    fn liquidity_state() -> LiquidityTokenState {
+        LiquidityTokenState {
+            borrow_rate: 100,
+            utilization: 5000,
+            update_threshold: 18,
+            last_update_timestamp: 1_000,
+            supply_exchange_price: 1_000_000_000_000,
+            borrow_exchange_price: 1_000_000_000_000,
+            supply_with_interest: U256::from(1_000_000u64),
+            borrow_with_interest: U256::from(500_000u64),
+            user_supply_with_interest: true,
+            user_borrow_with_interest: true,
+            ..Default::default()
+        }
+    }
+
+    fn fluid_pool(
+        pool: Address,
+        token0: Address,
+        token1: Address,
+        with_state: bool,
+    ) -> AMM {
+        let mut dex = FluidDexPool::new(pool, FLUID_DEX_RESOLVER);
+        dex.token_a = Token::new_with_decimals(token0, 18);
+        dex.token_b = Token::new_with_decimals(token1, 18);
+        dex.liquidity_address = FLUID_LIQUIDITY_LAYER;
+        if with_state {
+            dex.liquidity_token0 = liquidity_state();
+            dex.liquidity_token1 = liquidity_state();
+        }
+        AMM::FluidDexPool(dex)
+    }
+
+    fn pack_big(value: u64) -> U256 {
+        // Test values fit the 56-bit BigMath coefficient -> exponent 0.
+        U256::from(value) << 8usize
+    }
+
+    fn pack_total_amounts(supply: u64, borrow: u64) -> U256 {
+        pack_big(supply) | (pack_big(borrow) << 128usize)
+    }
+
+    fn config_word(utilization: u64, last_update_timestamp: u64) -> U256 {
+        U256::from(100u64)
+            | (U256::from(utilization) << 30usize)
+            | (U256::from(18u64) << 44usize)
+            | (U256::from(last_update_timestamp) << 58usize)
+            | (U256::from(1_000_000_000_000u64) << 91usize)
+            | (U256::from(1_000_000_000_000u64) << 155usize)
+    }
+
+    fn operate_log(
+        user: Address,
+        token: Address,
+        supply: i64,
+        borrow: i64,
+        total_amounts: U256,
+        exchange_prices_and_config: U256,
+        block: u64,
+    ) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address: FLUID_LIQUIDITY_LAYER,
+                data: LogOperate {
+                    user,
+                    token,
+                    supplyAmount: I256::try_from(supply).unwrap(),
+                    borrowAmount: I256::try_from(borrow).unwrap(),
+                    withdrawTo: Address::ZERO,
+                    borrowTo: Address::ZERO,
+                    totalAmounts: total_amounts,
+                    exchangePricesAndConfig: exchange_prices_and_config,
+                }
+                .encode_log_data(),
+            },
+            block_number: Some(block),
+            block_timestamp: Some(1_000),
+            ..Default::default()
+        }
+    }
+
+    /// A Liquidity Layer LogOperate by an arbitrary user must fan out to every
+    /// Fluid DEX pool that references the token (global totals are shared),
+    /// while pools on unrelated tokens stay untouched.
+    #[test]
+    fn liquidity_operate_fans_out_to_pools_sharing_token() {
+        let wsteth = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+        let eth = address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
+        let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let wbtc = address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+
+        let a = address!("1111111111111111111111111111111111111111");
+        let b = address!("2222222222222222222222222222222222222222");
+        let c = address!("3333333333333333333333333333333333333333");
+
+        let mut state = StateSpace {
+            chain_id: 1,
+            ..Default::default()
+        };
+        state.insert_amm(fluid_pool(a, wsteth, eth, true));
+        state.insert_amm(fluid_pool(b, wsteth, usdc, true));
+        state.insert_amm(fluid_pool(c, wbtc, usdc, false));
+
+        let outsider = address!("9999999999999999999999999999999999999999");
+        let log = operate_log(
+            outsider,
+            wsteth,
+            1_000,
+            0,
+            pack_total_amounts(1_001_000, 500_000),
+            config_word(5_001, 1_000),
+            10,
+        );
+        assert_eq!(log.topics().len(), 3);
+        let (affected, _, _) = state.sync(&[log]).unwrap();
+
+        assert!(affected.contains(&a));
+        assert!(affected.contains(&b));
+        assert!(!affected.contains(&c));
+
+        for pool_address in [a, b] {
+            let AMM::FluidDexPool(pool) = state.get(&pool_address).unwrap() else {
+                panic!("not FluidDex");
+            };
+            // Token-global totals/config come straight from the event words.
+            assert_eq!(
+                pool.liquidity_token0.supply_with_interest,
+                U256::from(1_001_000u64)
+            );
+            assert_eq!(
+                pool.liquidity_token1.supply_with_interest,
+                U256::from(1_000_000u64)
+            );
+            assert_eq!(pool.liquidity_token0.utilization, 5_001);
+            assert!(pool.liquidity_state_dirty);
+            assert_eq!(pool.last_synced_block_timestamp, 1_000);
+            // external operate must not move the pool's own reserves
+            assert_eq!(pool.col_token0_real_1e12, U256::ZERO);
+        }
+
+        // A pool whose user position is the operating user is routed via
+        // topics[1] (own position) and still mirrors the same global words.
+        let own_log = operate_log(
+            a,
+            wsteth,
+            2_000,
+            0,
+            pack_total_amounts(1_002_000, 500_000),
+            config_word(5_002, 1_000),
+            11,
+        );
+        let (affected, _, _) = state.sync(&[own_log]).unwrap();
+        assert!(affected.contains(&a));
+        assert!(affected.contains(&b));
+        for pool_address in [a, b] {
+            let AMM::FluidDexPool(pool) = state.get(&pool_address).unwrap() else {
+                panic!("not FluidDex");
+            };
+            assert_eq!(
+                pool.liquidity_token0.supply_with_interest,
+                U256::from(1_002_000u64)
+            );
+        }
     }
 }

@@ -24,8 +24,8 @@ use amms::amms::{
     amm::AMM,
     fluid_dex::{
         CollateralReserves, ConstantViews, DebtReserves, DexLimits, FluidDexFactory, FluidDexPool,
-        FluidDexT1, Implementations, PoolWithReserves, TokenLimit, FLUID_DEX_RESOLVER,
-        FLUID_NATIVE_ETH,
+        FluidDexT1, FluidLiquidity, IFluidLiquidityResolver, Implementations, PoolWithReserves,
+        TokenLimit, FLUID_DEX_RESOLVER, FLUID_LIQUIDITY_RESOLVER, FLUID_NATIVE_ETH,
     },
 };
 
@@ -65,9 +65,21 @@ fn dex_variables2_fixture() -> U256 {
         | (U256::from(40u64) << 238)
 }
 
-/// (`word >> 30`) & 0x3fff == 1234.
+/// (`word >> 30`) & 0x3fff == 1234; supply/borrow exchange prices non-zero so
+/// `LiquidityTokenState::is_available()` is true.
 fn utilization_word_fixture() -> U256 {
-    U256::from(1234u64) << 30
+    (U256::from(1234u64) << 30)
+        | (U256::from(1_000_000_000_000u64) << 91)
+        | (U256::from(1_000_000_000_000u64) << 155)
+}
+
+/// BigMathMinified-encoded total amounts word: each 64-bit field is
+/// `(coefficient << 8) | exponent`, so `(1 << 8)` encodes 1.
+fn total_amounts_fixture() -> U256 {
+    U256::from(1u64 << 8)
+        | (U256::from(2u64 << 8) << 64)
+        | (U256::from(3u64 << 8) << 128)
+        | (U256::from(4u64 << 8) << 192)
 }
 
 fn make_pool_with_reserves(pool: Address) -> PoolWithReserves {
@@ -223,7 +235,37 @@ fn spawn_fake_rpc(counters: Arc<Counters>) -> u16 {
                             .iter()
                             .map(|call| {
                                 let ret = if call.target == LIQUIDITY {
-                                    utilization_word_fixture().abi_encode()
+                                    if let Ok(read) =
+                                        <FluidLiquidity::readFromStorageCall as SolCall>::abi_decode(
+                                            &call.callData,
+                                        )
+                                    {
+                                        if read.slot_
+                                            == alloy::primitives::B256::from(U256::from(123u64))
+                                            || read.slot_
+                                                == alloy::primitives::B256::from(U256::from(456u64))
+                                        {
+                                            utilization_word_fixture().abi_encode()
+                                        } else {
+                                            vec![0u8; 32]
+                                        }
+                                    } else {
+                                        vec![0u8; 32]
+                                    }
+                                } else if call.target == FLUID_LIQUIDITY_RESOLVER {
+                                    if let Ok(call) =
+                                        <IFluidLiquidityResolver::getTotalAmountsCall as SolCall>::abi_decode(
+                                            &call.callData,
+                                        )
+                                    {
+                                        if call.token_ == FLUID_NATIVE_ETH {
+                                            total_amounts_fixture().abi_encode()
+                                        } else {
+                                            vec![0u8; 32]
+                                        }
+                                    } else {
+                                        vec![0u8; 32]
+                                    }
                                 } else if call.callData.len() >= 4
                                     && call.callData[..4] == selector("constantsView()")
                                 {
@@ -325,8 +367,9 @@ fn fluid_init_batch_batches_all_pools_into_aggregate3() {
     // slots), each covering both pools in a single aggregate3 call.
     assert_eq!(counters.aggregate3_calls.load(Ordering::SeqCst), 2);
     // Round A: 2 pools x (5 storage slots + constantsView) = 12 sub-calls.
-    // Round B: 2 pools x 2 liquidity exchange-price slots = 4 sub-calls.
-    assert_eq!(counters.aggregate3_subcalls.load(Ordering::SeqCst), 16);
+    // Round B: 2 pools x (2 liquidity exchange-price slots + 8 Liquidity Layer
+    // words: totalAmounts/userSupply/userBorrow/configs2 per token) = 20 sub-calls.
+    assert_eq!(counters.aggregate3_subcalls.load(Ordering::SeqCst), 32);
 
     for amm in &synced {
         let AMM::FluidDexPool(pool) = amm else {
@@ -350,6 +393,17 @@ fn fluid_init_batch_batches_all_pools_into_aggregate3() {
         assert_eq!(pool.utilization_limit_token1, U256::from(40u64));
         assert_eq!(pool.token0_utilization, U256::from(1234u64));
         assert_eq!(pool.token1_utilization, U256::from(1234u64));
+        assert!(pool.liquidity_token0.is_available());
+        assert_eq!(pool.liquidity_token0.utilization, 1234);
+        assert_eq!(pool.liquidity_token0.supply_exchange_price, 1_000_000_000_000);
+        assert_eq!(pool.liquidity_token0.borrow_exchange_price, 1_000_000_000_000);
+        assert_eq!(pool.liquidity_token0.supply_with_interest, U256::from(1u64));
+        assert_eq!(pool.liquidity_token0.supply_interest_free, U256::from(2u64));
+        assert_eq!(pool.liquidity_token0.borrow_with_interest, U256::from(3u64));
+        assert_eq!(pool.liquidity_token0.borrow_interest_free, U256::from(4u64));
+        assert!(pool.liquidity_token1.is_available());
+        assert_eq!(pool.liquidity_token1.utilization, 1234);
+        assert_eq!(pool.liquidity_token1.supply_with_interest, U256::ZERO);
         assert_eq!(pool.revenue_cut_1e8, U256::from(100_000_000u64));
         let expected = (2_000_060.0_f64) / (2_000_050.0_f64);
         assert!((pool.token_a_price - expected).abs() < 1e-9);

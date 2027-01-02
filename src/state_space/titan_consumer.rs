@@ -496,9 +496,8 @@ mod tests {
         state.insert(p.virtual_address, Arc::new(AMM::FermiPropPool(p)));
         Arc::new(RwLock::new(StateSpace {
             state,
-            realtime_head: Arc::new(AtomicU64::new(0)),
-            canonical_head: Arc::new(AtomicU64::new(0)),
             chain_id: 1,
+            ..Default::default()
         }))
     }
 
@@ -568,10 +567,8 @@ mod tests {
     #[tokio::test]
     async fn no_fermi_pools_no_affected() {
         let state = Arc::new(RwLock::new(StateSpace {
-            state: HashMap::new(),
-            realtime_head: Arc::new(AtomicU64::new(0)),
-            canonical_head: Arc::new(AtomicU64::new(0)),
             chain_id: 1,
+            ..Default::default()
         }));
         let affected =
             apply_snapshot_to_state(&state, &real_snapshot(242374096470, 26677872, 1)).await;
