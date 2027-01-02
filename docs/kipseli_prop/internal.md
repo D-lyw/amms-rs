@@ -260,7 +260,7 @@ propAMM/quoteWrapper swap 只发 quoteWrapper 事件（topic0 `0xa441699e…c5b0
 与非 swap 直接转账）；quoteWrapper swap 事件只推进同块 `used[tokenIn]`；wrapper
 `Swapped` 不订阅。live 测试也改拉 quoteWrapper 事件（used），余额仍由采样时的
 `balanceOf` 对齐。详见
-[`../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md)。
+[`../reports/2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../reports/2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md)。
 
 
 ## 11. 2026-12-28 review hardening（第三方 review 复核后）

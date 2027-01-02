@@ -1,6 +1,6 @@
 //! CurveNG TwoCrypto `v3.0.0`（StableswapMath + POLICY 费率覆盖）回归。
 //!
-//! 背景见 `docs/2027-01-01_curve_ng_twocrypto_v3_quote_gap.md`：
+//! 背景见 `docs/reports/2027-01-01_curve_ng_twocrypto_v3_quote_gap.md`：
 //! v3.0.0 池用 StableswapMath 不变量，且 `_fee` 优先取 `POLICY.get_fee(xp)`；
 //! 这三只池的 policy 返回固定 2% 的 fallback_fee，而 amms 若用原生 mid_fee/out_fee
 //! 曲线会系统性偏乐观 35~71bps。本测试在固定块 `26755848` 上逐 wei 对比链上 `get_dy`。

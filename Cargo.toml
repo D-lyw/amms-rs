@@ -45,7 +45,6 @@ ruint = "1.17.2"
 [dev-dependencies]
 rand = "0.9.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-criterion = "0.7"
 dotenv = "0.15"
 tokio = { version = "1.42", default-features = false, features = [
   "rt-multi-thread",
@@ -74,16 +73,3 @@ lto = false
 codegen-units = 256
 debug = 1
 incremental = true
-
-
-[[bench]]
-name = "uniswap_v2"
-harness = false
-
-[[bench]]
-name = "uniswap_v3"
-harness = false
-
-[[bench]]
-name = "erc_4626"
-harness = false

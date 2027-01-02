@@ -55,7 +55,7 @@ review 后又改成更完整的模式：
 - 回归覆盖 block 26712241 的真实 quoteWrapper-only swap（vault cbBTC 191,991,137 →
   183,822,695）、非 swap vault 转账、quoteWrapper 事件不改余额、双事件只记一次。
 
-详见 [`../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md) §11。
+详见 [`../reports/2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md`](../reports/2026-12-26_kipseli_vault_balance_quote_wrapper_sync_gap.md) §11。
 
 ### 本地单元测试：33/33
 
