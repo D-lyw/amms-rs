@@ -10,7 +10,7 @@
 //!   XLayer flashblocks 提取通道（`caliber_contracts` 地址预筛）单独解析，避免
 //!   与 `apply_logs_for_block_timed` 双重应用。XLayer 实时报价更新由 flashblocks
 //!   原始交易流驱动（`batchUpdateParameters` calldata → `apply_batch_update`，
-//!   详见 `docs/caliber_prop_realtime_sync_design.md`）；周期任务降频为对账/兜底
+//!   详见 `docs/caliber_prop/realtime_sync_design.md`）；周期任务降频为对账/兜底
 //!   （`sync_services::start_caliber_prop_ladder_sync_task` → `update()` →
 //!   `fetch_exact_snapshot` 直读合约 storage `cfg`/`data`/`ladder` 槽位）。
 //! - **本地 Swap 模拟**: 用 `quote_forward_exact` / `quote_reverse_exact` 精确复刻链上
@@ -119,7 +119,7 @@ pub const DEFAULT_SWAP_GAS: u64 = 250_000;
 ///
 /// 做市商通过该函数批量更新报价参数（price→field0、flags→field1、
 /// deadline→tsX），只写 `data+0` 一个槽、**不 emit 任何事件**，
-/// 只能通过 flashblocks 原始交易流发现（见 `docs/caliber_prop_realtime_sync_design.md`）。
+/// 只能通过 flashblocks 原始交易流发现（见 `docs/caliber_prop/realtime_sync_design.md`）。
 pub const CALIBER_BATCH_UPDATE_SELECTOR: [u8; 4] = [0x00, 0x8d, 0xcc, 0x8e];
 
 /// `Swap(bytes32,address,address,address,uint256,uint256,uint256)` 事件签名。
@@ -450,7 +450,7 @@ pub fn caliber_contracts(pools: &[CaliberPropPool]) -> HashSet<Address> {
 ///
 /// 更新交易（`batchUpdateParameters`）不 emit 事件，无法进入日志管道：
 /// - **实时路径（XLayer）**：flashblocks 原始交易提取 → `apply_batch_update`
-///   增量刷新 field0/field1/deadline（见 `docs/caliber_prop_realtime_sync_design.md`）
+///   增量刷新 field0/field1/deadline（见 `docs/caliber_prop/realtime_sync_design.md`）
 /// - **对账路径**：周期 `update()` 全量快照（冷启动/断流/储备/pos 低频变动），
 ///   替换快照并重置 consumed 计数器
 ///
@@ -580,7 +580,7 @@ impl CaliberPropPool {
         self.price_b_in_a = 0.0;
 
         if let Some(first) = self.ladder.ladder_a_to_b.first() {
-            // 现货价 = 链上边际价格（docs/caliber_prop_internal.md §5）：
+            // 现货价 = 链上边际价格（docs/caliber_prop/internal.md §5）：
             //   d(out)/d(in) = field0 * (1e6 - (x0 + field1)) / (1e9 * scale * 1e6)
             // ladder 存的是 token_x → token_y 方向，归一化后人读价格为
             // "1 token_x = X token_y"（X = field0 * (1e6 - (x0 + field1)) / 1e15，
@@ -868,7 +868,7 @@ fn unix_now() -> u64 {
 /// 计算给定输入量产生的输出量（包含 consumed 追踪）
 /// 精确复刻链上 `quote(token_x -> token_y)` 正向报价
 ///
-/// 公式（详见 docs/caliber_prop_internal.md §3，EVM uint256 截断）：
+/// 公式（详见 docs/caliber_prop/internal.md §3，EVM uint256 截断）：
 /// - `xp = amount - amount * fee / 1e6`（fee 先扣）
 /// - 逐段 `th = (P * 1e9 * scale + field0 - 1) / field0`，其中
 ///   `P = 1e6 * 2 * y_i / (a_i + a_next)`，满段累计 `acc += y_i`
@@ -926,7 +926,7 @@ pub fn quote_forward_exact(
 /// 精确复刻链上 `quote(token_x -> token_y)` 正向报价（有状态，pos 版本）
 ///
 /// 链上正向报价同样维护"当前位置" `pos`（= `cfg+7` 的 **low96**，即该 pair
-/// 已从 token_x 侧被兑换掉的累计 y 量，见 `docs/caliber_prop_internal.md` §4）：
+/// 已从 token_x 侧被兑换掉的累计 y 量，见 `docs/caliber_prop/internal.md` §4）：
 /// - 跳过 `pos` 已完全消费的段；`pos` 所在段按段内剩余量 `R = y_i - offset`
 ///   报价，并用当前位置插值的斜率 `a_eff`（EVM 截断）
 /// - 逐段 `P = 1e6 * 2 * R / (a_eff + a_next)`、`th = ceil(P * 1e9 * scale / field0)`；
@@ -1009,7 +1009,7 @@ pub fn quote_forward_pos_exact(
 /// 精确复刻链上 `quote(token_y -> token_x)` 反向报价（有状态，pos 版本）
 ///
 /// 链上反向报价维护一个"当前位置" `pos`（= 该 pair 已从 x 侧被兑换掉的累计
-/// y 量，来自 `cfg+7`，详见 docs/caliber_prop_internal.md §4）：
+/// y 量，来自 `cfg+7`，详见 docs/caliber_prop/internal.md §4）：
 /// - 跳过 `pos` 已完全消费的段；`pos` 所在段按段内剩余量 `R = y_i - offset`
 ///   报价，并用当前位置插值的斜率 `a_eff`（EVM 截断）
 /// - 逐段 `w = min(xp, R)`；`xp` 跨段时继续下一段（下一段 offset=0，整段）

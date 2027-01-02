@@ -1,7 +1,7 @@
 # Caliber propAMM 逆向工具链（离线可复现）
 
 目标合约：`0x154586b2479b9a11e3d4db90024dc0e26f097312`（XLayer）。
-完整报价逻辑说明见 `../caliber_prop_internal.md`。本目录固化逆向过程中使用的
+完整报价逻辑说明见 `../caliber_prop/internal.md`。本目录固化逆向过程中使用的
 **字节码、状态快照、EVM 解释器与模型原型**，避免下次重新做耗时的逆向。
 
 ## 文件清单
@@ -36,7 +36,7 @@ python3 fetch_state.py --block 66309105 --rpc https://rpc.xlayer.tech --out /tmp
 python3 evm_gen.py <pairId 64hex>
 ```
 
-## 当前已知未对齐边界（详见 ../caliber_prop_internal.md §7）
+## 当前已知未对齐边界（详见 ../caliber_prop/internal.md §7）
 
 1. pair1（335c…）反向 `w=1e9`：差 ~1.5e12。
 2. pair2（d81a…）反向 `w≥1e4`：差 5 → 47421 递增，疑似段内剩余量 + 跨段处理。

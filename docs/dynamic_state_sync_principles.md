@@ -2,8 +2,8 @@
 
 > 面向：第一次接触本库的 AI / 工程师。
 > 目的：先用 5 分钟建立"两条通道 + 合并语义"的心智模型，之后再看各协议模块就不会迷路。
-> 相关：`docs/dynamic-state-sync-audit.md`（逐协议分层审计）、`docs/caliber_prop_internal.md`、
-> `docs/binaryfi_prop_internal.md`、`docs/caliber_prop_realtime_sync_design.md`。
+> 相关：`docs/dynamic-state-sync-audit.md`（逐协议分层审计）、`docs/caliber_prop/internal.md`、
+> `docs/binaryfi_prop_internal.md`、`docs/caliber_prop/realtime_sync_design.md`。
 
 ---
 

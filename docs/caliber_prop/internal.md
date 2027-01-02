@@ -221,7 +221,7 @@ out = 1 * 1e6 * 1e9 * 1e12 * 2 * 838499337
   `with_caliber_realtime_sync(false)` 退回纯周期拉取。
 - ✅ **真实流验证**：`cargo run --example caliber_prop_flashblocks_probe` 实测通过
   （120s：60 笔更新 / 300 pairs，链上 tx + 存储槽交叉验证零失败）。
-- 设计文档：`docs/caliber_prop_realtime_sync_design.md`（M1-M4 已完成）。
+- 设计文档：`docs/caliber_prop/realtime_sync_design.md`（M1-M4 已完成）。
 
 ## 6. 逆向工具链（已归档，离线可复现）
 

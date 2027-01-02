@@ -10,7 +10,7 @@
 > （`field0`/`field1`/deadline），替代当前短周期拉取（`start_caliber_prop_ladder_sync_task`），
 > 将周期任务降频为"对账/兜底"。
 >
-> 逆向事实依据：`docs/caliber_prop_internal.md`
+> 逆向事实依据：`docs/caliber_prop/internal.md`
 > - 更新交易 = `batchUpdateParameters((bytes32,uint64,uint32,uint64)[])`（selector `0x008dcc8e`）
 > - calldata 每 pair = `[pairId, price→field0, flags→field1, deadline→tsX]`，只写 `data+0` 一个槽
 > - 更新交易 **0 条日志** → 只能走 raw transactions，不能走日志匹配
@@ -206,7 +206,7 @@ start_caliber_prop_ladder_sync_task(降频保留)     ← 对账/兜底
 - **M1 池子侧纯函数**：解码器 + to 提取 + apply + 单测（不动核心链路，可先行合入）。
 - **M2 提取层**：`xlayer_flashblocks.rs` 产出 caliber 事件 + 单测。
 - **M3 路由/对账**：`state_space` 应用 + 周期任务降频 + 配置开关。
-- **M4 端到端**：真实流验证 + 更新 `docs/caliber_prop_internal.md` §5 同步策略、
+- **M4 端到端**：真实流验证 + 更新 `docs/caliber_prop/internal.md` §5 同步策略、
   本模块头注释（`sync_events()` 空的说明改为"实时交易驱动 + 低频对账"）。
 
 ## 9. 开放问题（不阻塞实现）

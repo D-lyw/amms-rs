@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// field1/window 参与斜率计算），`amount_out` 是该段结束时的累计输出量。
 ///
 /// 链上 `quote()` 通过段参数 + field0/field1/fee/window/scale 精确计算，
-/// 不是简单的线性插值（详见 `docs/caliber_prop_internal.md`）。
+/// 不是简单的线性插值（详见 `docs/caliber_prop/internal.md`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LadderPoint {
     /// 段定位参数 x_i（原始量纲，未缩放）

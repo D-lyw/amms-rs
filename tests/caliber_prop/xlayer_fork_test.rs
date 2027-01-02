@@ -21,7 +21,7 @@
 //! ## 参考合约
 //!
 //! - XLayer: `0x154586B2479b9a11e3d4db90024Dc0e26F097312`
-//! - 报价公式与存储布局：`docs/caliber_prop_internal.md`
+//! - 报价公式与存储布局：`docs/caliber_prop/internal.md`
 //! - 向量来源：`docs/caliber_prop_re/model.py`（4 pair × 双向 × 14 金额，
 //!   块 66309105 链上 eth_call 验证零 DIFF）
 
