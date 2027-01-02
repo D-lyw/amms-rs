@@ -55,7 +55,7 @@ Titan WS snapshot (target block N, stateDiff)
 - **触发时机**：不是 block header/定时轮询；是 Titan WS 新 target block 的
   snapshot 到达时，且在 apply 该 snapshot 之前；
 - **只读一次**：所有 BopAmm pool 按 `(registry, parent block)` 分组，用
-  `amms::evm_storage::storage_slots_at` 做**一次 bulk-SLOAD eth_call**，一次
+  `crate::core::evm_storage::storage_slots_at` 做**一次 bulk-SLOAD eth_call**，一次
   读回每个 pool 的 6 个候选 slot（`storage_slots_at` 是已有 helper，内部用
   `eth_call` + stateOverride code 读多个 slot，不是逐 word `getStorageAt`）；
 - 同一 target block 后续 sequence：`bopamm_parent_word_map` 检查

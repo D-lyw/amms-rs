@@ -3,7 +3,7 @@
 
 > 当前 exact-in 公式见 [`protocol.md`](protocol.md) §4–5。
 > 本文是实现/验收设计。当前 exact-in v10 与 exact-out v2 已落地；
-> `cargo test --lib amms::jolt_prop` 13 passed，24+24 固定链上 fixture 通过。
+> `cargo test --lib propamms::jolt_prop` 13 passed，24+24 固定链上 fixture 通过。
 
 ## 1. 模块边界
 

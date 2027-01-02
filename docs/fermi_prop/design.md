@@ -81,7 +81,7 @@ src/propamms/fermi_prop/
   `with_amms(vec)` 进 StateSpace；Oracle/vault 在 `init`/`init_batch` 内通过
   `Router.fermi()` / `traderVault()` 解析。Factory discover 仅是测试/兼容路径。
 - `init_batch` 逐 pair 独立读（不再克隆 seed pool）：`GetFermiPropStateBatchRequest`
-  批量读 pair_params/active/decimals/vault；`amms::evm_storage` bulk-SLOAD 读
+  批量读 pair_params/active/decimals/vault；`crate::core::evm_storage` bulk-SLOAD 读
   lane / maxOutput / lastTrade。
 - 产出字段：lane(update_block, fair_price_e8, a,b,flag)、pair_params(a..h)、
   vault_balances、max_output、last_trade words、active、decimals、virtual_address。

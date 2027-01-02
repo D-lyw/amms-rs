@@ -180,7 +180,7 @@ f24=300000, f4=1500
 
 **验证现状（截至 2026-12-27）**
 
-- `cargo test --lib amms::jolt_prop`：**13/13 pass**（含 3 个 exact-out 单元向量）
+- `cargo test --lib propamms::jolt_prop`：**13/13 pass**（含 3 个 exact-out 单元向量）
 - 冻结的 24 个主网/真实 swap prestate case：**24/24 bit-exact**
   （含那一笔真实 swap：`amountIn=407868903699570068965` →
   `amountOut=654868650313`，同一 prestate quote 也是该值）
