@@ -166,7 +166,7 @@ word      = (updateTimestamp << 224) | (numSlots << 216) | slot0
 | 44..51 | 8 | `f44` | `f52` 的十进制缩放指数；样本 `3` |
 | 24..43 | 20 | `f24` | 折扣：`B = 1e18 - f24 * 1e12`；样本 `300000` → `B = 0.7e18`；在 flavour B 家族使用（见 §4.2） |
 | 4..23 | 20 | `f4` | spread 上限 `cap = f4 * 1e12`；样本 `1500` → `1.5e15` |
-| 0..3 | 4 | `f0` | 模式位：三个稳定币 pair 为 8，禁止 reverse quote（链上 revert 0xc7eb3784）；其它 pair 为 0 |
+| 0..3 | 4 | `f0` | 模式位：三个稳定币 pair 为 8，只允许 flavour_B 方向报价，另一方向链上 revert 0xc7eb3784；其它 pair 为 0。**flavour_B 随库存/价格位变化，不是固定 token0→token1**：如块 26762913 DAI/USDC 只允许 USDC→DAI、USDC/USDT 只允许 USDC→USDT |
 
 `slot0` 样本（hex，216 bit）：
 `0x00cb03ea121efc210036b00451b4c17d34370a13a3203493e0005dc0`。
@@ -471,6 +471,8 @@ tokenIn.transfer(refundTo, maxAmountIn−amountIn)；写 tokenBudget（5 slots�
 emit Swapped。exact-in swap 没有这笔 refund。
 
 验证：用 stateOverride 把 fixture 非稳定 pair 的 slot0.f0 改为 8 后，reverse 的 quote 与 quoteExactOut 都 revert `0xc7eb3784`（2026-12-28 synthetic 链上验证）。
+
+2027-01-02 真实数据修正：`f0 & 8` 的门禁是**方向必须为 flavour_B**，不是「禁止 reverse」。块 26762913 的 Titan lane word：DAI/USDC 允许 USDC→DAI（1e6 USDC → 999964000000000000 DAI），DAI→USDC revert `0xc7eb3784`；USDC/USDT 允许 USDC→USDT（1e6 → 1000994），USDT→USDC revert `0xc7eb3784`。两侧与本地 `quote_exact_in` 逐 wei 相等。
 
 2026-12-28 synthetic 验证：把 f4 改成 500（f140=875 → ks=cap−f140<0）后，链上 quoteExactOut(quoteExactIn(amt)) 在 4 个 amt 上完全回到原 amt；rust `quote_exact_out` 的 `ks<=0 → x0=0,d0=P` fallback 也逐点相等。
 

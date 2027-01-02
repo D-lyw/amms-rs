@@ -11,7 +11,7 @@
 - venue：`0xc72F21E158B62658fdCb745D786A43A205030f3c`
   （impl `0x105ea6d54b724890496a69948ed55636c721a140`）
 - exact-in 定价：flavour B/NB + 自校正循环（v10），见 protocol §4–5
-- `f0 & 8` 的稳定币 pair 禁止 reverse quote
+- `f0 & 8` 的稳定币 pair 只允许 flavour_B 方向（方向随库存变化，非固定 token0→token1）；另一方向 revert `0xc7eb3784`
 - quote 与 swap 的 amountOut 逐位一致（真实 swap 已验证）
 - 已通过：13 单测；24 个冻结 exact-in 与 24 个冻结 exact-out 链上 case；
   实时扩展 matrix 670 exact-in + 232 exact-out / 0 failures；

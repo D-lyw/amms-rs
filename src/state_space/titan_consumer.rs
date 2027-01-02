@@ -251,6 +251,11 @@ async fn apply_snapshot_to_state_with_parents(
     let mut metric_sequence_drops = 0usize;
     let mut metric_missing_readings = 0usize;
     let mut metric_venues = 0usize;
+    let mut jolt_quotes = 0usize;
+    let mut jolt_quotes_cleared = 0usize;
+    let mut jolt_sequence_drops = 0usize;
+    let mut jolt_stale_rejected = 0usize;
+    let mut jolt_malformed_rejected = 0usize;
     {
         let mut guard = state.write().await;
         for addr in addresses {
@@ -306,6 +311,11 @@ async fn apply_snapshot_to_state_with_parents(
                 }
                 AMM::JoltPropPool(pool) => {
                     let outcome = apply_jolt_titan_snapshot(pool, snapshot);
+                    jolt_quotes += outcome.quotes_applied;
+                    jolt_quotes_cleared += outcome.quotes_cleared;
+                    jolt_sequence_drops += outcome.sequence_drops;
+                    jolt_stale_rejected += outcome.stale_rejected;
+                    jolt_malformed_rejected += outcome.malformed_rejected;
                     affected.extend(outcome.affected_pools);
                 }
                 AMM::GoliathPropPool(pool) => {
@@ -377,6 +387,11 @@ async fn apply_snapshot_to_state_with_parents(
             metric_sequence_drops,
             metric_missing_readings,
             metric_venues,
+            jolt_quotes,
+            jolt_quotes_cleared,
+            jolt_sequence_drops,
+            jolt_stale_rejected,
+            jolt_malformed_rejected,
             affected = affected.len(),
             "titan overrides applied to propamm pools"
         );

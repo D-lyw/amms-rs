@@ -191,7 +191,9 @@ f24=300000, f4=1500
   每轮 checked=670/exactout=232/0 failures；累计 3350 exact-in + 1160 exact-out 对拍 0 mismatch。
 - 扩展前 12 档矩阵的 10 轮漂移（约30分钟）：每轮 334 checked / 0 failures（合计3340）。
 - 冻结 fixture 已入仓：`tests/jolt_fixed_cases.rs` + `tests/jolt_prop/fixtures/`
-  （24 exact-in、24 exact-out）
+  （24 exact-in、24 exact-out；另 `fixed_f0_flag_cases.json` 含块 26762913 的 8 条
+  `f0&8` 稳定币池链上向量：DAI/USDC 与 USDC/USDT 各双向 exact-in/exact-out，
+  允许方向给出逐 wei 结果，拒绝方向记录链上 revert `0xc7eb3784`）
 - 外部反编译方早期 v10 随机集曾报告 254/264，残留 clamped flavour B 高段 ±1；
   该批 synthetic random state 未复现于当前扩展 matrix。仍不声称所有 state/amount
   已被数学穷尽，但上述固定+漂移+随机金额覆盖均 0 mismatch。
@@ -210,7 +212,7 @@ f24=300000, f4=1500
 - P0-1: 增加 `AutomatedMarketMaker::simulate_swap_exact_out`（freshness gate + quote_exact_out）。
 - P0-2 synthetic：`f4=500`（f140=875，ks<0）的 stateOverride 状态上，链上
   `quoteExactOut(quoteExactIn(amt))` 4/4 回到原 amt；新 fallback（x0=0,d0=P）也 4/4 精确相等。
-- P1-2：f0=8 的 reverse `quoteExactOut` 与 quote 一样 revert `0xc7eb3784`（synthetic 验证）。
+- P1-2：`f0 & 8` 的池只接受 flavour_B 方向，另一方向的 `quote` / `quoteExactOut` 都 revert `0xc7eb3784`（2026-12-28 synthetic；2027-01-02 真实链上数据确认方向随库存变化，见 protocol §4）。
 - 24 fixture 的 exact-out 覆盖统计曾在上游 review 表中误标为 clamped；实际粗分类为：
   R p≥0 NB open 14 / R p<0 B open 5 / F p≥0 B open 2 / R p<0 B clamped1 /
   F p<0 NB open1 / R p<0 B cap0 1。仍存在缺分支覆盖（f0 gate、ks≤0 的冻结 fixture 等）。

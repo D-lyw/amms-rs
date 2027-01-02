@@ -107,6 +107,65 @@ fn precision_term(x: U256) -> Option<U256> {
     Some(x / pow10(5)?)
 }
 
+/// Model branch selection for a direction: `(flavour_b, p)`.
+///
+/// `p` is the half-difference between the two sides of the
+/// `u + t` / `w + v` comparison; `flavour_b` says whether the pool is on the
+/// B branch for this direction (it flips with inventory imbalance / price
+/// position, so it is **not** a fixed token0->token1 property).
+fn flavour_select(s: &JoltSlot0, bal0: U256, bal1: U256, forward: bool) -> Option<(bool, U256)> {
+    let one36 = pow10(36)?;
+    let xs = scaled_x(s)?;
+    let xi = ceil_div(pow10(72)?, xs)?;
+    let rbase = U256::from(s.f90).checked_mul(pow10(s.f82)?)?;
+
+    let (q, r) = if forward {
+        let q = mul_div_many_floor(&[xs, U256::from(s.f52), pow10(s.f44)?], one36)?;
+        (q, rbase)
+    } else {
+        let q = U256::from(s.f52).checked_mul(pow10(s.f44)?)?;
+        let r = mul_div_floor(rbase, xi, one36)?;
+        (q, r)
+    };
+
+    let (z, bp, u, w) = if forward {
+        let z = mul_div_floor(xs, bal1, one36)?;
+        (z, z.checked_add(bal0)?, z, bal0)
+    } else {
+        let z = mul_div_floor(bal0, xi, one36)?;
+        (z, bal1.checked_add(z)?, bal1, z)
+    };
+
+    let t = mul_div_floor(bp, r, q.checked_add(r)?)?;
+    let v_ = mul_div_floor(bp, q, q.checked_add(r)?)?;
+    let u1 = u.checked_add(t)?;
+    let w1 = w.checked_add(v_)?;
+    let neg = u1 < w1;
+    let diff_abs = if neg {
+        w1.checked_sub(u1)?
+    } else {
+        u1.checked_sub(w1)?
+    };
+    let p = diff_abs / U256::from(2u64);
+    let flav_b = (forward && !neg) || (!forward && neg);
+    Some((flav_b, p))
+}
+
+/// Direction gate mirroring the venue's `0xc7eb3784` revert.
+///
+/// The low nibble of slot0 is a mode flag.  Pools with the `0x8` bit set
+/// (the three stablecoin pairs) only accept the direction whose model branch
+/// is **flavour B**; the venue reverts the other direction with custom error
+/// `0xc7eb3784` (verified on-chain at block 26762913 with stateOverride).
+/// That branch is state-dependent — it is NOT "token0 -> token1":
+/// DAI/USDC only quotes USDC->DAI, USDC/USDT only quotes USDC->USDT.
+fn direction_allowed(s: &JoltSlot0, bal0: U256, bal1: U256, zero_for_one: bool) -> bool {
+    if (s.f0 & 8) == 0 {
+        return true;
+    }
+    matches!(flavour_select(s, bal0, bal1, zero_for_one), Some((true, _)))
+}
+
 /// v9 unified Jolt exact-in pricing (forward and reverse use the same
 /// self-correcting model; `forward` selects the pool quantities and the
 /// flavour).
@@ -141,14 +200,7 @@ fn quote_v10(s: &JoltSlot0, bal0: U256, bal1: U256, amt: U256, forward: bool) ->
         (z, bal1.checked_add(z)?, bal1, z, xi)
     };
 
-    let t = mul_div_floor(bp, r, q.checked_add(r)?)?;
-    let v_ = mul_div_floor(bp, q, q.checked_add(r)?)?;
-    let u1 = u.checked_add(t)?;
-    let w1 = w.checked_add(v_)?;
-    let neg = u1 < w1;
-    let diff_abs = if neg { w1.checked_sub(u1)? } else { u1.checked_sub(w1)? };
-    let p = diff_abs / U256::from(2u64);
-    let flav_b = (forward && !neg) || (!forward && neg);
+    let (flav_b, p) = flavour_select(s, bal0, bal1, forward)?;
 
     let k = mul_div_floor(p, f120s, bp)?;
     let spread = f140s.checked_add(k)?;
@@ -392,7 +444,7 @@ pub fn quote_exact_out(
     if amount_out.is_zero() || s.x == 0 || bal0.is_zero() || bal1.is_zero() {
         return None;
     }
-    if !zero_for_one && (s.f0 & 8) != 0 {
+    if !direction_allowed(s, bal0, bal1, zero_for_one) {
         return None;
     }
     let one12 = pow10(12)?;
@@ -408,31 +460,14 @@ pub fn quote_exact_out(
     let b = one18.checked_sub(U256::from(s.f24).checked_mul(one12)?)?;
     let cap = U256::from(s.f4).checked_mul(one12)?;
 
-    let (q, r) = if zero_for_one {
-        let q = mul_div_many_floor(&[xs, U256::from(s.f52), pow10(s.f44)?], one36)?;
-        (q, rbase)
-    } else {
-        let q = U256::from(s.f52).checked_mul(pow10(s.f44)?)?;
-        let r = mul_div_floor(rbase, xi, one36)?;
-        (q, r)
-    };
-
-    let (z, bp, u, w, outdiv) = if zero_for_one {
+    let (bp, w, outdiv) = if zero_for_one {
         let z = mul_div_floor(xs, bal1, one36)?;
-        (z, z.checked_add(bal0)?, z, bal0, xs)
+        (z.checked_add(bal0)?, bal0, xs)
     } else {
         let z = mul_div_floor(bal0, xi, one36)?;
-        (z, bal1.checked_add(z)?, bal1, z, xi)
+        (bal1.checked_add(z)?, z, xi)
     };
-
-    let t = mul_div_floor(bp, r, q.checked_add(r)?)?;
-    let v_ = mul_div_floor(bp, q, q.checked_add(r)?)?;
-    let u1 = u.checked_add(t)?;
-    let w1 = w.checked_add(v_)?;
-    let neg = u1 < w1;
-    let diff_abs = if neg { w1.checked_sub(u1)? } else { u1.checked_sub(w1)? };
-    let p = diff_abs / U256::from(2u64);
-    let flav_b = (zero_for_one && !neg) || (!zero_for_one && neg);
+    let (flav_b, p) = flavour_select(s, bal0, bal1, zero_for_one)?;
 
     let k = mul_div_floor(p, f120s, bp)?;
     let spread = f140s.checked_add(k)?;
@@ -594,10 +629,9 @@ pub fn quote_exact_in(
     if amount_in.is_zero() || slot.x == 0 || bal0.is_zero() || bal1.is_zero() {
         return None;
     }
-    // The low nibble of slot0 is a mode flag.  Pools with the 0x8 bit
-    // set (the three stablecoin pairs) only allow token0 -> token1 quoting;
-    // the venue reverts the reverse quote with custom error 0xc7eb3784.
-    if !zero_for_one && (slot.f0 & 8) != 0 {
+    // `f0 & 8` pools only quote their flavour-B direction; the venue reverts
+    // the other direction with 0xc7eb3784 (see `direction_allowed`).
+    if !direction_allowed(slot, bal0, bal1, zero_for_one) {
         return None;
     }
     quote_v10(slot, bal0, bal1, amount_in, zero_for_one)
@@ -678,6 +712,70 @@ mod tests {
             quote_exact_out(&s, b0, b1, U256::from(400_000_000u64), true).unwrap(),
             U256::from_str("89345393181456439947").unwrap()
         );
+    }
+
+    #[test]
+    fn f0_bit8_gates_on_flavour_b_not_direction() {
+        // DAI/USDC at block 26762913 (Titan override word): token0=DAI.
+        // flavour_B is the reverse (USDC->DAI) direction here, so the venue
+        // reverts DAI->USDC with 0xc7eb3784 and quotes USDC->DAI.
+        let s = slot("0x6b38a01b015af3107a400022000fa0000b273183683c758a9a904dbba0c35008");
+        assert_eq!(s.f0 & 8, 8);
+        let b0 = U256::from_str("370204981070422582460767").unwrap();
+        let b1 = U256::from_str("635216171592").unwrap();
+        assert!(
+            quote_exact_in(&s, b0, b1, pow10(18).unwrap(), true).is_none(),
+            "DAI->USDC must be gated (venue revert 0xc7eb3784)"
+        );
+        assert!(
+            quote_exact_in(&s, b0, b1, amt(1_000_000), false).is_some(),
+            "USDC->DAI is the flavour-B direction and must quote"
+        );
+        assert!(quote_exact_out(&s, b0, b1, amt(1_000_000), true).is_none());
+        assert!(quote_exact_out(&s, b0, b1, amt(1_000), false).is_some());
+
+        // USDC/USDT at the same block: f0&8 set too, but flavour_B is the
+        // forward (USDC->USDT, token0=USDC) direction - the opposite gating
+        // from DAI/USDC.  This proves the gate is flavour-based, not a fixed
+        // token0->token1 rule.
+        let s2 = slot("0x5adb1796b27316000fa0001b1d62a6a41075a9d7804dbba0c35008");
+        assert_eq!(s2.f0 & 8, 8);
+        let c0 = U256::from_str("635216171592").unwrap();
+        let c1 = U256::from_str("2055859904263").unwrap();
+        assert!(
+            quote_exact_in(&s2, c0, c1, amt(1_000_000), true).is_some(),
+            "USDC->USDT is the flavour-B direction and must quote"
+        );
+        assert!(
+            quote_exact_in(&s2, c0, c1, amt(1_000_000), false).is_none(),
+            "USDT->USDC must be gated (venue revert 0xc7eb3784)"
+        );
+    }
+
+    /// On-chain `quoteExactOut` vectors for the f0&8 allowed direction
+    /// (DAI/USDC at block 26762913, USDC->DAI, chain `quoteExactOut` outputs).
+    #[test]
+    fn f0_bit8_exact_out_chain_vectors() {
+        let s = slot("0x5af3107a400022000fa0000b273183683c758a9a904dbba0c35008");
+        let b0 = U256::from_str("370204981070422582460767").unwrap();
+        let b1 = U256::from_str("635216171592").unwrap();
+        assert_eq!(
+            quote_exact_out(&s, b0, b1, pow10(18).unwrap(), false).unwrap(),
+            U256::from(1_000_036u64)
+        );
+        assert_eq!(
+            quote_exact_out(
+                &s,
+                b0,
+                b1,
+                U256::from_str("1000000000000000000000").unwrap(),
+                false
+            )
+            .unwrap(),
+            U256::from(1_000_035_276u64)
+        );
+        // Chain reverts 0xc7eb3784 for the opposite direction.
+        assert!(quote_exact_out(&s, b0, b1, amt(1_000_000), true).is_none());
     }
 
     #[test]
